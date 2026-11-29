@@ -10,7 +10,8 @@ Hooks (ARM9 addresses, retail EUR dump). Entry hooks log r0..r2; return values c
 return hook on the link register taken at entry. Gate hooks only log inside 0217F9B8 (in_recruit).
   0217F9B8 recruit entry (r0 recruiter, r1 target), return = result
   02006400 gate 1, recruitingEnabled for the dungeon id, return = byte
-  0217F7EC gate 4, species gate, return = result
+  0217F7EC gate 4, species gate, return = result; also "gate4:reads" on every call (species +0x12,
+           +0x16, the owned byte of that area) and the return sites 0217FB40, 02172168, 0217F274
   020817E0 gate 5, adjacency helper (called on dx and dy), return = |d|
   02141C08 gate 7, reach gate (r0 target, r1 recruiter), return = result
   021432E8 held-item search (r0 recruiter, r1 item id); logged for item id 0x2E, return = pointer
@@ -63,6 +64,10 @@ RECRUIT, GATE_ENABLED, GATE_SPECIES = 0x0217F9B8, 0x02006400, 0x0217F7EC
 GATE_ADJ, GATE_REACH, HELD_ITEM = 0x020817E0, 0x02141C08, 0x021432E8
 ROLL, SPECIES_RATE = 0x0219D058, 0x020021B0
 JOIN, FAINT, SPAWN, PROMPT = 0x0217F388, 0x021778F4, 0x02179990, 0x02153E80
+# Gate-4 friend-area reads (same chain as friend_areas_probe.py, p4-friend-areas.md P4)
+OWNED_PTR, SPECIES_FLAG_PTR, SPECIES_AREA_PTR = 0x020DED04, 0x020022A0, 0x020022F4
+REC, FRIEND, AREA = 0x48, 0x12, 0x16
+GATE_RET_SITES = (0x0217FB40, 0x02172168, 0x0217F274)
 
 
 def main():
@@ -198,6 +203,21 @@ def main():
     hook(FAINT, "%08X" % FAINT, in_join=True)
     hook(SPAWN, "%08X" % SPAWN, in_join=True)
     hook(PROMPT, "%08X" % PROMPT, in_join=True)
+
+    # P4 friend-area branch (#641): every gate-4 call, from any caller, with the two species bytes
+    # and the owned byte it tests; the three known return sites log the gate's result.
+    def gate_reads(addr, size):
+        if not dungeon_on():
+            return
+        sp = int(R.r0) & 0xFFFF
+        sbase = ram.u32(ram.u32(SPECIES_FLAG_PTR))
+        area = ram.u8(ram.u32(ram.u32(SPECIES_AREA_PTR)) + sp * REC + AREA)
+        owned = ram.u32(OWNED_PTR)
+        log("gate4:reads", species=sp, plus12=ram.u8(sbase + sp * REC + FRIEND), plus16=area,
+            owned_byte=ram.u8(owned + area) if owned and area < 58 else None, lr=hex(int(R.r14) & ~1))
+    emu.memory.register_exec(GATE_SPECIES, gate_reads)
+    for site in GATE_RET_SITES:
+        emu.memory.register_exec(site, lambda a_, s_, n="%08X" % site: log("gate4:" + n, r0=int(R.r0)))
 
     turns = parse_inputs(a.inputs) if a.inputs else {}
     for k in range(a.frames):
