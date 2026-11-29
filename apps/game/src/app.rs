@@ -70,6 +70,15 @@ pub struct RunConfig {
     pub species: u16,
 }
 
+/// A menu open over the dungeon. One enum, so two can never be open at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Overlay {
+    /// The move menu, with its cursor.
+    Moves(usize),
+    /// The Items or ground menu (#555).
+    Items(ItemMenu),
+}
+
 /// Where the menu goes when its fade out ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leave {
@@ -110,10 +119,8 @@ pub struct App {
     art: BTreeMap<u16, MonsterArt>,
     /// Logic ticks in the dungeon, which time the monsters' idle poses.
     ticks: u32,
-    /// The move menu's cursor while it is open.
-    menu: Option<usize>,
-    /// The Items or ground menu while it is open (#555).
-    item_menu: Option<ItemMenu>,
+    /// The dungeon menu that is open, if any: at most one at a time.
+    menu: Option<Overlay>,
     /// The last lines of the message log.
     log: Vec<String>,
     /// The suspend save's file. `None`: no suspend, no Continue.
@@ -170,7 +177,6 @@ impl App {
             art: BTreeMap::new(),
             ticks: 0,
             menu: None,
-            item_menu: None,
             log: Vec::new(),
             save_path: None,
             has_save: false,
@@ -225,13 +231,18 @@ impl App {
 
     /// The move menu's cursor, while it is open.
     pub fn menu(&self) -> Option<usize> {
-        self.menu
+        match self.menu {
+            Some(Overlay::Moves(cursor)) => Some(cursor),
+            _ => None,
+        }
     }
 
     /// The Items or ground menu, while it is open.
-    #[cfg(test)]
     fn item_menu(&self) -> Option<&ItemMenu> {
-        self.item_menu.as_ref()
+        match &self.menu {
+            Some(Overlay::Items(menu)) => Some(menu),
+            _ => None,
+        }
     }
 
     /// One logic tick with the buttons held now.
@@ -655,12 +666,12 @@ impl App {
             && self.strike.is_none()
             && self.hits.is_empty()
             && self.fx.is_empty();
-        if let Some(cursor) = self.menu {
+        if let Some(Overlay::Moves(cursor)) = self.menu {
             self.menu_tick(cursor, pressed);
-        } else if self.item_menu.is_some() {
+        } else if self.menu.is_some() {
             self.item_menu_tick(pressed);
         } else if idle && input::opens_menu(pressed) {
-            self.menu = Some(0);
+            self.menu = Some(Overlay::Moves(0));
         } else if idle && input::opens_items(pressed) {
             self.open_items();
         } else if idle && input::opens_ground(pressed) {
@@ -677,7 +688,7 @@ impl App {
     fn menu_tick(&mut self, cursor: usize, pressed: ButtonState) {
         match input::menu_input(pressed, cursor) {
             MenuInput::Stay => {}
-            MenuInput::Cursor(to) => self.menu = Some(to),
+            MenuInput::Cursor(to) => self.menu = Some(Overlay::Moves(to)),
             MenuInput::Close => self.menu = None,
             MenuInput::Suspend => {
                 self.menu = None;
@@ -780,7 +791,7 @@ impl App {
         };
         match ItemMenu::open_list(run) {
             Some(menu) => {
-                self.item_menu = Some(menu);
+                self.menu = Some(Overlay::Items(menu));
                 self.print_item_menu();
             }
             None => self.log_lines(vec![String::from("There are no items.")]),
@@ -794,7 +805,7 @@ impl App {
         };
         match ItemMenu::open_ground(run) {
             Some(menu) => {
-                self.item_menu = Some(menu);
+                self.menu = Some(Overlay::Items(menu));
                 self.print_item_menu();
             }
             None => self.log_lines(vec![String::from("There is nothing here.")]),
@@ -804,7 +815,7 @@ impl App {
     /// The open menu's text, as the log prints a line (no menu is drawn yet).
     fn print_item_menu(&self) {
         let (Some(menu), Some(run)) = (
-            self.item_menu.as_ref(),
+            self.item_menu(),
             self.game.as_ref().and_then(|g| g.dungeon()),
         ) else {
             return;
@@ -824,7 +835,7 @@ impl App {
 
     /// The open item menu reads this tick's presses; a choice is carried out.
     fn item_menu_tick(&mut self, pressed: ButtonState) {
-        let Some(menu) = self.item_menu.take() else {
+        let Some(Overlay::Items(menu)) = self.menu.take() else {
             return;
         };
         let can_throw = self.leader_can_throw();
@@ -832,7 +843,7 @@ impl App {
             return;
         };
         let (menu, action) = menu.input(pressed, run, self.facing, can_throw);
-        self.item_menu = menu;
+        self.menu = menu.map(Overlay::Items);
         if pressed.held().next().is_some() {
             self.print_item_menu();
         }
@@ -1226,7 +1237,6 @@ impl App {
         self.fx.clear();
         self.art.clear();
         self.menu = None;
-        self.item_menu = None;
         self.log.clear();
     }
 }
