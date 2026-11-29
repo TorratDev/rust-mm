@@ -1,0 +1,23 @@
+# #641: dungeon menu -> Autres (Others) -> Recrutement (recruitment search), from a recruit-enabled floor
+# state (dungeon id 11 floor 2, after the title card). Opens the list that 02172030 fills through
+# the gate 0217F7EC (return site 02172168). Use with natural_recruit_probe.py.
+300 X
+303 -
+360 DOWN
+363 -
+380 DOWN
+383 -
+400 DOWN
+403 -
+430 A
+433 -
+460 DOWN
+463 -
+480 DOWN
+483 -
+500 DOWN
+503 -
+520 DOWN
+523 -
+550 A
+553 -
