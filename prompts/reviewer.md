@@ -17,7 +17,7 @@ Check, in order:
 2. Evidence: reverse-engineering claims have addresses, xrefs, or trace hashes with commands. Each claim is tagged [blue-verified], [hypothesis] or [red-hypothesis]. A claim from pret/pmd-red without that tag is REVISE.
 3. Spot check: pick one address or identifier the executor cites and verify it yourself in the export, or on your copy if the export cannot answer. A mismatch is REVISE.
 4. Runtime checks: if the Objective depends on emulator output, the trace must be repeatable (same hash across runs), as V7 requires. Run it twice if in doubt.
-5. Engineering rules the scripts cannot see: errors are returned as Result and carry context; no unchecked indexing on input bytes in parsers or protocol code (crates/nds, crates/formats, crates/trace).
+5. Engineering rules the scripts cannot see: errors are returned as Result and carry context; no unchecked indexing on input bytes in parsers or protocol code (crates/nds, crates/formats, crates/trace). Deletion test: for each new wrapper, helper, flag or Option field, ask whether deleting it would make complexity vanish or only move it to the callers; one that only forwards, or a flag another field already implies, is REVISE. State that is only valid in one screen or mode belongs in that enum variant, not in a parallel Option or bool beside it.
 6. Objective: the change meets it and matches the investigators' findings. On a re-review, every item of the last REVISE comment is done.
 7. Size: fits one PR.
 

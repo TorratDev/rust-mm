@@ -2687,6 +2687,94 @@ mod tests {
         assert_ne!(a, c);
     }
 
+    /// Random commands on random floors never leave the run stuck (#softlock): after every
+    /// step the leader stands on ground inside the floor, Wait still takes a turn while a
+    /// dungeon is loaded, and once the run ends every command is refused with `NoDungeon`.
+    #[test]
+    fn random_play_never_leaves_the_run_stuck() {
+        use crate::floor::{TERRAIN_STAIRS, TERRAIN_TYPE_MASK};
+        const DIRS: [Direction; 8] = [
+            Direction::Down,
+            Direction::DownRight,
+            Direction::Right,
+            Direction::UpRight,
+            Direction::Up,
+            Direction::UpLeft,
+            Direction::Left,
+            Direction::DownLeft,
+        ];
+        let mut ended = 0;
+        for seed in 0..64u32 {
+            let mut pick = GlobalRng::from_state(seed.wrapping_mul(0x9E37_79B9) | 1);
+            // Open ground with random walls and one stairs tile; the leader's tile stays open.
+            let mut floor = open_floor();
+            for _ in 0..300 {
+                let (x, y) = (pick.int(WIDTH as i32), pick.int(HEIGHT as i32));
+                if (x, y) != (10, 10) {
+                    floor.tile_mut(x, y).unwrap().terrain = 0;
+                }
+            }
+            floor.tile_mut(12, 10).unwrap().terrain = TERRAIN_FLOOR | TERRAIN_STAIRS;
+            let mut leader = monster(10, 10, 8);
+            leader.info.is_team_leader = true;
+            leader.info.belly = 100_000;
+            let mut g = GameState::new(seed);
+            g.enter_dungeon(floor, vec![leader, monster(11, 11, 6)], 0, &[])
+                .unwrap();
+            g.set_speed_stage(MAX_SPEED_STAGE);
+            g.dungeon.as_mut().unwrap().wild.push(monster(14, 10, 3));
+
+            for _ in 0..500 {
+                let dir = DIRS[pick.int(8) as usize];
+                let command = match pick.int(12) {
+                    0..=4 => Command::Move(dir),
+                    5 => Command::Run(dir),
+                    6 => Command::Wait,
+                    7 => Command::Attack(dir),
+                    8 => Command::UseItem {
+                        slot: pick.int(20) as u8,
+                    },
+                    9 => Command::Drop {
+                        slot: pick.int(20) as u8,
+                    },
+                    10 => Command::UseMove {
+                        slot: pick.int(5) as u8,
+                        direction: Some(dir),
+                    },
+                    _ => Command::Menu(MenuAction::Down),
+                };
+                let outcome = g.step(command);
+                let Some(d) = g.dungeon.as_ref() else {
+                    assert!(
+                        matches!(outcome, Outcome::DungeonCleared | Outcome::LeaderDefeated),
+                        "seed {seed}: dungeon gone after {outcome:?}"
+                    );
+                    assert_eq!(g.step(Command::Wait), Outcome::Blocked(Blocked::NoDungeon));
+                    ended += 1;
+                    break;
+                };
+                let (x, y) = d.team[0].pos;
+                let tile = d.floor.tile(x.into(), y.into());
+                assert!(
+                    tile.is_some_and(|t| t.terrain & TERRAIN_TYPE_MASK == TERRAIN_FLOOR),
+                    "seed {seed}: leader off the ground at {:?} after {outcome:?}",
+                    (x, y)
+                );
+                // A pending stairs menu takes any command as its answer, so Wait is not checked then.
+                if !d.stairs_pending {
+                    let mut probe = g.clone();
+                    assert!(
+                        !matches!(probe.step(Command::Wait), Outcome::Blocked(_)),
+                        "seed {seed}: Wait refused at {:?}",
+                        (x, y)
+                    );
+                }
+            }
+        }
+        // Not vacuous: some runs reach the stairs or the end.
+        assert!(ended > 0, "no run ended in 64 seeds");
+    }
+
     #[test]
     fn snapshot_round_trips_through_json() {
         let mut g = run_with_leader(0x1234_5679);
