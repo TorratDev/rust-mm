@@ -77,6 +77,11 @@ def main():
                    help="FORCED: write gDungeon+0x668 = 1 at --force-frame (with --force-kind, code 4)")
     p.add_argument("--force-leader-hp", type=int, default=0,
                    help="FORCED: write the leader's HP (info+0xE) = this at --force-frame; the faint is natural")
+    p.add_argument("--force-recruit-gate", action="store_true",
+                   help="FORCED: gDungeon+0x649 = 1 at --force-frame, and recruitingEnabled (02006400, called "
+                        "at 0217FA70) returns 1, so the game's own 0217F9B8 call enters the gate 0217F7EC")
+    p.add_argument("--force-owned", type=int, default=-1,
+                   help="FORCED: with --force-recruit-gate, also set owned byte AREA (*020DED04 + AREA) = 1")
     a = p.parse_args()
 
     emu = DeSmuME()
@@ -165,6 +170,14 @@ def main():
             over_done.update(frame=phase["frame"], r0_natural=int(R.r0) & 0xFFFFFFFF)
             R.r0 = a.force_over
     emu.memory.register_exec(0x0206EB70, on_868_ret)
+
+    gate_forced = []
+
+    def on_enabled_ret(addr, size):
+        if a.force_recruit_gate and phase.get("turns"):
+            gate_forced.append({"frame": phase["frame"], "r0_natural": int(R.r0)})
+            R.r0 = 1
+    emu.memory.register_exec(0x0217FA74, on_enabled_ret)
 
     for f in range(30000):
         phase["frame"] = f
@@ -256,6 +269,15 @@ def main():
             if a.force_plus6 >= 0:
                 emu.memory.write(g + 6, g + 7, 1, bytes([a.force_plus6 & 0xFF]))
                 forced["plus6_after_write"] = ram.u8(g + 6)
+        if a.force_recruit_gate and k == a.force_frame:
+            g = ram.u32(G_DUNGEON)
+            emu.memory.write(g + 0x649, g + 0x64A, 1, bytes([1]))
+            forced = {"recruit_gate": True, "frame": t0 + k, "byte_0x649_after_write": ram.u8(g + 0x649),
+                      "enabled_returns": gate_forced}
+            if a.force_owned >= 0:
+                o = ram.u32(OWNED_PTR) + a.force_owned
+                emu.memory.write(o, o + 1, 1, bytes([1]))
+                forced["owned_forced"] = {"area": a.force_owned, "after_write": ram.u8(o)}
         if a.force_leader_hp and k == a.force_frame:
             info = ram.u32(ram.u32(ram.u32(G_DUNGEON) + TEAM) + 0x70)
             emu.memory.write(info + 0xE, info + 0x10, 2, a.force_leader_hp.to_bytes(2, "little"))

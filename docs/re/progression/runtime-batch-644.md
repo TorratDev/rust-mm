@@ -90,7 +90,7 @@ Tracker: [#644](https://github.com/TorratDev/rust-mm/issues/644). Environment: [
 - Environment: `RESCUE_ROM` = the retail EUR dump (SHA-1 `6f01887356268de39085df01490347bbcc3aa330`), `RESCUE_PY` = a py-desmume venv made for this run (`pip install py-desmume`, Python 3.12). `dungeon1-f1.dst` rebuilt with `make_state_library.py` (2 min 10 s, file SHA-1 `2675a18acb8800366866d19648eb816b0b110a07`; header time differs per build). `boot-town.dst` skipped: its source `.dsv` is not on this machine. The library `README` is now written. Each run used its own throwaway ROM name and `XDG_CONFIG_HOME`.
 - #641: code 4 (forced K = 3 and `+0x668` = 1) and code -1 after a leader KO with only the HP forced; see [p4-friend-areas.md](p4-friend-areas.md). Hashes there.
 - #624: this session's flinch, paralysis and Focus Energy runs matched what [#670](https://github.com/TorratDev/rust-mm/pull/670) had already landed (gate `02172ADC` takes the message branch with no `0215B384` call; `dmgStruct+0xD` and `gDungeon+0x168` set on the Focus hit). #624 is closed by that PR, so nothing is added here.
-- Not reached: the friend-area branch of `0217F7EC` and its return sites. The only recruit-enabled state came from the user's `Pokemon-Mystery-Dungeon-Blue-Rescue-Team.SAV` (#612), which is not on this machine. A leader KO with nothing forced was not run.
+- #641 recruit gate: the friend-area branch of `0217F7EC` reached with a forced entry (`+0x649` and `02006400`), both outcomes seen (unowned 0, owned 1); see [p4-friend-areas.md](p4-friend-areas.md). The #612 `.SAV` did not load here. Not reached: the friend-flag pass, the return sites `02172168` and `0217F274`, and a leader KO with nothing forced.
 
 ## Open
 
