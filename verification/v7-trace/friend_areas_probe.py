@@ -34,7 +34,7 @@ sys.path.insert(0, HERE)
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 from desmume.emulator import DeSmuME  # noqa: E402
-from retail_trace import G_DUNGEON, Ram, parse_inputs  # noqa: E402
+from retail_trace import G_DUNGEON, TEAM, Ram, parse_inputs  # noqa: E402
 
 OWNED_PTR = 0x020DED04       # *ptr = 58 owned bytes, index = area id
 SPECIES_FLAG_PTR = 0x020022A0  # reader 02002288: *(*ptr) = species base, stride 0x48, +0x12 flag
@@ -73,6 +73,10 @@ def main():
                    help="FORCED tile check on every floor: write gDungeon+1 = 1 once per new floor")
     p.add_argument("--force-plus6", type=int, default=-1,
                    help="FORCED: write gDungeon+6 = this at --force-frame (-1 = leave it)")
+    p.add_argument("--force-668", action="store_true",
+                   help="FORCED: write gDungeon+0x668 = 1 at --force-frame (with --force-kind, code 4)")
+    p.add_argument("--force-leader-hp", type=int, default=0,
+                   help="FORCED: write the leader's HP (info+0xE) = this at --force-frame; the faint is natural")
     a = p.parse_args()
 
     emu = DeSmuME()
@@ -246,9 +250,16 @@ def main():
             emu.memory.write(g + 0x11, g + 0x12, 1, bytes([a.force_kind & 0xFF]))
             forced = {"kind": a.force_kind, "frame": t0 + k, "gDungeon": hex(g),
                       "byte_0x11_after_write": ram.u8(g + 0x11)}
+            if a.force_668:
+                emu.memory.write(g + 0x668, g + 0x669, 1, bytes([1]))
+                forced["byte_0x668_after_write"] = ram.u8(g + 0x668)
             if a.force_plus6 >= 0:
                 emu.memory.write(g + 6, g + 7, 1, bytes([a.force_plus6 & 0xFF]))
                 forced["plus6_after_write"] = ram.u8(g + 6)
+        if a.force_leader_hp and k == a.force_frame:
+            info = ram.u32(ram.u32(ram.u32(G_DUNGEON) + TEAM) + 0x70)
+            emu.memory.write(info + 0xE, info + 0x10, 2, a.force_leader_hp.to_bytes(2, "little"))
+            forced = {"leader_hp": a.force_leader_hp, "frame": t0 + k, "hp_after_write": ram.s16(info + 0xE)}
         emu.cycle(with_joystick=False)
     emu.input.keypad_update(0)
     if forced is not None:
