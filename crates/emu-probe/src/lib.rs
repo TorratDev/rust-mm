@@ -36,6 +36,8 @@ pub use dust_client::{
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
 
+pub mod progression;
+
 // Addresses from docs/re/*.md (supported EUR dump only), as in retail_trace.py.
 /// `RunFractionalTurn_Async` (overlay 1).
 pub const TRIGGER: u32 = 0x0214_11BC;

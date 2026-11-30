@@ -1,0 +1,18 @@
+[package]
+name = "rescue-probes"
+description = "Runtime probes on the dust emulator, ported from verification/v7-trace (#660)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rescue-emu-probe.workspace = true
+serde_json.workspace = true
+# The LCG-synced boot from power-on, and the supported-dump check (#665).
+rescue-trace-harness = { path = "../trace-harness" }
+rescue-nds = { path = "../../crates/nds" }
