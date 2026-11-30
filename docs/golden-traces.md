@@ -170,12 +170,43 @@ These fields are not in v1 rows. Each is either out of the schema or not documen
 export DUST_HEADLESS=~/dust/target/release/dust-headless
 rescue-trace-harness capture dump.nds --make-state floor1.state --firmware fw.bin
 rescue-trace-harness capture dump.nds movement.jsonl --state floor1.state --firmware fw.bin \
-    --turn-inputs verification/v7-trace/movement_inputs.txt --frames 1700 --scenario movement
+    --turn-inputs verification/v7-trace/movement_inputs.txt --frames 1700 --scenario movement \
+    [--turn-reference py-movement.jsonl]
 ```
 
-`fw.bin` is DeSmuME's built-in firmware (`NDS_InitDefaultFirmware` in libdesmume, MAC `00:09:BF:12:34:56`), written to a file outside the repository. Without it dust's built-in firmware has a zero MAC and the boot seed stays 0. The header says `emulator.name` `dust (dust-headless)`.
+`fw.bin` is DeSmuME's built-in firmware (`NDS_InitDefaultFirmware` in libdesmume, MAC `00:09:BF:12:34:56`), written to a file outside the repository. Without it dust's built-in firmware has a zero MAC and the boot seed stays 0. The header says `emulator.name` `dust (dust-headless)`. The header's boot inputs are `boot_to_dungeon.txt`, as with py-desmume.
 
-**Runtime, 2026-11-30 (#661).** With that firmware, the dust boot seed equals DeSmuME's (`0009bf123456`), and every dust capture of `turn_inputs`, `movement` and `combat_attack` passes the read-back check and `retail_trace.check` (every RNG pair reachable, floor seed from the run seed on the first call). The rows **do not match** the py-desmume captures: the boot inputs are frame numbers, and dust reaches the dungeon 80 frames earlier (24880 against 24960), so the same inputs make another game (leader species 155, partner 1 in dust; 158 and 4 in DeSmuME) on another floor. A row-for-row match needs boot inputs timed for dust, or a boot that waits on game state instead of frame numbers.
+**Why frame numbers are not enough.** dust runs the same game code with other timing: the boot seed is set 2 frames later, card loads and some scenes take fewer frames, and DeSmuME has lag frames in the dungeon where dust has none. The boot inputs mash Start and A every 30 to 40 frames, so a press that DeSmuME ignored (a text box still printing) lands on a ready box in dust, and the run drifts: with the frame-timed inputs dust got leader species 155 and partner 1 (DeSmuME 158 and 4), another run seed and another floor. The quiz questions, the nature and the run seed come from the global LCG (`sPRNGState`, [`rng.md`](re/rng.md)), which the VBlank handler steps 2 or 4 times a frame (4 while the key sum at `0x020DF89C` has a bit of `0xC2` set) and display code steps more, so they depend on the exact frame of each press.
+
+**The synced boot** ([`apps/trace-harness/src/boot_sync.rs`](../apps/trace-harness/src/boot_sync.rs)). `verification/v7-trace/boot_to_dungeon.sync.txt` is DeSmuME's reference, made once with py-desmume by [`boot_sync_ref.py`](../verification/v7-trace/boot_sync_ref.py) (LCG indices and states and script opcodes, no game data). For each boot input line it gives the LCG index (steps from the boot seed `0xF1EB`) before that frame; it also gives the LCG state at each checkpoint (the 9 calls of `GenerateNewQuestionOrGender` `0206C590`, `RevealPersonality` `0206C394`, the run-seed `Rand32Bit` call `0206DEA8`) and each ground-script opcode dispatch (`02142344`, 603 of them) with its LCG index. `capture --make-state` (and `capture` without `--state`):
+
+- presses each key on the first frame whose LCG index reaches the line's index, and releases it after as many frames as in DeSmuME, so the key sum stays the same;
+- checks each LCG checkpoint, and that the script opcodes run in DeSmuME's order and after as many presses (a dispatch within 150 LCG steps of a press may fall on either side of it; timer-driven scripts drift a few frames);
+- on a mismatch, rewinds to just before the last press and moves it by up to 8 frames, then the press before it (up to 4 presses back); the presses after a moved one move with it;
+- at the run-seed draw, sets `sPRNGState` to DeSmuME's value. The draw follows the dungeon load (the burst of 118 LCG steps at index 98436 in both emulators), which takes dust about 2 frames less (96 steps to the draw against 104), and no press reaches the LCG there: the key sum already gives 4 steps a frame. This is the only write to game state; the sidecar's `runSeedPinnedFrom` records dust's own value, `movedPresses` any moved press;
+- stops after the draw, once the dungeon exists and the LCG index has passed DeSmuME's at its state frame (98638), and saves the state there.
+
+`--boot-sync none` replays the boot by frame number instead; `--boot-sync FILE` takes another reference (it must be made from the same boot inputs).
+
+**Turn inputs.** The scenario inputs count frames from the state. dust plays a turn in fewer frames than DeSmuME (no lag frames), so over a scenario the frames drift by more than a press interval (30 frames by the 30th row of `movement`). `--turn-reference TRACE` (a capture of the same scenario from another emulator, here the py-desmume baseline) times each press from the row before it in that trace, and each release from its press; only the trace's row frames are read. Without it the inputs are timed from the state.
+
+**Runtime, 2026-11-30 (#661).** dust `b9052c9`, the supported dump, DeSmuME's firmware. `capture --make-state`: every quiz checkpoint matched by LCG timing alone; one script check failed (the text box closed by the A at boot frame 24790 took the press in dust, not in DeSmuME) and pressing it 1 frame earlier fixed it; the run-seed draw was pinned (dust's state `FB433107`, LCG index 98644, DeSmuME's `CA5AFDB9`, 98658); state saved at dust frame 24966; 2.5 minutes. With `--turn-reference` the three scenarios against the py-desmume baseline (`compare.py`, all rows):
+
+| Scenario | Rows (py, dust) | Rows equal on game-logic fields | Fields that differ |
+|---|---|---|---|
+| `turn_inputs` | 256, 256 | 256 | `frame`, `sPRNGState`, `tilesSha256` |
+| `movement` | 67, 67 | 67 | `frame`, `sPRNGState`, `tilesSha256` |
+| `combat_attack` | 24, 24 | 24 | `frame`, `sPRNGState`, `tilesSha256` |
+
+Leader species 158, partner 4, run seed 16744634 and floor seed 14307067 in both. The three fields left out are timing, not game logic:
+
+- `frame` is the capture's frame counter.
+- `sPRNGState` is the global LCG. On a floor it is stepped by the VBlank handler and display code every frame ([`rng.md`](re/rng.md), callers on a floor), so it follows the frame count, which differs (dust has no lag frames). The dungeon LCG, the seeds and the preseed, which drive the floor and the AI, match on every row.
+- `tilesSha256` hashes the tile grid, which includes the `+4` byte of each tile. Dumped at the first row of `turn_inputs` in both emulators, the 35840-byte grids differ **only** at tile offset `+4` (1037 of 1792 tiles); terrain, spawn flags and room bytes are equal. `+4` is drawn with `RandInt(4)` from the global LCG (`021492EC`, the graphic variant in [`rng.md`](re/rng.md), there a red hypothesis), so it follows the frame count too. Two py-desmume runs from the same state already differ there (`85c928743ae9e792` in `turn_inputs`, `52da45b7b2e67f9b` in `movement`).
+
+Without `--turn-reference`, `turn_inputs` still matches on all rows; `movement` matches 31 rows (then a D-pad press lands on another turn) and `combat_attack` 23 (the 24th row's action falls inside dust's 800 frames and outside DeSmuME's). Not checked: other firmware or MACs, other boot input files (a new one needs a new sync file from py-desmume), and whether a dust-only scenario without a reference trace reproduces DeSmuME (it does not need to).
+
+**dust notes.** An exec hook registered before `Emu::load_state` did not fire on overlay code (`0x02142344`); register hooks after loading a state. `Emu` removes its hooks when it drops, so its `dust-headless` exits (a handler holds a session clone).
 
 ## Leader-only replay (#348)
 

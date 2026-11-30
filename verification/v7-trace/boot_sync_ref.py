@@ -4,8 +4,9 @@
 Replays the boot inputs from power-on in py-desmume, as capture_golden.py --make-state
 does, and writes, for each input line, the global-LCG index (steps from the boot seed)
 before that frame runs. It also writes the LCG state each time the ARM9 reaches a
-checkpoint (the quiz question pick, the nature pick, the run-seed draw), and the index
-after the frame capture_golden.py saves its state on.
+checkpoint (the quiz question pick, the nature pick, the run-seed draw), each ground-script
+opcode dispatch with its LCG index, and the index after the
+frame capture_golden.py saves its state on.
 
 `rescue-trace-harness capture --make-state` (dust) presses each key on the frame where the
 LCG index reaches the line's index instead of on the line's frame, and checks the
@@ -31,6 +32,8 @@ SEED_SOURCE = 0x027FFCF4
 # run seed in RunDungeon_Async (docs/re/rng.md).
 CHECKPOINTS = (0x0206C590, 0x0206C394, 0x0206DEA8)
 RUN_SEED_DRAW = 0x0206DEA8
+# The ground-script interpreter's opcode dispatch, r2 = opcode (docs/re/scripts.md).
+SCRIPT_DISPATCH = 0x02142344
 
 
 def seed_state(mac):
@@ -68,7 +71,7 @@ def main():
 
     for addr in CHECKPOINTS:
         emu.memory.register_exec(addr, hook(addr))
-
+    scripts = []
     seed = state = None
     index = 0
 
@@ -81,6 +84,13 @@ def main():
             state = (state * MUL + 1) & 0xFFFFFFFF
             index += 1
         sys.exit("lost the LCG")
+
+    def on_dispatch(*_):
+        if seed is not None:
+            catch_up()
+            scripts.append((index, emu.memory.register_arm9.r2 & 0xFF))
+
+    emu.memory.register_exec(SCRIPT_DISPATCH, on_dispatch)
 
     indices = []
     save = None
@@ -111,14 +121,18 @@ def main():
         out.write("# seed STATE: the LCG state SeedRng sets.\n")
         out.write("# input FRAME INDEX KEYS: a boot_to_dungeon.txt line and the LCG index before that frame.\n")
         out.write("# check ADDR STATE: sPRNGState each time the ARM9 reaches ADDR, in order.\n")
+        out.write("# script INDEX OPCODE: a ground-script dispatch and the LCG index when it ran, in order.\n")
         out.write("# save FRAME INDEX: capture_golden.py's state frame and the LCG index after it.\n")
         out.write(f"seed {seed:08x}\n")
         for (frame, keys), idx in zip(lines, indices):
             out.write(f"input {frame} {idx} {' '.join(keys)}\n")
         for addr, value in checks:
             out.write(f"check {addr:08x} {value:08x}\n")
+        for n, op in scripts:
+            out.write(f"script {n} {op:02x}\n")
         out.write(f"save {save[0]} {save[1]}\n")
-    print(f"{len(indices)} inputs, {len(checks)} checks, save {save}", file=sys.stderr)
+    print(f"{len(indices)} inputs, {len(checks)} checks, {len(scripts)} dispatches, save {save}",
+          file=sys.stderr)
 
 
 if __name__ == "__main__":

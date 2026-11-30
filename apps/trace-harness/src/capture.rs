@@ -47,7 +47,7 @@ pub const DUST_REV: &str = "b9052c9d37f7c2aff3d16e25e14cac41ae15750a";
 
 const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE
        rescue-trace-harness capture ROM OUT [--state STATE] [--scenario NAME]
-                                    [--turn-inputs FILE] [--frames N]
+                                    [--turn-inputs FILE] [--frames N] [--turn-reference TRACE]
   common: [--firmware FILE] [--save FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
           [--max-boot-frames N]; dust-headless from $DUST_HEADLESS or PATH";
 
@@ -63,6 +63,9 @@ pub struct Args {
     /// DeSmuME's LCG reference for the boot; `None` replays the boot by frame number.
     pub boot_sync: Option<PathBuf>,
     pub turn_inputs: PathBuf,
+    /// A trace of the same scenario from another emulator: each turn input is then timed from
+    /// the turn row before it in that trace, not from the state.
+    pub turn_reference: Option<PathBuf>,
     pub frames: u32,
     pub max_boot_frames: u32,
     pub firmware: Option<PathBuf>,
@@ -84,6 +87,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         boot_inputs: v7_dir().join("boot_to_dungeon.txt"),
         boot_sync: Some(v7_dir().join("boot_to_dungeon.sync.txt")),
         turn_inputs: v7_dir().join("turn_inputs.txt"),
+        turn_reference: None,
         frames: 3000,
         max_boot_frames: 30000,
         firmware: None,
@@ -111,6 +115,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--boot-inputs" => a.boot_inputs = value.into(),
             "--boot-sync" => a.boot_sync = (value != "none").then(|| value.into()),
             "--turn-inputs" => a.turn_inputs = value.into(),
+            "--turn-reference" => a.turn_reference = Some(value.into()),
             "--frames" => a.frames = number()?,
             "--max-boot-frames" => a.max_boot_frames = number()?,
             "--firmware" => a.firmware = Some(value.into()),
@@ -195,21 +200,22 @@ fn read_seed(emu: &Emu, before_frame: u32) -> Result<(Vec<u8>, u32), String> {
 }
 
 /// Plays the boot from the frame after the seed until the dungeon exists: synced to DeSmuME's
-/// LCG with `--boot-sync`, else by frame number. Returns the state frame.
+/// LCG with `--boot-sync`, else by frame number.
 fn boot(
     emu: &Emu,
     a: &Args,
     boot_lines: &[String],
     seed: &[u8],
     seed_frame: u32,
-) -> Result<u32, String> {
+) -> Result<boot_sync::Boot, String> {
     let Some(path) = &a.boot_sync else {
-        return boot_to_dungeon(
-            emu,
-            &inputs(&a.boot_inputs)?,
-            seed_frame + 1,
-            a.max_boot_frames,
-        );
+        let boot = inputs(&a.boot_inputs)?;
+        let frame = boot_to_dungeon(emu, &boot, seed_frame + 1, a.max_boot_frames)?;
+        return Ok(boot_sync::Boot {
+            frame,
+            run_seed_pinned: None,
+            moved: Vec::new(),
+        });
     };
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let sync = boot_sync::parse_sync(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -265,12 +271,24 @@ fn leader_action(ram: &Ram, dungeon: u32) -> rt::Result<Option<Value>> {
 fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), String> {
     let boot_lines = read_input_lines(&a.boot_inputs)?;
     let (seed, seed_frame) = read_seed(emu, first_input_frame(&boot_lines)?)?;
-    let dungeon_frame = boot(emu, a, &boot_lines, &seed, seed_frame)?;
+    let booted = boot(emu, a, &boot_lines, &seed, seed_frame)?;
+    let dungeon_frame = booted.frame;
     emu.save_state(state).map_err(|e| e.to_string())?;
     let side = json!({
         "rom": {"sha1": sha1}, "bootInputs": boot_lines,
         "initialSeed": hex(&seed), "dungeonFrame": dungeon_frame,
+        "bootSync": a.boot_sync.is_some(),
+        "movedPresses": booted.moved.iter()
+            .map(|(line, frames)| json!({"line": line, "frames": frames}))
+            .collect::<Vec<_>>(),
+        "runSeedPinnedFrom": booted.run_seed_pinned.map(|v| format!("{v:08x}")),
     });
+    for (line, frames) in &booted.moved {
+        eprintln!("boot line \"{line}\" pressed {frames:+} frames off its LCG index");
+    }
+    if let Some(v) = booted.run_seed_pinned {
+        eprintln!("run-seed draw: dust's LCG {v:08X} set to DeSmuME's");
+    }
     let side_path = sidecar(state);
     std::fs::write(&side_path, format!("{side:#}\n"))
         .map_err(|e| format!("{}: {e}", side_path.display()))?;
@@ -323,6 +341,14 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
     };
     let turn_lines = read_input_lines(&a.turn_inputs)?;
     let turns = inputs(&a.turn_inputs)?;
+    let anchored = match &a.turn_reference {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(anchor_inputs(&turns, &row_frames(&text)?))
+        }
+        None => None,
+    };
 
     let (seed, seed_frame) = read_seed(emu, first_input_frame(&boot_lines)?)?;
     match &a.state {
@@ -380,10 +406,33 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     emu.register_exec(ACTION_HOOK, action_hook)
         .map_err(|e| e.to_string())?;
+    // Anchored inputs: (next input, dust frame of each row so far is in `rec`).
+    let mut next = 0;
     for f in 0..a.frames {
         lock(&rec).frame = f;
-        if let Some(&mask) = turns.get(&f) {
-            emu.keypad_update(mask).map_err(|e| e.to_string())?;
+        match &anchored {
+            None => {
+                if let Some(&mask) = turns.get(&f) {
+                    emu.keypad_update(mask).map_err(|e| e.to_string())?;
+                }
+            }
+            Some(list) => {
+                let r = lock(&rec);
+                while let Some(input) = list.get(next) {
+                    let base = match input.rows {
+                        0 => 0,
+                        n if r.rows.len() >= n => {
+                            r.rows[n - 1]["frame"].as_u64().unwrap_or(0) as u32
+                        }
+                        _ => break,
+                    };
+                    if f < base + input.offset {
+                        break;
+                    }
+                    emu.keypad_update(input.mask).map_err(|e| e.to_string())?;
+                    next += 1;
+                }
+            }
         }
         emu.cycle().map_err(|e| e.to_string())?;
     }
@@ -421,6 +470,50 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
         Sha1::of_bytes(text.as_bytes())
     );
     Ok(())
+}
+
+/// One turn input timed from a reference trace: applied `offset` frames after the dust frame of
+/// row `rows` (counting from 1; 0 means from the state).
+#[derive(Debug, PartialEq)]
+pub struct AnchoredInput {
+    pub rows: usize,
+    pub offset: u32,
+    pub mask: u32,
+}
+
+/// The `frame` of each row of a golden trace (JSON Lines, header first).
+pub fn row_frames(text: &str) -> Result<Vec<u32>, String> {
+    text.lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let row: Value =
+                serde_json::from_str(l).map_err(|e| format!("reference trace: {e}"))?;
+            row["frame"]
+                .as_u64()
+                .and_then(|f| u32::try_from(f).ok())
+                .ok_or_else(|| "reference trace: a row has no frame".to_owned())
+        })
+        .collect()
+}
+
+/// Times each input from the last reference row before its frame (a row at frame F fires
+/// after the input of frame F). The emulators run turns at different speeds (dust has no lag
+/// frames where DeSmuME has), so frame numbers from the state drift apart over a scenario;
+/// the turn rows do not.
+pub fn anchor_inputs(inputs: &BTreeMap<u32, u32>, row_frames: &[u32]) -> Vec<AnchoredInput> {
+    inputs
+        .iter()
+        .map(|(&frame, &mask)| {
+            let rows = row_frames.partition_point(|&r| r < frame);
+            let base = rows.checked_sub(1).map_or(0, |i| row_frames[i]);
+            AnchoredInput {
+                rows,
+                offset: frame - base,
+                mask,
+            }
+        })
+        .collect()
 }
 
 /// Reads the file back with `rescue-trace` and compares it with what was written.
@@ -487,6 +580,25 @@ mod tests {
         assert!(parse_args(&args(&["rom.nds", "out", "--make-state", "s"])).is_err());
         assert!(parse_args(&args(&["rom.nds", "out", "--frames", "x"])).is_err());
         assert!(parse_args(&args(&["rom.nds", "out", "--bogus", "1"])).is_err());
+    }
+
+    #[test]
+    fn anchors_inputs_on_reference_rows() {
+        let trace = "{\"h\":1}\n{\"frame\":315}\n{\"frame\":315}\n{\"frame\":401}\n";
+        let frames = row_frames(trace).unwrap();
+        assert_eq!(frames, [315, 315, 401]);
+        let inputs = BTreeMap::from([(300, 1), (315, 0), (400, 0x80), (406, 0)]);
+        let got = anchor_inputs(&inputs, &frames);
+        let want = |rows, offset, mask| AnchoredInput { rows, offset, mask };
+        assert_eq!(
+            got,
+            [
+                want(0, 300, 1),
+                want(0, 315, 0),
+                want(2, 85, 0x80),
+                want(3, 5, 0)
+            ]
+        );
     }
 
     #[test]

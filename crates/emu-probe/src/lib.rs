@@ -178,7 +178,20 @@ pub struct Emu {
     // Dropped before the runtime: a launched dust-headless is killed with the session.
     session: Session,
     errors: Arc<Mutex<Vec<Error>>>,
+    /// Removed on drop: a handler holds a [`Ram`], so a session clone, which would keep the
+    /// server process alive.
+    hooks: Mutex<Vec<HookId>>,
     rt: Runtime,
+}
+
+impl Drop for Emu {
+    fn drop(&mut self) {
+        let hooks = std::mem::take(&mut *self.hooks.lock().unwrap_or_else(PoisonError::into_inner));
+        for hook in hooks {
+            // The server goes away with the session anyway; nothing to do on failure.
+            let _ = self.rt.block_on(self.session.remove_hook(hook));
+        }
+    }
 }
 
 impl Emu {
@@ -190,6 +203,7 @@ impl Emu {
         Ok(Emu {
             session,
             errors: Arc::default(),
+            hooks: Mutex::default(),
             rt,
         })
     }
@@ -249,7 +263,12 @@ impl Emu {
                 });
             }
         };
-        self.block_on(self.session.on_exec(Cpu::Arm9, addr, &[], on_hit))
+        let id = self.block_on(self.session.on_exec(Cpu::Arm9, addr, &[], on_hit))?;
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        Ok(id)
     }
 
     /// Writes a dust state file (with the cartridge save). Paths are read by the server.
@@ -257,7 +276,9 @@ impl Emu {
         self.block_on(self.session.save_state(path, true))
     }
 
-    /// Loads a state from [`Emu::save_state`]. DeSmuME `.dst` files do not load.
+    /// Loads a state from [`Emu::save_state`]. DeSmuME `.dst` files do not load. Register
+    /// exec hooks on overlay code after this: one registered before did not fire in dust
+    /// (seen on overlay 0, `0x02142344`, #661).
     pub fn load_state(&self, path: impl AsRef<Path>) -> Result<()> {
         self.block_on(self.session.load_state(path)).map(drop)
     }
@@ -273,7 +294,8 @@ impl Emu {
     }
 }
 
-/// Main RAM reads as the ARM9 sees them (`retail_trace.Ram`). Usable from hook handlers.
+/// Main RAM as the ARM9 sees it (`retail_trace.Ram`, plus a word write). Usable from hook
+/// handlers.
 #[derive(Clone)]
 pub struct Ram {
     session: Session,
@@ -299,6 +321,11 @@ impl Ram {
 
     pub fn u32(&self, addr: u32) -> Result<u32> {
         self.handle.block_on(self.session.read_u32(Cpu::Arm9, addr))
+    }
+
+    pub fn write_u32(&self, addr: u32, value: u32) -> Result<()> {
+        self.handle
+            .block_on(self.session.write_u32(Cpu::Arm9, addr, value))
     }
 }
 

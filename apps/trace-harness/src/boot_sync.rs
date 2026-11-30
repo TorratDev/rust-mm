@@ -14,11 +14,23 @@
 //! - presses each key on the first frame whose LCG index reaches the line's index;
 //! - releases it after the same number of frames as in DeSmuME, so the key sum the VBlank
 //!   handler tests (`0x020DF89C`) stays the same;
-//! - compares the LCG state at each checkpoint with DeSmuME's. On a mismatch it rewinds to
-//!   just before the last press and moves that press by up to [`MAX_SHIFT`] frames.
+//! - compares the LCG state at each checkpoint with DeSmuME's, and checks that the
+//!   ground-script opcodes run in DeSmuME's order and after as many key presses as in
+//!   DeSmuME (a text box that took a press in one emulator and not the other shows here).
+//!   A dispatch within [`SCRIPT_TOLERANCE`] LCG steps of a press may fall on either side of
+//!   it: timer-driven scripts drift a few frames between the emulators. On a mismatch it
+//!   rewinds to just before the last press and moves it by up to [`MAX_SHIFT`] frames; if
+//!   no shift helps, it moves the press before it, back to [`MAX_MARKS`] presses. The presses
+//!   after a moved one move with it (their LCG indices are offset by as many steps).
 //!
-//! It stops once the dungeon exists and the LCG index has reached the one after DeSmuME's
-//! state frame, then plays on to the run-seed draw to check it, and returns to the stop.
+//! The run seed is the exception. It is drawn after the dungeon load, which takes dust fewer
+//! frames than DeSmuME (about 2, runtime #661), and no key press reaches the LCG there (the
+//! VBlank handler already takes its 4 steps a frame). So at the draw the boot sets
+//! `sPRNGState` to DeSmuME's value and reports it ([`Boot::run_seed_pinned`]); every earlier
+//! checkpoint is met by timing alone.
+//!
+//! It stops after the run-seed draw, once the dungeon exists and the LCG index has reached
+//! the one after DeSmuME's state frame.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -26,8 +38,15 @@ use rescue_emu_probe::{self as rt, Emu, LcgClock, StateBytes};
 
 /// The run-seed `Rand32Bit` call in `RunDungeon_Async`; only its first hit is a checkpoint.
 pub const RUN_SEED_DRAW: u32 = 0x0206_DEA8;
+/// The ground-script interpreter's opcode dispatch, `r2` = opcode (docs/re/scripts.md).
+pub const SCRIPT_DISPATCH: u32 = 0x0214_2344;
+/// How close (LCG steps, about 4 to 6 a frame) to a press a script dispatch may fall on the
+/// other side of it than in DeSmuME.
+pub const SCRIPT_TOLERANCE: u64 = 150;
 /// How far (frames) a press may move to make a checkpoint match.
 pub const MAX_SHIFT: i32 = 8;
+/// Rewind points kept: a mismatch may move any of the last this many presses.
+const MAX_MARKS: usize = 4;
 /// Rewind point: taken when the LCG is this many steps short of the next press.
 const MARGIN: u64 = 16;
 /// The LCG never jumps further than this in one frame (the largest seen is about 120).
@@ -40,6 +59,8 @@ pub struct Sync {
     pub inputs: Vec<SyncInput>,
     /// (address, LCG state when the ARM9 reaches it), in order.
     pub checks: Vec<(u32, u32)>,
+    /// (LCG index, opcode) of each ground-script dispatch after the seed, in order.
+    pub scripts: Vec<(u64, u8)>,
     /// DeSmuME's state frame and the LCG index after it.
     pub save_frame: u32,
     pub save_index: u64,
@@ -56,7 +77,7 @@ pub struct SyncInput {
 
 pub fn parse_sync(text: &str) -> Result<Sync, String> {
     let (mut seed, mut save) = (None, None);
-    let (mut inputs, mut checks) = (Vec::new(), Vec::new());
+    let (mut inputs, mut checks, mut scripts) = (Vec::new(), Vec::new(), Vec::new());
     for (n, raw) in text.lines().enumerate() {
         let bad = |what: &str| format!("sync line {}: {what}: {raw}", n + 1);
         let words: Vec<&str> = raw
@@ -88,6 +109,12 @@ pub fn parse_sync(text: &str) -> Result<Sync, String> {
                 });
             }
             ["check", addr, state] => checks.push((hex(addr)?, hex(state)?)),
+            ["script", index, op] => {
+                scripts.push((
+                    num(index)?,
+                    u8::try_from(hex(op)?).map_err(|_| bad("opcode"))?,
+                ));
+            }
             ["save", frame, index] => save = Some((num(frame)?, num(index)?)),
             _ => return Err(bad("unknown line")),
         }
@@ -97,6 +124,7 @@ pub fn parse_sync(text: &str) -> Result<Sync, String> {
         seed: seed.ok_or("sync file has no seed line")?,
         inputs,
         checks,
+        scripts,
         save_frame: u32::try_from(save_frame).map_err(|_| "save frame too large")?,
         save_index,
     })
@@ -121,12 +149,70 @@ pub fn check_matches(sync: &Sync, boot_lines: &[String]) -> Result<(), String> {
     }
 }
 
+/// Checkpoint progress; [`Copy`] parts are saved with each rewind point.
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    next: usize,
+    run_seed_seen: bool,
+    script_next: usize,
+    presses: usize,
+}
+
+/// What [`boot`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Boot {
+    /// The frame the emulator is left on.
+    pub frame: u32,
+    /// dust's `sPRNGState` at the run-seed draw, when it differed from DeSmuME's and was set to
+    /// DeSmuME's.
+    pub run_seed_pinned: Option<u32>,
+    /// Presses moved to meet a checkpoint, as (boot line, frames).
+    pub moved: Vec<(String, i32)>,
+}
+
 #[derive(Default)]
 struct Checks {
     expected: Vec<(u32, u32)>,
-    next: usize,
-    run_seed_seen: bool,
+    scripts: Vec<(u64, u8)>,
+    /// DeSmuME's LCG index of each press, and dust's for those made so far.
+    press_targets: Vec<u64>,
+    press_indices: Vec<u64>,
+    at: Progress,
+    run_seed_pinned: Option<u32>,
+    /// The LCG clock, once seeded; shared with the hooks.
+    clock: Option<LcgClock>,
     mismatch: Option<String>,
+}
+
+impl Checks {
+    /// Why a dispatch of `op` at dust LCG index `index` differs from DeSmuME's
+    /// (`want_op` at `want_index`), or `None`.
+    fn script_mismatch(&self, want_index: u64, want_op: u8, op: u8, index: u64) -> Option<String> {
+        if op != want_op {
+            return Some(format!(
+                "DeSmuME ran opcode {want_op:02X}, dust ran {op:02X}"
+            ));
+        }
+        let want_presses = self.press_targets.partition_point(|&p| p <= want_index);
+        let got = self.at.presses;
+        if got == want_presses {
+            return None;
+        }
+        // The press between the two counts, where dust made it or will make it.
+        let between = got.min(want_presses);
+        let press_index = self
+            .press_indices
+            .get(between)
+            .or(self.press_targets.get(between))
+            .copied()
+            .unwrap_or(u64::MAX);
+        if got.abs_diff(want_presses) == 1 && index.abs_diff(press_index) <= SCRIPT_TOLERANCE {
+            return None;
+        }
+        Some(format!(
+            "opcode {op:02X} ran after {want_presses} presses in DeSmuME, after {got} in dust"
+        ))
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -140,11 +226,12 @@ struct Mark {
     clock: LcgClock,
     step: usize,
     held: u32,
-    checks_next: usize,
-    run_seed_seen: bool,
+    progress: Progress,
     /// First frame whose LCG index reached the press's index.
     first_due: Option<u32>,
     attempt: usize,
+    /// [`carry`](boot) when the point was taken.
+    carry: i64,
 }
 
 /// Frame shifts tried in order: 0, -1, 1, -2, 2, ...
@@ -154,14 +241,50 @@ fn shift(attempt: usize) -> Option<i32> {
     (s.abs() <= MAX_SHIFT).then_some(s)
 }
 
-/// Runs the synced boot from frame `start` (after the boot seed is set). Returns the frame the
-/// emulator is left on: the dungeon exists and the LCG index is DeSmuME's at its state frame.
-pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, String> {
+/// Runs the synced boot from frame `start` (after the boot seed is set) until the run seed is
+/// drawn, the dungeon exists and the LCG index has reached DeSmuME's at its state frame.
+pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot, String> {
     let e = |err: rt::Error| err.to_string();
     let checks = Arc::new(Mutex::new(Checks {
         expected: sync.checks.clone(),
+        scripts: sync.scripts.clone(),
+        press_targets: sync
+            .inputs
+            .iter()
+            .filter(|i| i.mask != 0)
+            .map(|i| i.index)
+            .collect(),
         ..Default::default()
     }));
+    if !sync.scripts.is_empty() {
+        let checks = Arc::clone(&checks);
+        emu.register_exec(SCRIPT_DISPATCH, move |ram, hit| {
+            let mut c = lock(&checks);
+            let Some(mut clock) = c.clock else {
+                return Ok(()); // before the seed, as in boot_sync_ref.py
+            };
+            if clock
+                .advance_to(ram.u32(rt::S_PRNG)?, MAX_STEPS_PER_FRAME)
+                .is_none()
+            {
+                c.mismatch
+                    .get_or_insert_with(|| "the global LCG left the boot seed's sequence".into());
+                return Ok(());
+            }
+            let op = (hit.regs.gprs[2] & 0xFF) as u8;
+            let k = c.at.script_next;
+            if let Some(&(want_index, want_op)) = c.scripts.get(k) {
+                if c.mismatch.is_none()
+                    && let Some(why) = c.script_mismatch(want_index, want_op, op, clock.index)
+                {
+                    c.mismatch = Some(format!("script dispatch {k}: {why}"));
+                }
+                c.at.script_next += 1;
+            }
+            Ok(())
+        })
+        .map_err(e)?;
+    }
     let mut addrs: Vec<u32> = sync.checks.iter().map(|c| c.0).collect();
     addrs.sort_unstable();
     addrs.dedup();
@@ -170,22 +293,25 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
         emu.register_exec(addr, move |ram, _| {
             let mut c = lock(&checks);
             if addr == RUN_SEED_DRAW {
-                if c.run_seed_seen {
+                if c.at.run_seed_seen {
                     return Ok(());
                 }
-                c.run_seed_seen = true;
+                c.at.run_seed_seen = true;
             }
-            let Some(&(want_addr, want)) = c.expected.get(c.next) else {
+            let Some(&(want_addr, want)) = c.expected.get(c.at.next) else {
                 return Ok(());
             };
             let got = ram.u32(rt::S_PRNG)?;
-            if c.mismatch.is_none() && (want_addr, want) != (addr, got) {
+            if addr == RUN_SEED_DRAW && want_addr == addr && got != want {
+                ram.write_u32(rt::S_PRNG, want)?;
+                c.run_seed_pinned = Some(got);
+            } else if c.mismatch.is_none() && (want_addr, want) != (addr, got) {
                 c.mismatch = Some(format!(
                     "checkpoint {}: DeSmuME reached {want_addr:08X} with LCG {want:08X}, dust reached {addr:08X} with {got:08X}",
-                    c.next
+                    c.at.next
                 ));
             }
-            c.next += 1;
+            c.at.next += 1;
             Ok(())
         })
         .map_err(e)?;
@@ -196,8 +322,16 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
     let (mut frame, mut step, mut held) = (start, 0usize, 0u32);
     // Frame the previous input was applied on, for frame-relative releases.
     let mut last_applied = start;
-    let mut mark: Option<Mark> = None;
-    let mut stop: Option<(StateBytes, u32)> = None;
+    // Rewind points of the last presses, oldest first.
+    let mut marks: Vec<Mark> = Vec::new();
+    // While a mismatch is being retried: the step whose press is moved, and the checkpoint
+    // progress that clears it once passed.
+    let mut blame: Option<(usize, Progress)> = None;
+    // LCG steps a moved press put between dust and DeSmuME: the presses after it keep their
+    // place relative to the game, not to DeSmuME's index.
+    let mut carry: i64 = 0;
+    // (step, frames) of each press made off its LCG index to meet a checkpoint.
+    let mut moved: Vec<(usize, i32)> = Vec::new();
     while frame < max_frames {
         let value = ram.u32(rt::S_PRNG).map_err(e)?;
         // Before SeedRng runs the state is 0 or 1 (docs/re/rng.md).
@@ -208,44 +342,32 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
                 .ok_or_else(|| {
                     format!("frame {frame}: the global LCG left the boot seed's sequence")
                 })?;
+            lock(&checks).clock = Some(clock);
         }
-        if stop.is_none()
-            && clock.index >= sync.save_index
-            && ram.u32(rt::G_DUNGEON).map_err(e)? != 0
-        {
-            stop = Some((emu.save_state_bytes().map_err(e)?, frame));
-        }
-        if let Some((state, stop_frame)) = &stop {
-            let c = lock(&checks);
-            if c.next >= c.expected.len() {
-                drop(c);
-                emu.load_state_bytes(state).map_err(e)?;
-                return Ok(*stop_frame);
-            }
-        }
-
         if let Some(input) = sync.inputs.get(step).filter(|_| seeded) {
             let by_index = step == 0 || sync.inputs[step - 1].mask == 0;
             let due = if by_index {
-                if mark.as_ref().is_none_or(|m| m.step != step)
-                    && clock.index + MARGIN >= input.index
-                {
+                let target = input.index.saturating_add_signed(carry);
+                if marks.last().is_none_or(|m| m.step != step) && clock.index + MARGIN >= target {
+                    if marks.len() == MAX_MARKS {
+                        marks.remove(0);
+                    }
                     let c = lock(&checks);
-                    mark = Some(Mark {
+                    marks.push(Mark {
                         state: emu.save_state_bytes().map_err(e)?,
                         frame,
                         clock,
                         step,
                         held,
-                        checks_next: c.next,
-                        run_seed_seen: c.run_seed_seen,
+                        progress: c.at,
                         first_due: None,
                         attempt: 0,
+                        carry,
                     });
                 }
-                match mark.as_mut().filter(|m| m.step == step) {
+                match marks.last_mut().filter(|m| m.step == step) {
                     Some(m) => {
-                        if m.first_due.is_none() && clock.index >= input.index {
+                        if m.first_due.is_none() && clock.index >= target {
                             m.first_due = Some(frame);
                         }
                         m.first_due.is_some_and(|first| {
@@ -260,7 +382,21 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
                 frame >= last_applied + (input.frame - sync.inputs[step - 1].frame)
             };
             if due {
+                if let Some(m) = marks
+                    .last()
+                    .filter(|m| by_index && m.step == step && m.attempt > 0)
+                {
+                    moved.push((step, shift(m.attempt).unwrap_or(0)));
+                    let moved = i64::try_from(clock.index).unwrap_or(i64::MAX);
+                    let planned = i64::try_from(input.index).unwrap_or(i64::MAX) + m.carry;
+                    carry = m.carry + (moved - planned);
+                }
                 emu.keypad_update(input.mask).map_err(e)?;
+                if input.mask != 0 {
+                    let mut c = lock(&checks);
+                    c.at.presses += 1;
+                    c.press_indices.push(clock.index);
+                }
                 held = input.mask;
                 last_applied = frame;
                 step += 1;
@@ -269,41 +405,80 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
 
         emu.cycle().map_err(e)?;
         frame += 1;
+        {
+            let c = lock(&checks);
+            if c.mismatch.is_none()
+                && c.at.next >= c.expected.len()
+                && c.clock.is_some_and(|k| k.index >= sync.save_index)
+                && ram.u32(rt::G_DUNGEON).map_err(e)? != 0
+            {
+                let moved = moved
+                    .iter()
+                    .map(|&(s, frames)| (sync.inputs[s].line.clone(), frames))
+                    .collect();
+                return Ok(Boot {
+                    frame,
+                    run_seed_pinned: c.run_seed_pinned,
+                    moved,
+                });
+            }
+        }
 
         let mismatch = lock(&checks).mismatch.take();
         if let Some(why) = mismatch {
-            let m = mark
-                .as_mut()
-                .ok_or_else(|| format!("{why} (before any press)"))?;
-            m.attempt += 1;
-            if shift(m.attempt).is_none() {
-                return Err(format!(
-                    "{why}; no shift of the press for boot line \"{}\" within {MAX_SHIFT} frames matches",
-                    sync.inputs[m.step].line
-                ));
+            // Move the blamed press, else the last one; once its shifts are used up, the one
+            // before it (a text box can take or miss a press long before the checkpoint).
+            let mut at = match blame {
+                Some((blamed, _)) => marks.iter().rposition(|m| m.step == blamed),
+                None => marks.len().checked_sub(1),
             }
+            .ok_or_else(|| format!("{why} (no press to move)"))?;
+            loop {
+                marks[at].attempt += 1;
+                if shift(marks[at].attempt).is_some() {
+                    break;
+                }
+                marks[at].attempt = 0;
+                at = at.checked_sub(1).ok_or_else(|| {
+                    format!(
+                        "{why}; no shift within {MAX_SHIFT} frames of the last {} presses matches",
+                        marks.len()
+                    )
+                })?;
+            }
+            marks.truncate(at + 1);
+            let m = &marks[at];
+            eprintln!(
+                "boot sync: {why}; retrying boot line \"{}\" shifted {} frames",
+                sync.inputs[m.step].line,
+                shift(m.attempt).unwrap_or(0)
+            );
             emu.load_state_bytes(&m.state).map_err(e)?;
             emu.keypad_update(m.held).map_err(e)?;
-            (frame, clock, step, held) = (m.frame, m.clock, m.step, m.held);
+            (frame, clock, step, held, carry) = (m.frame, m.clock, m.step, m.held, m.carry);
+            moved.retain(|&(s, _)| s < m.step);
             let mut c = lock(&checks);
-            c.next = m.checks_next;
-            c.run_seed_seen = m.run_seed_seen;
+            blame = Some((m.step, blame.map_or(c.at, |b| b.1)));
+            c.clock = Some(clock);
+            c.at = m.progress;
+            if !c.at.run_seed_seen {
+                c.run_seed_pinned = None;
+            }
+            let presses = c.at.presses;
+            c.press_indices.truncate(presses);
             c.mismatch = None;
-            if stop.as_ref().is_some_and(|s| s.1 >= m.frame) {
-                stop = None;
+        } else if let Some((_, failed)) = blame {
+            let c = lock(&checks);
+            if c.at.next >= failed.next && c.at.script_next >= failed.script_next {
+                blame = None;
             }
         }
     }
     let c = lock(&checks);
     Err(format!(
-        "the synced boot did not finish in {max_frames} frames ({} of {} checkpoints, dungeon {})",
-        c.next,
-        c.expected.len(),
-        if stop.is_some() {
-            "reached"
-        } else {
-            "not reached"
-        }
+        "the synced boot did not finish in {max_frames} frames ({} of {} checkpoints)",
+        c.at.next,
+        c.expected.len()
     ))
 }
 
@@ -311,7 +486,7 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<u32, 
 mod tests {
     use super::*;
 
-    const TEXT: &str = "# c\nseed 0000f1eb\ninput 900 100 START\ninput 906 120 -\ncheck 0206c590 30bdcabf\nsave 24960 98638\n";
+    const TEXT: &str = "# c\nseed 0000f1eb\ninput 900 100 START\ninput 906 120 -\ncheck 0206c590 30bdcabf\nscript 1234 e4\nsave 24960 98638\n";
 
     #[test]
     fn parses_sync_file() {
@@ -319,6 +494,7 @@ mod tests {
         assert_eq!(s.seed, 0xF1EB);
         assert_eq!((s.save_frame, s.save_index), (24960, 98638));
         assert_eq!(s.checks, [(0x0206_C590, 0x30BD_CABF)]);
+        assert_eq!(s.scripts, [(1234, 0xE4)]);
         assert_eq!(s.inputs[0].line, "900 START");
         assert_eq!(
             (s.inputs[0].index, s.inputs[0].mask),
@@ -329,6 +505,22 @@ mod tests {
         assert!(check_matches(&s, &["900 A".into(), "906 -".into()]).is_err());
         assert!(parse_sync("seed 1\n").is_err());
         assert!(parse_sync("bogus\n").is_err());
+    }
+
+    #[test]
+    fn script_checks_allow_jitter_near_a_press_only() {
+        let mut c = Checks {
+            press_targets: vec![100, 200],
+            ..Default::default()
+        };
+        assert!(c.script_mismatch(150, 0x30, 0x31, 150).is_some()); // other opcode
+        assert!(c.script_mismatch(150, 0x30, 0x30, 98).is_none()); // just before press 1
+        assert!(c.script_mismatch(250, 0x30, 0x30, 50).is_some()); // a box closed two presses early
+        c.at.presses = 1;
+        c.press_indices = vec![102];
+        assert!(c.script_mismatch(150, 0x30, 0x30, 160).is_none());
+        assert!(c.script_mismatch(90, 0x30, 0x30, 110).is_none()); // just after press 1
+        assert!(c.script_mismatch(90, 0x30, 0x30, 300).is_some());
     }
 
     #[test]
