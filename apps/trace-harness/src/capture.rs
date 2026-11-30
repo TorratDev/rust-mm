@@ -43,7 +43,7 @@ pub const EMULATOR_NAME: &str = "dust (dust-headless)";
 /// The dust commit `dust-client` is pinned to in the workspace `Cargo.toml`; keep them equal.
 pub const DUST_REV: &str = "b9052c9d37f7c2aff3d16e25e14cac41ae15750a";
 
-const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE
+const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE [--settle-frames N]
        rescue-trace-harness capture ROM OUT [--state STATE] [--scenario NAME]
                                     [--turn-inputs FILE] [--frames N] [--turn-reference TRACE]
   common: [--firmware FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
@@ -66,6 +66,9 @@ pub struct Args {
     pub turn_reference: Option<PathBuf>,
     pub frames: u32,
     pub max_boot_frames: u32,
+    /// With `--make-state`: frames run after the dungeon setup before saving (the team spawns
+    /// about 40 frames after it; an RL start state needs the team, #667).
+    pub settle_frames: u32,
     pub firmware: Option<PathBuf>,
 }
 
@@ -87,6 +90,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         turn_reference: None,
         frames: 3000,
         max_boot_frames: 30000,
+        settle_frames: 0,
         firmware: None,
     };
     let mut positional = Vec::new();
@@ -114,6 +118,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--turn-reference" => a.turn_reference = Some(value.into()),
             "--frames" => a.frames = number()?,
             "--max-boot-frames" => a.max_boot_frames = number()?,
+            "--settle-frames" => a.settle_frames = number()?,
             "--firmware" => a.firmware = Some(value.into()),
             _ => return Err(format!("unknown option {arg}\n{USAGE}")),
         }
@@ -268,11 +273,14 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
     let (seed, seed_frame) = read_seed(emu, first_input_frame(&boot_lines)?)?;
     let booted = boot(emu, a, &boot_lines, &seed, seed_frame)?;
     let dungeon_frame = booted.frame;
+    for _ in 0..a.settle_frames {
+        emu.cycle().map_err(|e| e.to_string())?;
+    }
     emu.save_state(state).map_err(|e| e.to_string())?;
     let side = json!({
         "rom": {"sha1": sha1}, "bootInputs": boot_lines,
         "initialSeed": hex(&seed), "dungeonFrame": dungeon_frame,
-        "bootSync": a.boot_sync.is_some(),
+        "bootSync": a.boot_sync.is_some(), "settleFrames": a.settle_frames,
         "movedPresses": booted.moved.iter()
             .map(|(line, frames)| json!({"line": line, "frames": frames}))
             .collect::<Vec<_>>(),
@@ -283,7 +291,8 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
     std::fs::write(&side_path, format!("{side:#}\n"))
         .map_err(|e| format!("{}: {e}", side_path.display()))?;
     eprintln!(
-        "state saved at dungeon frame {dungeon_frame}: {}",
+        "state saved at dungeon frame {dungeon_frame} + {}: {}",
+        a.settle_frames,
         state.display()
     );
     Ok(())
@@ -584,6 +593,14 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(a.boot_sync, None);
+        let a = parse_args(&args(&[
+            "rom.nds",
+            "--make-state",
+            "s",
+            "--settle-frames",
+            "160",
+        ]));
+        assert_eq!(a.unwrap().settle_frames, 160);
     }
 
     #[test]

@@ -17,8 +17,10 @@ If that pointer ever differs, every address below except `dungeon_ptr` is wrong.
 | `leader_species`, `leader_hp`, `leader_max_hp`, `leader_exp` | info slot 0 `+0x02`, `+0x0E`, `+0x10`, `+0x18` | info array `gDungeon+0x68C`, stride `0x1D4` ([structs.md](../../docs/re/structs.md)) |
 | `partner_hp` | info slot 1 `+0x0E` | same |
 
-There is no known "enemies defeated" counter in the RE docs. `leader_exp` stands in for it: EXP
-only grows when a monster is defeated (`AddExpPoints`, [combat.md](../../docs/re/combat.md)).
+There is no known "enemies defeated" counter in the RE docs. `leader_exp` (written by
+`AddExpPoints`, [combat.md](../../docs/re/combat.md)) stands in for it: in the #667 run it rose
+by 15, 15, 16 and 7 while the leader attacked, and at no other time. That each rise is a
+defeat was not checked against the wild slots.
 
 ## Reward and episode end
 
@@ -30,6 +32,11 @@ diagonals, held 8 frames each.
 
 ## Start states
 
+The state must be taken after the team spawns: `--make-state` alone saves right after the
+dungeon setup (frame 24966 in dust), when the leader's info slot is still zero, so
+`leader_hp ≤ 0` would end every episode at once. `--settle-frames 160` runs on before saving
+(the leader's HP appears about 40 frames after the setup).
+
 States are ROM-derived, so they stay out of git (`docs/legal.md`). `scenario.json` reads
 `states/floor1.state`, relative to itself; `states` is ignored by git. Point it at a directory
 outside the repository:
@@ -38,7 +45,7 @@ outside the repository:
 export DUST_HEADLESS=~/Documents/github/dust/target/release/dust-headless
 mkdir -p ~/rescue-re/baselines/660/667
 rescue-trace-harness capture pmdb.nds --make-state ~/rescue-re/baselines/660/667/floor1.state \
-    --firmware desmume-default-fw.bin
+    --firmware desmume-default-fw.bin --settle-frames 160
 ln -sfn ~/rescue-re/baselines/660/667 games/blue-rescue-team/states
 ```
 
