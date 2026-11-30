@@ -17,3 +17,5 @@ rescue-formats.workspace = true
 rescue-nds = { path = "../../crates/nds" }
 rescue-trace = { path = "../../crates/trace" }
 serde_json.workspace = true
+rescue-emu-probe.workspace = true
+sha2.workspace = true

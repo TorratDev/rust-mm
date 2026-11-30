@@ -162,6 +162,21 @@ These fields are not in v1 rows. Each is either out of the schema or not documen
 - Windows setup, the save state and the self-test: [`scripts/README.md`](../scripts/README.md).
 - The capture script is `scripts/capture_golden.py`. It uses the emulator and the row reader in [`verification/v7-trace`](../verification/v7-trace).
 
+### On dust (#661)
+
+`rescue-trace-harness capture` is the Rust port of `capture_golden.py` on the dust emulator (#660). It runs `dust-headless` (from `$DUST_HEADLESS`, else `PATH`; build it in the dust repo with `cargo build --release -p dust-headless`) through `crates/emu-probe`, with the same arguments plus `--firmware`. DeSmuME `.dst` states do not load in dust, so make a dust state first:
+
+```sh
+export DUST_HEADLESS=~/dust/target/release/dust-headless
+rescue-trace-harness capture dump.nds --make-state floor1.state --firmware fw.bin
+rescue-trace-harness capture dump.nds movement.jsonl --state floor1.state --firmware fw.bin \
+    --turn-inputs verification/v7-trace/movement_inputs.txt --frames 1700 --scenario movement
+```
+
+`fw.bin` is DeSmuME's built-in firmware (`NDS_InitDefaultFirmware` in libdesmume, MAC `00:09:BF:12:34:56`), written to a file outside the repository. Without it dust's built-in firmware has a zero MAC and the boot seed stays 0. The header says `emulator.name` `dust (dust-headless)`.
+
+**Runtime, 2026-11-30 (#661).** With that firmware, the dust boot seed equals DeSmuME's (`0009bf123456`), and every dust capture of `turn_inputs`, `movement` and `combat_attack` passes the read-back check and `retail_trace.check` (every RNG pair reachable, floor seed from the run seed on the first call). The rows **do not match** the py-desmume captures: the boot inputs are frame numbers, and dust reaches the dungeon 80 frames earlier (24880 against 24960), so the same inputs make another game (leader species 155, partner 1 in dust; 158 and 4 in DeSmuME) on another floor. A row-for-row match needs boot inputs timed for dust, or a boot that waits on game state instead of frame numbers.
+
 ## Leader-only replay (#348)
 
 `rescue-trace-harness` compares every field of a row by default ([`Scope::All`](../apps/trace-harness/src/lib.rs)). A leader-only mode, `Scope::Leader` (`replay_with`), compares `team[0]` only: its position, species, level, HP and max HP. The belly is not in the trace, and the other monsters and the RNG are left out. The clock rules are the same in both modes.

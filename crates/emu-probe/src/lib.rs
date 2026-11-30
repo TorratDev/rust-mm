@@ -1,0 +1,357 @@
+//! Runtime probe toolkit on the dust emulator (#660, #661).
+//!
+//! dust runs as its own process (`dust-headless`); this crate drives it over gRPC through
+//! `dust-client`. The API follows the py-desmume probes in `verification/v7-trace`
+//! (`retail_trace.py`, `pydesmume_dump.py`) so ports stay close to line by line, but it is
+//! blocking, like py-desmume:
+//!
+//! | py-desmume | here |
+//! |---|---|
+//! | `DeSmuME(); emu.open(rom)` | [`Emu::launch`] |
+//! | `emu.cycle(with_joystick=False)` | [`Emu::cycle`] |
+//! | `emu.input.keypad_update(mask)` | [`Emu::keypad_update`] |
+//! | `emu.memory.register_exec(addr, cb)` | [`Emu::register_exec`] |
+//! | `emu.savestate.save_file` / `load_file` | [`Emu::save_state`] / [`Emu::load_state`] |
+//! | `retail_trace.Ram(emu)` | [`Emu::ram`] |
+//! | `keymask(Keys.KEY_A)` | [`keymask`]`(`[`keys::A`]`)` |
+//!
+//! Anything else `dust-client` offers (regs, writes, screenshots, saves) is on
+//! [`Emu::session`], run with [`Emu::block_on`].
+//!
+//! dust timing differs from DeSmuME: frame numbers differ, game-logic values should not.
+//! DeSmuME `.dst` states do not load in dust. The boot seed comes from the firmware MAC
+//! (docs/re/rng.md), so pass the firmware DeSmuME uses ([`SessionOptions::firmware`]).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub use dust_client::{
+    self, Cpu, Error, Hit, HookId, LaunchOptions, Result, Session, SessionOptions,
+};
+use serde_json::{Value, json};
+use tokio::runtime::{Handle, Runtime};
+
+// Addresses from docs/re/*.md (supported EUR dump only), as in retail_trace.py.
+/// `RunFractionalTurn_Async` (overlay 1).
+pub const TRIGGER: u32 = 0x0214_11BC;
+/// Pointer to the dungeon struct.
+pub const G_DUNGEON: u32 = 0x020E_0788;
+/// Global LCG state.
+pub const S_PRNG: u32 = 0x020D_F704;
+/// Dungeon LCG state (overlay 1).
+pub const G_DUNGEON_RNG: u32 = 0x021B_3F58;
+/// Dungeon preseed LCG state (overlay 1).
+pub const G_DUNGEON_PRESEED: u32 = 0x021B_3F5C;
+/// Tile grid offset and length in the dungeon struct.
+pub const TILES: u32 = 0x34B8;
+pub const TILES_LEN: u32 = 56 * 32 * 0x14;
+/// Team (4) and wild (16) entity pointer arrays in the dungeon struct.
+pub const TEAM: u32 = 0x11314;
+pub const WILD: u32 = 0x11324;
+/// Entity +0x70 is the info pointer.
+pub const ENTITY_INFO: u32 = 0x70;
+
+/// py-desmume's key numbers (`desmume.controls.Keys`); [`keymask`] turns one into a mask bit.
+pub mod keys {
+    pub const A: u32 = 1;
+    pub const B: u32 = 2;
+    pub const SELECT: u32 = 3;
+    pub const START: u32 = 4;
+    pub const RIGHT: u32 = 5;
+    pub const LEFT: u32 = 6;
+    pub const UP: u32 = 7;
+    pub const DOWN: u32 = 8;
+    pub const R: u32 = 9;
+    pub const L: u32 = 10;
+    pub const X: u32 = 11;
+    pub const Y: u32 = 12;
+}
+
+/// The keypad mask bit of a key, in py-desmume's order (what [`Emu::keypad_update`] takes).
+pub const fn keymask(key: u32) -> u32 {
+    1 << (key - 1)
+}
+
+/// A key by its input-file name (`A`, `START`, ...; any case).
+pub fn key_by_name(name: &str) -> Option<u32> {
+    use keys::*;
+    Some(match name.to_ascii_uppercase().as_str() {
+        "A" => A,
+        "B" => B,
+        "SELECT" => SELECT,
+        "START" => START,
+        "RIGHT" => RIGHT,
+        "LEFT" => LEFT,
+        "UP" => UP,
+        "DOWN" => DOWN,
+        "R" => R,
+        "L" => L,
+        "X" => X,
+        "Y" => Y,
+        _ => return None,
+    })
+}
+
+/// Reads an input file: frame -> keypad mask that takes effect on that frame.
+///
+/// One `FRAME KEY KEY ...` line per change, keys held until the next line, `-` releases all
+/// keys, `#` starts a comment.
+pub fn parse_inputs(path: impl AsRef<Path>) -> io::Result<BTreeMap<u32, u32>> {
+    let path = path.as_ref();
+    parse_inputs_str(&std::fs::read_to_string(path)?)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// [`parse_inputs`] on the file's text.
+pub fn parse_inputs_str(text: &str) -> io::Result<BTreeMap<u32, u32>> {
+    let bad = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut changes = BTreeMap::new();
+    for line in text.lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        let Some(frame) = words.next() else { continue };
+        let frame = frame
+            .parse()
+            .map_err(|_| bad(format!("bad frame number {frame:?}")))?;
+        let mut mask = 0;
+        for name in words.filter(|&w| w != "-") {
+            mask |= keymask(key_by_name(name).ok_or_else(|| bad(format!("unknown key {name:?}")))?);
+        }
+        changes.insert(frame, mask);
+    }
+    Ok(changes)
+}
+
+/// One dust session driven with blocking calls. Hook handlers run while the emulator is
+/// stopped mid-frame, as py-desmume's callbacks do.
+pub struct Emu {
+    // Dropped before the runtime: a launched dust-headless is killed with the session.
+    session: Session,
+    errors: Arc<Mutex<Vec<Error>>>,
+    rt: Runtime,
+}
+
+impl Emu {
+    /// Starts `dust-headless` (`opts.headless_bin`, else `$DUST_HEADLESS`, else `PATH`) with
+    /// `rom`. The server stops when the `Emu` drops.
+    pub fn launch(rom: impl AsRef<Path>, opts: &LaunchOptions) -> Result<Self> {
+        let rt = Runtime::new()?;
+        let session = rt.block_on(dust_client::launch(rom, opts))?;
+        Ok(Emu {
+            session,
+            errors: Arc::default(),
+            rt,
+        })
+    }
+
+    /// The `dust-client` session, for calls this crate does not wrap; run them with
+    /// [`Emu::block_on`].
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    /// The main-RAM reader (`retail_trace.Ram`).
+    pub fn ram(&self) -> Ram {
+        Ram {
+            session: self.session.clone(),
+            handle: self.rt.handle().clone(),
+        }
+    }
+
+    /// Runs one frame. Fails with the first error a hook handler returned during it.
+    pub fn cycle(&self) -> Result<()> {
+        self.block_on(self.session.cycle(1))?;
+        let mut errors = self.session.take_handler_errors();
+        errors.append(&mut self.errors.lock().unwrap_or_else(PoisonError::into_inner));
+        errors.into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Replaces the held keys with `mask` (see [`keymask`]).
+    pub fn keypad_update(&self, mask: u32) -> Result<()> {
+        self.block_on(self.session.keypad(mask))
+    }
+
+    /// Calls `handler` each time the ARM9 is about to execute `addr`. An error it returns
+    /// fails the [`Emu::cycle`] it happened in.
+    pub fn register_exec<F>(&self, addr: u32, handler: F) -> Result<HookId>
+    where
+        F: FnMut(&Ram, &Hit) -> Result<()> + Send + 'static,
+    {
+        let handler = Arc::new(Mutex::new(handler));
+        let ram = self.ram();
+        let errors = Arc::clone(&self.errors);
+        let on_hit = move |_: Session, hit: Hit| {
+            let (handler, ram, errors) = (Arc::clone(&handler), ram.clone(), Arc::clone(&errors));
+            async move {
+                // The handler makes blocking reads; let this runtime worker block for it.
+                tokio::task::block_in_place(|| {
+                    let mut handler = handler.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(err) = handler(&ram, &hit) {
+                        errors
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(err);
+                    }
+                });
+            }
+        };
+        self.block_on(self.session.on_exec(Cpu::Arm9, addr, &[], on_hit))
+    }
+
+    /// Writes a dust state file (with the cartridge save). Paths are read by the server.
+    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.block_on(self.session.save_state(path, true))
+    }
+
+    /// Loads a state from [`Emu::save_state`]. DeSmuME `.dst` files do not load.
+    pub fn load_state(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.block_on(self.session.load_state(path)).map(drop)
+    }
+}
+
+/// Main RAM reads as the ARM9 sees them (`retail_trace.Ram`). Usable from hook handlers.
+#[derive(Clone)]
+pub struct Ram {
+    session: Session,
+    handle: Handle,
+}
+
+impl Ram {
+    pub fn bytes(&self, addr: u32, n: u32) -> Result<Vec<u8>> {
+        self.handle.block_on(self.session.read(Cpu::Arm9, addr, n))
+    }
+
+    pub fn u8(&self, addr: u32) -> Result<u8> {
+        self.handle.block_on(self.session.read_u8(Cpu::Arm9, addr))
+    }
+
+    pub fn u16(&self, addr: u32) -> Result<u16> {
+        self.handle.block_on(self.session.read_u16(Cpu::Arm9, addr))
+    }
+
+    pub fn s16(&self, addr: u32) -> Result<i16> {
+        self.u16(addr).map(|v| v as i16)
+    }
+
+    pub fn u32(&self, addr: u32) -> Result<u32> {
+        self.handle.block_on(self.session.read_u32(Cpu::Arm9, addr))
+    }
+}
+
+/// An entity's row fields, or `None` when `ptr` is 0 or the entity is not valid (type 0).
+pub fn entity(ram: &Ram, ptr: u32) -> Result<Option<Value>> {
+    if ptr == 0 || ram.u32(ptr)? == 0 {
+        return Ok(None); // EntityIsValid: type != 0
+    }
+    let info = ram.u32(ptr + ENTITY_INFO)?;
+    Ok(Some(json!({
+        "type": ram.u32(ptr)?,
+        "x": ram.s16(ptr + 0x4)?, "y": ram.s16(ptr + 0x6)?,
+        "species": ram.s16(info + 0x2)?, "level": ram.u8(info + 0x9)?,
+        "hp": ram.s16(info + 0xE)?, "maxHp": ram.s16(info + 0x10)?,
+        "speedStage": ram.u32(info + 0xE0)?,
+    })))
+}
+
+/// The golden-trace row fields read at [`TRIGGER`] (without `tilesSha256`, `frame` and
+/// `actions`, which the caller adds).
+pub fn snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
+    let mut team = Vec::new();
+    for i in 0..4 {
+        team.push(entity(ram, ram.u32(dungeon + TEAM + 4 * i)?)?);
+    }
+    let mut wild = Vec::new();
+    for i in 0..16 {
+        wild.extend(entity(ram, ram.u32(dungeon + WILD + 4 * i)?)?);
+    }
+    Ok(json!({
+        "fractionalTurn": ram.s16(dungeon + 0x650)?,
+        "runSeed": ram.u32(dungeon + 0x66C)?,
+        "floorSeed": ram.u32(dungeon + 0x670)?,
+        "sPRNGState": ram.u32(S_PRNG)?,
+        "dungeonRng": ram.u32(G_DUNGEON_RNG)?,
+        "dungeonPreseed": ram.u32(G_DUNGEON_PRESEED)?,
+        "team": team,
+        "wild": wild,
+    }))
+}
+
+/// `pydesmume_dump.py`: plays `frames` frames with `inputs` and appends `len` bytes at `addr`
+/// to `out` each time the ARM9 reaches `trigger`, or at the end of every frame without one.
+/// Returns the number of dumps.
+pub fn dump<W: Write + Send + 'static>(
+    emu: &Emu,
+    out: W,
+    frames: u32,
+    addr: u32,
+    len: u32,
+    trigger: Option<u32>,
+    inputs: &BTreeMap<u32, u32>,
+) -> Result<u64> {
+    let out = Arc::new(Mutex::new((out, 0u64)));
+    let write = move |ram: &Ram, out: &Mutex<(W, u64)>| -> Result<()> {
+        let data = ram.bytes(addr, len)?;
+        let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+        out.0.write_all(&data)?;
+        out.1 += 1;
+        Ok(())
+    };
+    if let Some(trigger) = trigger {
+        let out = Arc::clone(&out);
+        emu.register_exec(trigger, move |ram, _| write(ram, &out))?;
+    }
+    let ram = emu.ram();
+    for frame in 0..frames {
+        if let Some(&mask) = inputs.get(&frame) {
+            emu.keypad_update(mask)?;
+        }
+        emu.cycle()?;
+        if trigger.is_none() {
+            write(&ram, &out)?;
+        }
+    }
+    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+    out.0.flush()?;
+    Ok(out.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keymask_matches_py_desmume() {
+        // py-desmume: keymask(k) = 1 << (k - 1), KEY_A = 1 ... KEY_Y = 12.
+        assert_eq!(keymask(keys::A), 0x001);
+        assert_eq!(keymask(keys::START), 0x008);
+        assert_eq!(keymask(keys::DOWN), 0x080);
+        assert_eq!(keymask(keys::Y), 0x800);
+    }
+
+    #[test]
+    fn parse_inputs_reads_changes() {
+        let text = "# header\n0 A\n4 -\n\n30 up a  # comment\n40 SELECT START\n";
+        let parsed = parse_inputs_str(text).unwrap();
+        let expected = BTreeMap::from([
+            (0, keymask(keys::A)),
+            (4, 0),
+            (30, keymask(keys::UP) | keymask(keys::A)),
+            (40, keymask(keys::SELECT) | keymask(keys::START)),
+        ]);
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn parse_inputs_rejects_bad_lines() {
+        assert!(parse_inputs_str("10 Z\n").is_err());
+        assert!(parse_inputs_str("x A\n").is_err());
+    }
+}
