@@ -12,7 +12,11 @@
 //!    `capture ROM --make-state STATE` (DeSmuME `.dst` files do not load in dust).
 //! 2. Record a trace from it: `capture ROM OUT --state STATE --scenario NAME`.
 //!
-//! Without `--state` the boot inputs are replayed from power-on instead. The boot seed is the
+//! The boot presses each key when the game's global LCG reaches DeSmuME's value for it
+//! (`--boot-sync`, see [`crate::boot_sync`]), so dust makes DeSmuME's quiz answers and draws
+//! its run seed; `--boot-sync none` replays the boot inputs by frame number instead.
+//!
+//! Without `--state` the boot is replayed from power-on instead. The boot seed is the
 //! 6 bytes at `027FFCF4`, read before any input (docs/re/rng.md); it comes from the firmware
 //! MAC, so pass DeSmuME's firmware with `--firmware` to get DeSmuME's seed.
 //!
@@ -23,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::boot_sync;
 use rescue_emu_probe::{
     self as rt, Emu, LaunchOptions, Ram, SessionOptions, parse_inputs, snapshot,
 };
@@ -34,16 +39,17 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// After the call that chooses one leader action (overlay 1, #367).
 pub const ACTION_HOOK: u32 = 0x0214_10D4;
 /// 6 bytes, the console MAC address copied at boot (docs/re/rng.md).
-pub const SEED_SOURCE: u32 = 0x027F_FCF4;
+pub const SEED_SOURCE: u32 = rt::SEED_SOURCE;
 pub const SEED_LEN: u32 = 6;
 pub const EMULATOR_NAME: &str = "dust (dust-headless)";
 /// The dust commit `dust-client` is pinned to in the workspace `Cargo.toml`; keep them equal.
 pub const DUST_REV: &str = "b9052c9d37f7c2aff3d16e25e14cac41ae15750a";
 
-const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE [--boot-inputs FILE]
+const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE
        rescue-trace-harness capture ROM OUT [--state STATE] [--scenario NAME]
                                     [--turn-inputs FILE] [--frames N]
-  common: [--firmware FILE] [--save FILE] [--max-boot-frames N]; dust-headless from $DUST_HEADLESS or PATH";
+  common: [--firmware FILE] [--save FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
+          [--max-boot-frames N]; dust-headless from $DUST_HEADLESS or PATH";
 
 /// Parsed `capture` arguments.
 #[derive(Debug, PartialEq)]
@@ -54,6 +60,8 @@ pub struct Args {
     pub state: Option<PathBuf>,
     pub scenario: String,
     pub boot_inputs: PathBuf,
+    /// DeSmuME's LCG reference for the boot; `None` replays the boot by frame number.
+    pub boot_sync: Option<PathBuf>,
     pub turn_inputs: PathBuf,
     pub frames: u32,
     pub max_boot_frames: u32,
@@ -74,6 +82,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         state: None,
         scenario: "turn_inputs".to_owned(),
         boot_inputs: v7_dir().join("boot_to_dungeon.txt"),
+        boot_sync: Some(v7_dir().join("boot_to_dungeon.sync.txt")),
         turn_inputs: v7_dir().join("turn_inputs.txt"),
         frames: 3000,
         max_boot_frames: 30000,
@@ -100,6 +109,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--state" => a.state = Some(value.into()),
             "--scenario" => a.scenario = value.clone(),
             "--boot-inputs" => a.boot_inputs = value.into(),
+            "--boot-sync" => a.boot_sync = (value != "none").then(|| value.into()),
             "--turn-inputs" => a.turn_inputs = value.into(),
             "--frames" => a.frames = number()?,
             "--max-boot-frames" => a.max_boot_frames = number()?,
@@ -184,6 +194,38 @@ fn read_seed(emu: &Emu, before_frame: u32) -> Result<(Vec<u8>, u32), String> {
     ))
 }
 
+/// Plays the boot from the frame after the seed until the dungeon exists: synced to DeSmuME's
+/// LCG with `--boot-sync`, else by frame number. Returns the state frame.
+fn boot(
+    emu: &Emu,
+    a: &Args,
+    boot_lines: &[String],
+    seed: &[u8],
+    seed_frame: u32,
+) -> Result<u32, String> {
+    let Some(path) = &a.boot_sync else {
+        return boot_to_dungeon(
+            emu,
+            &inputs(&a.boot_inputs)?,
+            seed_frame + 1,
+            a.max_boot_frames,
+        );
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sync = boot_sync::parse_sync(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    boot_sync::check_matches(&sync, boot_lines)?;
+    let mac: [u8; 6] = seed.try_into().map_err(|_| "boot seed is not 6 bytes")?;
+    if rt::seed_state(&mac) != sync.seed {
+        return Err(format!(
+            "boot seed {} gives LCG seed {:08X}, the sync file has {:08X} (pass DeSmuME's firmware with --firmware)",
+            hex(seed),
+            rt::seed_state(&mac),
+            sync.seed
+        ));
+    }
+    boot_sync::boot(emu, &sync, seed_frame + 1, a.max_boot_frames)
+}
+
 /// Replays boot inputs from power-on (absolute frame numbers) until the dungeon exists.
 fn boot_to_dungeon(
     emu: &Emu,
@@ -222,9 +264,8 @@ fn leader_action(ram: &Ram, dungeon: u32) -> rt::Result<Option<Value>> {
 
 fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), String> {
     let boot_lines = read_input_lines(&a.boot_inputs)?;
-    let boot = inputs(&a.boot_inputs)?;
     let (seed, seed_frame) = read_seed(emu, first_input_frame(&boot_lines)?)?;
-    let dungeon_frame = boot_to_dungeon(emu, &boot, seed_frame + 1, a.max_boot_frames)?;
+    let dungeon_frame = boot(emu, a, &boot_lines, &seed, seed_frame)?;
     emu.save_state(state).map_err(|e| e.to_string())?;
     let side = json!({
         "rom": {"sha1": sha1}, "bootInputs": boot_lines,
@@ -287,8 +328,7 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
     match &a.state {
         Some(state) => emu.load_state(state).map_err(|e| e.to_string())?,
         None => {
-            let boot = inputs(&a.boot_inputs)?;
-            boot_to_dungeon(emu, &boot, seed_frame + 1, a.max_boot_frames)?;
+            boot(emu, a, &boot_lines, &seed, seed_frame)?;
         }
     }
 
@@ -429,6 +469,16 @@ mod tests {
         assert_eq!(a.firmware, Some("fw.bin".into()));
         let a = parse_args(&args(&["rom.nds", "--make-state", "s"])).unwrap();
         assert_eq!((a.out, a.make_state), (None, Some("s".into())));
+        assert!(a.boot_sync.is_some());
+        let a = parse_args(&args(&[
+            "rom.nds",
+            "--make-state",
+            "s",
+            "--boot-sync",
+            "none",
+        ]))
+        .unwrap();
+        assert_eq!(a.boot_sync, None);
     }
 
     #[test]

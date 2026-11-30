@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod boot_sync;
 pub mod capture;
 pub mod combat;
 pub mod floor;

@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use dust_client::{
-    self, Cpu, Error, Hit, HookId, LaunchOptions, Result, Session, SessionOptions,
+    self, Cpu, Error, Hit, HookId, LaunchOptions, Result, Session, SessionOptions, StateBytes,
 };
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
@@ -55,6 +55,52 @@ pub const TEAM: u32 = 0x11314;
 pub const WILD: u32 = 0x11324;
 /// Entity +0x70 is the info pointer.
 pub const ENTITY_INFO: u32 = 0x70;
+
+/// The global LCG multiplier: `s = s * LCG_MUL + 1` (docs/re/rng.md).
+pub const LCG_MUL: u32 = 0x5D58_8B65;
+/// 6 bytes, the console MAC address copied at boot; `SeedRng` seeds [`S_PRNG`] from them.
+pub const SEED_SOURCE: u32 = 0x027F_FCF4;
+
+/// `SeedRng`'s state from the 6 MAC bytes at [`SEED_SOURCE`]:
+/// `m4*m5 + m2*m3 + m0*m1 + 0xD305` (docs/re/rng.md).
+pub fn seed_state(mac: &[u8; 6]) -> u32 {
+    let m = mac.map(u32::from);
+    m[4] * m[5] + m[2] * m[3] + m[0] * m[1] + 0xD305
+}
+
+/// Counts global-LCG steps from the boot seed: the game's own clock, which advances 2 to 6
+/// steps a frame (docs/re/rng.md, per-frame steps), so two emulators can be compared by it
+/// where their frame numbers drift apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LcgClock {
+    pub state: u32,
+    /// Steps from the seed.
+    pub index: u64,
+}
+
+impl LcgClock {
+    pub fn new(seed: u32) -> Self {
+        LcgClock {
+            state: seed,
+            index: 0,
+        }
+    }
+
+    /// Steps forward until the state is `value`; `None` (unchanged) if it is not within
+    /// `max` steps.
+    pub fn advance_to(&mut self, value: u32, max: u64) -> Option<u64> {
+        let (mut state, mut index) = (self.state, self.index);
+        while state != value {
+            if index - self.index >= max {
+                return None;
+            }
+            state = state.wrapping_mul(LCG_MUL).wrapping_add(1);
+            index += 1;
+        }
+        (self.state, self.index) = (state, index);
+        Some(index)
+    }
+}
 
 /// py-desmume's key numbers (`desmume.controls.Keys`); [`keymask`] turns one into a mask bit.
 pub mod keys {
@@ -215,6 +261,16 @@ impl Emu {
     pub fn load_state(&self, path: impl AsRef<Path>) -> Result<()> {
         self.block_on(self.session.load_state(path)).map(drop)
     }
+
+    /// An in-memory state (with the cartridge save), for rewinds.
+    pub fn save_state_bytes(&self) -> Result<StateBytes> {
+        self.block_on(self.session.save_state_bytes(true))
+    }
+
+    pub fn load_state_bytes(&self, state: &StateBytes) -> Result<()> {
+        self.block_on(self.session.load_state_bytes(state))
+            .map(drop)
+    }
 }
 
 /// Main RAM reads as the ARM9 sees them (`retail_trace.Ram`). Usable from hook handlers.
@@ -347,6 +403,18 @@ mod tests {
             (40, keymask(keys::SELECT) | keymask(keys::START)),
         ]);
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn lcg_clock_counts_steps() {
+        // DeSmuME's firmware MAC 00:09:BF:12:34:56 gives 0xF1EB (docs/re/rng.md).
+        let seed = seed_state(&[0x00, 0x09, 0xBF, 0x12, 0x34, 0x56]);
+        assert_eq!(seed, 0xF1EB);
+        let mut clock = LcgClock::new(seed);
+        let third = (0..3).fold(seed, |s, _| s.wrapping_mul(LCG_MUL).wrapping_add(1));
+        assert_eq!(clock.advance_to(third, 10), Some(3));
+        assert_eq!(clock.advance_to(seed, 10), None);
+        assert_eq!(clock.index, 3);
     }
 
     #[test]
