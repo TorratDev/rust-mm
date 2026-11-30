@@ -87,15 +87,23 @@ fn ev(st: &mut St, frame: u64, name: &str, extra: Value) {
 
 fn run() -> Result<(), String> {
     let usage = "usage: save_load_probe ROM OUT.jsonl --firmware FW [--card none|zero] [--frames N] [--force-read N] [--zero-reads]";
-    let (mut pos, mut firmware, mut card, mut frames) = (Vec::new(), None, "none".to_owned(), 3000u32);
+    let (mut pos, mut firmware, mut card, mut frames) =
+        (Vec::new(), None, "none".to_owned(), 3000u32);
     let (mut force_read, mut zero_reads) = (None::<i64>, false);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--firmware" => firmware = Some(PathBuf::from(it.next().ok_or(usage)?)),
-            "--card" => card = it.next().filter(|c| c == "none" || c == "zero").ok_or(usage)?,
+            "--card" => {
+                card = it
+                    .next()
+                    .filter(|c| c == "none" || c == "zero")
+                    .ok_or(usage)?
+            }
             "--frames" => frames = it.next().and_then(|v| v.parse().ok()).ok_or(usage)?,
-            "--force-read" => force_read = Some(it.next().and_then(|v| v.parse().ok()).ok_or(usage)?),
+            "--force-read" => {
+                force_read = Some(it.next().and_then(|v| v.parse().ok()).ok_or(usage)?)
+            }
             "--zero-reads" => zero_reads = true,
             _ if arg.starts_with("--") => return Err(usage.into()),
             _ => pos.push(PathBuf::from(arg)),
@@ -105,9 +113,14 @@ fn run() -> Result<(), String> {
     let digest = sha1_of(&rom)?;
 
     let dir = std::path::absolute(&out).map_err(|e| e.to_string())?;
-    let (name, byte) = if card == "zero" { ("zero_256k.sav", 0) } else { ("blank_256k.sav", 0xFF) };
+    let (name, byte) = if card == "zero" {
+        ("zero_256k.sav", 0)
+    } else {
+        ("blank_256k.sav", 0xFF)
+    };
     let card_path = dir.with_file_name(name);
-    std::fs::write(&card_path, vec![byte; SAVE_LEN]).map_err(|e| format!("{}: {e}", card_path.display()))?;
+    std::fs::write(&card_path, vec![byte; SAVE_LEN])
+        .map_err(|e| format!("{}: {e}", card_path.display()))?;
     let opts = LaunchOptions {
         headless_bin: None,
         session: SessionOptions {
@@ -133,7 +146,9 @@ fn run() -> Result<(), String> {
                 let s = &mut *s;
                 let f = hit.frame;
                 let mut r0 = r[0];
-                if name.starts_with("readsave_copy") && let Some(n) = force_read {
+                if name.starts_with("readsave_copy")
+                    && let Some(n) = force_read
+                {
                     // Fault injection: overwrite ReadSaveSector's return code (r0).
                     ev(s, f, &format!("{name}_orig"), json!({"r0": r0}));
                     r0 = n as u32;
@@ -151,15 +166,29 @@ fn run() -> Result<(), String> {
                     s.aa14.push(f);
                     if s.last_state != Some((state, mode)) {
                         s.last_state = Some((state, mode));
-                        ev(s, f, name, json!({"obj": hex(obj), "state": state, "mode": mode}));
+                        ev(
+                            s,
+                            f,
+                            name,
+                            json!({"obj": hex(obj), "state": state, "mode": mode}),
+                        );
                     }
                 } else if name == "rfd_entry" {
                     s.rfd = Some((r[1], r[2]));
-                    ev(s, f, name, json!({"sector": r[0], "dest": hex(r[1]), "size": hex(r[2])}));
+                    ev(
+                        s,
+                        f,
+                        name,
+                        json!({"sector": r[0], "dest": hex(r[1]), "size": hex(r[2])}),
+                    );
                 } else if name.starts_with("rfd_from_") {
                     let head = match s.rfd {
                         Some((dest, _)) if dest != 0 => Some(
-                            ctx.ram.bytes(dest, 8)?.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                            ctx.ram
+                                .bytes(dest, 8)?
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>(),
                         ),
                         _ => None,
                     };
@@ -171,7 +200,12 @@ fn run() -> Result<(), String> {
                     {
                         // Fault injection: the card returns zeros for a save copy.
                         ctx.ram.write(dest, &vec![0; size as usize])?;
-                        ev(s, f, "zeroed_copy", json!({"dest": hex(dest), "len": hex(size)}));
+                        ev(
+                            s,
+                            f,
+                            "zeroed_copy",
+                            json!({"dest": hex(dest), "len": hex(size)}),
+                        );
                     }
                 } else if name == "msgbox_F280_entry" {
                     ev(s, f, name, json!({"r0": hex(r[0]), "r3": hex(r[3])}));
@@ -188,14 +222,25 @@ fn run() -> Result<(), String> {
         let mut s = lock(&st);
         s.events.retain(|e| e["frame"].as_u64() < Some(f.into()));
         s.aa14.retain(|&g| g < f.into());
-        s.last_state = s.events.iter().rev().find(|e| e["ev"] == "aa14_entry").map(|e| {
-            let u = |k: &str| e[k].as_u64().map(|v| v as u32);
-            (u("state"), u("mode"))
-        });
+        s.last_state = s
+            .events
+            .iter()
+            .rev()
+            .find(|e| e["ev"] == "aa14_entry")
+            .map(|e| {
+                let u = |k: &str| e[k].as_u64().map(|v| v as u32);
+                (u("state"), u("mode"))
+            });
     };
-    let watch = Watch { stop_frame: Some(frames), on_rewind: Some(&mut on_rewind) };
+    let watch = Watch {
+        stop_frame: Some(frames),
+        on_rewind: Some(&mut on_rewind),
+    };
     let booted = synced_boot(&emu, watch)?;
-    eprintln!("stopped at dust frame {} (DeSmuME frame {frames} by LCG index)", booted.frame);
+    eprintln!(
+        "stopped at dust frame {} (DeSmuME frame {frames} by LCG index)",
+        booted.frame
+    );
 
     let u = |a: u32| ram.u32(a).map_err(|e| e.to_string());
     let obj = u(OBJ_PTR)?;

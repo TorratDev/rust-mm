@@ -69,9 +69,11 @@ fn ev(log: &Log, name: &str, f: u64, fields: Value) {
 /// The 200-byte tracker *020E077C.
 fn trk(ram: &Ram) -> EmuResult<Value> {
     let t = ram.u32(TRKP)?;
-    Ok(json!({"tracker": format!("{t:#x}"), "count": ram.u16(t + 0x40)?, "q": ram.u16(t + 0x44)?,
+    Ok(
+        json!({"tracker": format!("{t:#x}"), "count": ram.u16(t + 0x40)?, "q": ram.u16(t + 0x44)?,
               "nature": ram.u16(t + 0x48)?, "starter": ram.u16(t + 8)?,
-              "partner": ram.u16(t + 0xA)?, "gender": ram.u16(t + 0xB8)?}))
+              "partner": ram.u16(t + 0xA)?, "gender": ram.u16(t + 0xB8)?}),
+    )
 }
 
 fn merge(mut a: Value, b: Value) -> Value {
@@ -108,7 +110,8 @@ fn run() -> Result<(), String> {
     let [rom, out, frames, inputs] = <[String; 4]>::try_from(pos).map_err(|_| usage)?;
     let frames: u32 = frames.parse().map_err(|_| usage)?;
     let committed = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/v7-trace/boot_to_dungeon.txt"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/v7-trace/boot_to_dungeon.txt"),
     )
     .map_err(|e| e.to_string())?;
     if std::fs::read_to_string(&inputs).map_err(|e| format!("{inputs}: {e}"))? != committed {
@@ -117,7 +120,10 @@ fn run() -> Result<(), String> {
 
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(|e| e.to_string())?;
     let hooks = emu.hooks();
@@ -128,7 +134,12 @@ fn run() -> Result<(), String> {
     hooks
         .exec(DRAW, move |ctx, hit| {
             let lr = format!("{:#x}", hit.regs.gprs[14]);
-            ev(&l, "draw", hit.frame, merge(json!({"lr": lr}), trk(&ctx.ram)?));
+            ev(
+                &l,
+                "draw",
+                hit.frame,
+                merge(json!({"lr": lr}), trk(&ctx.ram)?),
+            );
             Ok(())
         })
         .map_err(e)?;
@@ -139,7 +150,12 @@ fn run() -> Result<(), String> {
             let totals = (0..13)
                 .map(|i| ctx.ram.u32(t + 0x4C + 4 * i))
                 .collect::<EmuResult<Vec<_>>>()?;
-            ev(&l, "nature_in", hit.frame, merge(json!({"totals": totals}), trk(&ctx.ram)?));
+            ev(
+                &l,
+                "nature_in",
+                hit.frame,
+                merge(json!({"totals": totals}), trk(&ctx.ram)?),
+            );
             let l = Arc::clone(&l);
             once_at_return(ctx, hit.regs.gprs[14], move |ctx, f| {
                 ev(&l, "nature_out", f, trk(&ctx.ram)?);
@@ -182,7 +198,12 @@ fn run() -> Result<(), String> {
     hooks
         .exec(MOVES, move |_, hit| {
             let r = &hit.regs.gprs;
-            ev(&l, "moves", hit.frame, json!({"species": r[1], "level": r[2], "cap": r[3]}));
+            ev(
+                &l,
+                "moves",
+                hit.frame,
+                json!({"species": r[1], "level": r[2], "cap": r[3]}),
+            );
             Ok(())
         })
         .map_err(e)?;
@@ -190,7 +211,12 @@ fn run() -> Result<(), String> {
     hooks
         .exec(COPY, move |ctx, hit| {
             let lr = format!("{:#x}", hit.regs.gprs[14]);
-            ev(&l, "copy", hit.frame, merge(json!({"lr": lr}), trk(&ctx.ram)?));
+            ev(
+                &l,
+                "copy",
+                hit.frame,
+                merge(json!({"lr": lr}), trk(&ctx.ram)?),
+            );
             Ok(())
         })
         .map_err(e)?;
@@ -206,9 +232,15 @@ fn run() -> Result<(), String> {
         .map_err(e)?;
 
     let mut on_rewind = |f: u32| lock(&log).retain(|e| e["f"].as_u64() < Some(f.into()));
-    let watch = Watch { stop_frame: Some(frames), on_rewind: Some(&mut on_rewind) };
+    let watch = Watch {
+        stop_frame: Some(frames),
+        on_rewind: Some(&mut on_rewind),
+    };
     let booted = synced_boot(&emu, watch)?;
-    eprintln!("stopped at dust frame {} (DeSmuME frame {frames} by LCG index)", booted.frame);
+    eprintln!(
+        "stopped at dust frame {} (DeSmuME frame {frames} by LCG index)",
+        booted.frame
+    );
 
     let mut o = std::fs::File::create(&out).map_err(|e| format!("{out}: {e}"))?;
     for e in lock(&log).iter() {

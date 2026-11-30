@@ -3302,6 +3302,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rescue-probes"
+version = "0.0.0"
+dependencies = [
+ "rescue-emu-probe",
+ "rescue-nds",
+ "rescue-trace-harness",
+ "serde_json",
+]
+
+[[package]]
 name = "rescue-render"
 version = "0.0.0"
 dependencies = [

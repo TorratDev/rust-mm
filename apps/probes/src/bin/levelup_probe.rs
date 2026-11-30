@@ -29,7 +29,10 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rescue_emu_probe::progression::Ctx;
-use rescue_emu_probe::{Emu, G_DUNGEON, LaunchOptions, Ram, Result as EmuResult, SessionOptions, key_by_name, keymask, parse_inputs};
+use rescue_emu_probe::{
+    Emu, G_DUNGEON, LaunchOptions, Ram, Result as EmuResult, SessionOptions, key_by_name, keymask,
+    parse_inputs,
+};
 use rescue_trace_harness::capture::synced_boot;
 use serde_json::{Value, json};
 
@@ -106,14 +109,18 @@ fn valid(m: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 fn snap(ram: &Ram, info: u32) -> EmuResult<Value> {
-    Ok(json!({"species": ram.s16(info + 2)?, "level": ram.u8(info + 9)?,
+    Ok(
+        json!({"species": ram.s16(info + 2)?, "level": ram.u8(info + 9)?,
         "exp": ram.u32(info + 0x18)? as i32, "pending_exp": ram.u32(info + 0x1C8)? as i32,
         "maxhp": ram.s16(info + 0x10)?, "hp": ram.s16(info + 0xE)?,
         "stats": ram.bytes(info + 0x14, 4)?, "team": ram.u8(info + 6)?,
-        "moves": moves(ram, info + 0xF4, 4)?}))
+        "moves": moves(ram, info + 0xF4, 4)?}),
+    )
 }
 
-fn load_levels(path: &PathBuf) -> Result<(BTreeMap<i64, Vec<Rec>>, Option<Value>), String> {
+type Levels = BTreeMap<i64, Vec<Rec>>;
+
+fn load_levels(path: &PathBuf) -> Result<(Levels, Option<Value>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (mut table, mut learnset) = (BTreeMap::new(), None);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -121,7 +128,8 @@ fn load_levels(path: &PathBuf) -> Result<(BTreeMap<i64, Vec<Rec>>, Option<Value>
         if let Some(l) = d.get("learnset") {
             learnset = Some(l.clone());
         } else {
-            let recs: Vec<Rec> = serde_json::from_value(d["records"].clone()).map_err(|e| e.to_string())?;
+            let recs: Vec<Rec> =
+                serde_json::from_value(d["records"].clone()).map_err(|e| e.to_string())?;
             table.insert(d["species"].as_i64().unwrap_or(-1), recs);
         }
     }
@@ -141,7 +149,8 @@ fn main() -> ExitCode {
 fn parse() -> Result<Args, String> {
     let usage = "usage: levelup_probe ROM LEVELS OUT.json --firmware FW [--state STATE] [--inputs FILE] [--frames N] [--menu-key a|b|new] [--menu-hold N] [--force-nonteam] [--force-pending-exp N] [--force-four-moves] [--force-moves] [--force-exp]";
     let mut a = Args {
-        inputs: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/v7-trace/combat_inputs.txt"),
+        inputs: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/v7-trace/combat_inputs.txt"),
         frames: 12000,
         menu_key: "a".into(),
         menu_hold: 4,
@@ -157,7 +166,11 @@ fn parse() -> Result<Args, String> {
             "--state" => a.state = Some(val()?.into()),
             "--inputs" => a.inputs = val()?.into(),
             "--frames" => a.frames = num(val()?)? as u32,
-            "--menu-key" => a.menu_key = Some(val()?).filter(|k| ["a", "b", "new"].contains(&k.as_str())).ok_or(usage)?,
+            "--menu-key" => {
+                a.menu_key = Some(val()?)
+                    .filter(|k| ["a", "b", "new"].contains(&k.as_str()))
+                    .ok_or(usage)?
+            }
             "--menu-hold" => a.menu_hold = num(val()?)? as u32,
             "--force-nonteam" => a.force_nonteam = true,
             "--force-pending-exp" => a.force_pending_exp = Some(num(val()?)?),
@@ -177,8 +190,12 @@ fn menu_sample(ram: &Ram, st: &St) -> EmuResult<Value> {
     let (ip, sp) = (ram.u32(0x0216DCA0)?, ram.u32(0x0216DC9C)?);
     let ent = st.entity.unwrap_or(0);
     let info = if ent != 0 { ram.u32(ent + 0x70)? } else { 0 };
-    let opt8 = |c: bool, a: u32| -> EmuResult<Value> { Ok(if c { ram.u8(a)?.into() } else { Value::Null }) };
-    let opt16 = |c: bool, a: u32| -> EmuResult<Value> { Ok(if c { ram.u16(a)?.into() } else { Value::Null }) };
+    let opt8 = |c: bool, a: u32| -> EmuResult<Value> {
+        Ok(if c { ram.u8(a)?.into() } else { Value::Null })
+    };
+    let opt16 = |c: bool, a: u32| -> EmuResult<Value> {
+        Ok(if c { ram.u16(a)?.into() } else { Value::Null })
+    };
     Ok(json!({"frame": st.menu_frames,
         "entity_info": if info != 0 { Value::from(format!("{info:#x}")) } else { Value::Null },
         "state_c9": opt8(info != 0, info + 0xC9)?, "entity_c9": opt8(ent != 0, ent + 0xC9)?,
@@ -196,7 +213,10 @@ fn run() -> Result<(), String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware: a.firmware.clone(), ..Default::default() },
+        session: SessionOptions {
+            firmware: a.firmware.clone(),
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&a.rom, &opts).map_err(e)?;
     let ram = emu.ram();
@@ -235,7 +255,11 @@ fn run() -> Result<(), String> {
                 }
                 st.forced_moves_calls += 1;
             }
-            if aa.force_exp && species == 4 && ram.u8(info + 9)? < 7 && st.forced_exp_calls.is_none() {
+            if aa.force_exp
+                && species == 4
+                && ram.u8(info + 9)? < 7
+                && st.forced_exp_calls.is_none()
+            {
                 // forced gate: EXP to the level-7 threshold, so one pass gains levels 6 and 7
                 let thr = lv.get(&4).and_then(|r| r.get(6)).map_or(0, |r| r[0]);
                 ram.write(info + 0x18, &(thr as u32).to_le_bytes())?;
@@ -254,7 +278,9 @@ fn run() -> Result<(), String> {
             let s2 = Arc::clone(&s);
             ctx.hook(hit.regs.gprs[14] & !1, move |ctx, hit| {
                 let mut st = lock(&s2);
-                let Some((i, info, from)) = st.loop_open.take() else { return Ok(()) };
+                let Some((i, info, from)) = st.loop_open.take() else {
+                    return Ok(());
+                };
                 if let Some(w8) = from {
                     ctx.ram.write_u8(info + 6, w8)?;
                     if let Some(c) = st.loop_calls[i].as_object_mut() {
@@ -274,9 +300,14 @@ fn run() -> Result<(), String> {
         .exec(LEARN, move |ctx, hit| {
             let r = &hit.regs.gprs;
             let info = ctx.ram.u32(r[1] + 0x70)?;
-            let pre_valid = if info != 0 { valid(&moves(&ctx.ram, info + 0xF4, 4)?).len() as i64 } else { -1 };
+            let pre_valid = if info != 0 {
+                valid(&moves(&ctx.ram, info + 0xF4, 4)?).len() as i64
+            } else {
+                -1
+            };
             let mut st = lock(&s);
-            st.learn_calls.push(json!({"entity": format!("{:#x}", r[1]), "announce": r[2],
+            st.learn_calls
+                .push(json!({"entity": format!("{:#x}", r[1]), "announce": r[2],
                 "interactive": r[3], "pre_valid": pre_valid, "draws": [], "prompt": 0, "msg": 0}));
             st.learn_win = Some(st.learn_calls.len() - 1);
             let s2 = Arc::clone(&s);
@@ -320,19 +351,24 @@ fn run() -> Result<(), String> {
             let lst = r[1];
             let pre = moves(&ctx.ram, lst, 8)?;
             let mut st = lock(&s);
-            st.remove_calls.push(json!({"entity": format!("{:#x}", r[0]), "list": format!("{lst:#x}"),
-                "pre": pre, "draws": [], "pre_valid": valid(&pre).len()}));
+            st.remove_calls.push(
+                json!({"entity": format!("{:#x}", r[0]), "list": format!("{lst:#x}"),
+                "pre": pre, "draws": [], "pre_valid": valid(&pre).len()}),
+            );
             st.remove_open = Some((st.remove_calls.len() - 1, lst));
             st.remove_window = true;
             let s2 = Arc::clone(&s);
             ctx.hook(r[14] & !1, move |ctx, hit| {
                 let mut st = lock(&s2);
                 st.remove_window = false;
-                let Some((i, lst)) = st.remove_open.take() else { return Ok(()) };
+                let Some((i, lst)) = st.remove_open.take() else {
+                    return Ok(());
+                };
                 let post = moves(&ctx.ram, lst, 8)?;
                 let c = &mut st.remove_calls[i];
                 c["returned"] = hit.regs.gprs[0].into();
-                let pre: Vec<Vec<u8>> = serde_json::from_value(c["pre"].clone()).unwrap_or_default();
+                let pre: Vec<Vec<u8>> =
+                    serde_json::from_value(c["pre"].clone()).unwrap_or_default();
                 let (pre_v, post_v) = (valid(&pre), valid(&post));
                 c["post"] = json!(post);
                 // the list is compacted after the removal: map the drawn index to the valid entries
@@ -367,7 +403,9 @@ fn run() -> Result<(), String> {
                     Win::Learn(i) => st.learn_calls[i]["draws"].as_array_mut(),
                 }
             }
-            let Some(d) = draws(&mut st, win) else { return Ok(()) };
+            let Some(d) = draws(&mut st, win) else {
+                return Ok(());
+            };
             d.push(json!({"cap": hit.regs.gprs[0]}));
             let at = d.len() - 1;
             let s2 = Arc::clone(&s);
@@ -391,7 +429,9 @@ fn run() -> Result<(), String> {
             let (entity, lst) = (r[0], r[1]);
             let pre = moves(&ctx.ram, lst, 8)?;
             let mut st = lock(&s);
-            st.forget_calls.push(json!({"entity": format!("{entity:#x}"), "r2": r[2], "r3": r[3], "pre": pre}));
+            st.forget_calls.push(
+                json!({"entity": format!("{entity:#x}"), "r2": r[2], "r3": r[3], "pre": pre}),
+            );
             st.forget_open = Some((st.forget_calls.len() - 1, lst));
             st.menu_open = true;
             st.menu_frames = 0;
@@ -433,7 +473,8 @@ fn run() -> Result<(), String> {
     let mut held_seen = false;
     let mut press = |keys: &[&str], held: &mut Vec<Value>| -> Result<(), String> {
         for k in keys {
-            emu.keypad_update(keymask(key_by_name(k).ok_or("bad key")?)).map_err(e)?;
+            emu.keypad_update(keymask(key_by_name(k).ok_or("bad key")?))
+                .map_err(e)?;
             for _ in 0..a.menu_hold {
                 emu.cycle().map_err(e)?;
                 held_seen = true;
@@ -456,16 +497,26 @@ fn run() -> Result<(), String> {
     let mut forced_moves: Vec<Value> = Vec::new();
     if a.force_four_moves || a.force_pending_exp.is_some() {
         let d = ram.u32(G_DUNGEON).map_err(e)?;
-        let four: [[u8; 6]; 4] = [[5, 0, 224, 0, 27, 0], [5, 0, 4, 1, 22, 0], [5, 0, 99, 0, 188, 2], [5, 0, 1, 0, 5, 0]];
+        let four: [[u8; 6]; 4] = [
+            [5, 0, 224, 0, 27, 0],
+            [5, 0, 4, 1, 22, 0],
+            [5, 0, 99, 0, 188, 2],
+            [5, 0, 1, 0, 5, 0],
+        ];
         for i in 0..20 {
             let ent = ram.u32(d + 0x11364 + 4 * i).map_err(e)?;
-            let inf = if ent != 0 { ram.u32(ent + 0x70).map_err(e)? } else { 0 };
+            let inf = if ent != 0 {
+                ram.u32(ent + 0x70).map_err(e)?
+            } else {
+                0
+            };
             if inf == 0 {
                 continue;
             }
             let species = ram.s16(inf + 2).map_err(e)?;
             if let Some(v) = a.force_pending_exp.filter(|_| species == 158) {
-                ram.write(inf + 0x1C8, &(v as u32).to_le_bytes()).map_err(e)?;
+                ram.write(inf + 0x1C8, &(v as u32).to_le_bytes())
+                    .map_err(e)?;
                 forced_moves.push(json!({"info": format!("{inf:#x}"), "forced_pending_exp": v}));
             }
             if a.force_four_moves && (species == 158 || species == 4) {
@@ -539,7 +590,11 @@ fn run() -> Result<(), String> {
         .and_then(Value::as_array)
         .map(|l| l.iter().filter_map(|x| x[1].as_i64()).collect())
         .unwrap_or_default();
-    let species_seen: BTreeSet<i64> = st.loop_calls.iter().filter_map(|c| c["pre"]["species"].as_i64()).collect();
+    let species_seen: BTreeSet<i64> = st
+        .loop_calls
+        .iter()
+        .filter_map(|c| c["pre"]["species"].as_i64())
+        .collect();
     let mut loop_calls = st.loop_calls.clone();
     let mut checks = Vec::new();
     for c in &mut loop_calls {
@@ -559,21 +614,28 @@ fn run() -> Result<(), String> {
             .iter()
             .map(|&l| json!({"level": l, "record_index": l - 1, "exp_threshold": recs[(l - 1) as usize][0]}))
             .collect();
-        let sums: Vec<i64> = (0..6).map(|k| gained.iter().map(|&l| recs[(l - 1) as usize][k]).sum()).collect();
+        let sums: Vec<i64> = (0..6)
+            .map(|k| gained.iter().map(|&l| recs[(l - 1) as usize][k]).sum())
+            .collect();
         let (hp_gain, gains) = (sums[1], &sums[2..6]);
         let d_max = n(&post, "maxhp") - n(&pre, "maxhp");
         let exp_max = (n(&pre, "maxhp") + hp_gain).min(HP_CAP) - n(&pre, "maxhp");
         let d_hp = n(&post, "hp") - n(&pre, "hp");
         let exp_hp = (n(&pre, "hp") + hp_gain).min(n(&post, "maxhp")) - n(&pre, "hp");
         let stat = |v: &Value, i: usize| v["stats"][i].as_i64().unwrap_or(0);
-        let stat_exp: Vec<i64> = (0..4).map(|i| (stat(&pre, i) + gains[i]).min(STAT_CAP) - stat(&pre, i)).collect();
+        let stat_exp: Vec<i64> = (0..4)
+            .map(|i| (stat(&pre, i) + gains[i]).min(STAT_CAP) - stat(&pre, i))
+            .collect();
         let stat_got: Vec<i64> = (0..4).map(|i| stat(&post, i) - stat(&pre, i)).collect();
         let want_level = (1..=recs.len().min(100) as i64)
             .filter(|&l| recs[(l - 1) as usize][0] <= n(&pre, "exp"))
             .chain([n(&pre, "level")])
             .max()
             .unwrap_or(0);
-        let ok = d_max == exp_max && d_hp == exp_hp && stat_got == stat_exp && want_level == n(&post, "level");
+        let ok = d_max == exp_max
+            && d_hp == exp_hp
+            && stat_got == stat_exp
+            && want_level == n(&post, "level");
         c["check"] = json!({"gained": gained, "records": rows, "level_expected": want_level,
             "level_got": n(&post, "level"), "maxhp_delta": [d_max, exp_max], "hp_delta": [d_hp, exp_hp],
             "stat_delta": [stat_got, stat_exp], "match": ok});
@@ -601,8 +663,11 @@ fn run() -> Result<(), String> {
     if let Some(n) = st.forced_exp_calls {
         res["forced_exp_calls"] = n.into();
     }
-    std::fs::write(&a.out, serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{}: {e}", a.out.display()))?;
+    std::fs::write(
+        &a.out,
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", a.out.display()))?;
     println!("{}", res["summary"]);
     Ok(())
 }

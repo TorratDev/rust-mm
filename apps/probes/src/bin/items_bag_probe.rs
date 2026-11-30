@@ -25,7 +25,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rescue_emu_probe::{Emu, G_DUNGEON, LaunchOptions, Ram, Result as EmuResult, SessionOptions, key_by_name, keymask};
+use rescue_emu_probe::{
+    Emu, G_DUNGEON, LaunchOptions, Ram, Result as EmuResult, SessionOptions, key_by_name, keymask,
+};
 use rescue_trace_harness::capture::synced_boot;
 use serde_json::{Value, json};
 
@@ -51,7 +53,11 @@ fn hexs(b: &[u8]) -> String {
 fn dump(ram: &Ram, frame: u64, name: &str) -> EmuResult<Value> {
     let dg = ram.u32(G_DUNGEON)?;
     let inv = ram.u32(INV_PTR)?;
-    let n = if dg != 0 { Some(ram.s16(dg + NUM_ITEMS)?) } else { None };
+    let n = if dg != 0 {
+        Some(ram.s16(dg + NUM_ITEMS)?)
+    } else {
+        None
+    };
     let mut rec = json!({"frame": frame, "ev": name, "numItems": n});
     if inv != 0 {
         rec["bag"] = hexs(&ram.bytes(inv, 60)?).into();
@@ -96,7 +102,12 @@ fn run() -> Result<(), String> {
             "--save-state" => save_state = Some(PathBuf::from(it.next().ok_or(usage)?)),
             "--item" => item = it.next().and_then(|v| int0(&v)).ok_or(usage)?,
             "--qty" => qty = it.next().and_then(|v| v.parse().ok()).ok_or(usage)?,
-            "--steps" => steps = it.next().filter(|s| s == "drop" || s == "use").ok_or(usage)?,
+            "--steps" => {
+                steps = it
+                    .next()
+                    .filter(|s| s == "drop" || s == "use")
+                    .ok_or(usage)?
+            }
             _ if arg.starts_with("--") => return Err(usage.into()),
             _ => pos.push(PathBuf::from(arg)),
         }
@@ -106,7 +117,10 @@ fn run() -> Result<(), String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(e)?;
     let ram = emu.ram();
@@ -120,7 +134,8 @@ fn run() -> Result<(), String> {
         Ok(())
     };
     let press = |name: &str| -> Result<(), String> {
-        emu.keypad_update(keymask(key_by_name(name).ok_or("bad key")?)).map_err(e)?;
+        emu.keypad_update(keymask(key_by_name(name).ok_or("bad key")?))
+            .map_err(e)?;
         cycle(4)?;
         emu.keypad_update(0).map_err(e)?;
         cycle(20)
@@ -137,7 +152,8 @@ fn run() -> Result<(), String> {
         None => {
             synced_boot(&emu, Default::default())?;
             if let Some(s) = &save_state {
-                emu.save_state(std::path::absolute(s).map_err(|e| e.to_string())?).map_err(e)?;
+                emu.save_state(std::path::absolute(s).map_err(|e| e.to_string())?)
+                    .map_err(e)?;
             }
         }
     }
@@ -150,7 +166,10 @@ fn run() -> Result<(), String> {
     ram.write_u8(dg + BAG_GATE, 1).map_err(e)?;
     let push = |name: &str| -> Result<(), String> {
         let rec = dump(&ram, frame.load(Relaxed), name).map_err(e)?;
-        events.lock().unwrap_or_else(PoisonError::into_inner).push(rec);
+        events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(rec);
         Ok(())
     };
     push("start")?;
@@ -161,7 +180,10 @@ fn run() -> Result<(), String> {
         hooks
             .exec(addr, move |ctx, _| {
                 let rec = dump(&ctx.ram, frame.load(Relaxed), &format!("hook_{name}"))?;
-                events.lock().unwrap_or_else(PoisonError::into_inner).push(rec);
+                events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(rec);
                 Ok(())
             })
             .map_err(e)?;

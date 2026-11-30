@@ -72,7 +72,11 @@ fn run() -> Result<(), String> {
     std::fs::write(&save, vec![0xFF; SAVE_LEN]).map_err(|e| format!("{}: {e}", save.display()))?;
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, save: Some(save), ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            save: Some(save),
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(|e| e.to_string())?;
     let ram = emu.ram();
@@ -99,7 +103,10 @@ fn run() -> Result<(), String> {
 
     // A rewind of the synced boot replays frames: drop what they logged.
     let mut on_rewind = |f: u32| lock(&events).retain(|e| e["frame"].as_u64() < Some(f.into()));
-    let watch = Watch { stop_frame: Some(frames), on_rewind: Some(&mut on_rewind) };
+    let watch = Watch {
+        stop_frame: Some(frames),
+        on_rewind: Some(&mut on_rewind),
+    };
     let booted = synced_boot(&emu, watch)?;
     let dungeon = ram.u32(G_DUNGEON).map_err(|e| e.to_string())? != 0;
     let dungeon_frame = dungeon.then_some(booted.frame);
@@ -107,7 +114,9 @@ fn run() -> Result<(), String> {
     let events = lock(&events);
     let mut counts = serde_json::Map::new();
     for e in events.iter() {
-        let n = counts.entry(e["ev"].as_str().unwrap_or("").to_owned()).or_insert(json!(0));
+        let n = counts
+            .entry(e["ev"].as_str().unwrap_or("").to_owned())
+            .or_insert(json!(0));
         *n = json!(n.as_u64().unwrap_or(0) + 1);
     }
     let summary = json!({"ev": "summary", "sha1": digest, "dungeon_frame": dungeon_frame,

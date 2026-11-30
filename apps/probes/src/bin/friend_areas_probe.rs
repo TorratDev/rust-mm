@@ -46,7 +46,9 @@ const FRESH_OWNED_BASE: u32 = 0x020E7B6C;
 const MAIN_RAM: (u32, u32) = (0x02000000, 0x02400000);
 const VRAM: (u32, u32) = (0x06000000, 0x06800000);
 const SETTERS: [u32; 3] = [0x02069848, 0x02009014, 0x02003510];
-const EXIT: [u32; 6] = [0x0206DC20, 0x0206ED24, 0x0206ED3C, 0x0206ED4C, 0x02177FD8, 0x02178068];
+const EXIT: [u32; 6] = [
+    0x0206DC20, 0x0206ED24, 0x0206ED3C, 0x0206ED4C, 0x02177FD8, 0x02178068,
+];
 const GATE: u32 = 0x0217F7EC;
 const GATE_RET: [u32; 3] = [0x0217FB40, 0x02172168, 0x0217F274];
 const RESULT_CODE: u32 = 0x60;
@@ -97,7 +99,11 @@ struct Phase {
 
 impl Phase {
     fn frame(&self, hit_frame: u64) -> u64 {
-        if self.own.load(Relaxed) { self.frame.load(Relaxed) } else { hit_frame }
+        if self.own.load(Relaxed) {
+            self.frame.load(Relaxed)
+        } else {
+            hit_frame
+        }
     }
 }
 
@@ -137,7 +143,9 @@ fn parse() -> Result<Args, String> {
         match arg.as_str() {
             "--firmware" => a.firmware = Some(val()?.into()),
             "--state" => a.state = Some(val()?.into()),
-            "--turn-inputs" => a.turn_inputs = Some(val()?).filter(|s| !s.is_empty()).map(Into::into),
+            "--turn-inputs" => {
+                a.turn_inputs = Some(val()?).filter(|s| !s.is_empty()).map(Into::into)
+            }
             "--frames" => a.frames = num(val()?)? as u32,
             "--force-exit" => a.force_exit = Some(num(val()?)? as i32),
             "--force-kind" => a.force_kind = num(val()?)? as u8,
@@ -164,7 +172,10 @@ fn run() -> Result<(), String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware: a.firmware.clone(), ..Default::default() },
+        session: SessionOptions {
+            firmware: a.firmware.clone(),
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&a.rom, &opts).map_err(e)?;
     let ram = emu.ram();
@@ -203,7 +214,8 @@ fn run() -> Result<(), String> {
                 match kind {
                     "gate" => {
                         let sp = r[0];
-                        let f12 = ram.u8(ram.u32(ram.u32(SPECIES_FLAG_PTR)?)? + sp * REC + FRIEND)?;
+                        let f12 =
+                            ram.u8(ram.u32(ram.u32(SPECIES_FLAG_PTR)?)? + sp * REC + FRIEND)?;
                         let f16 = ram.u8(ram.u32(ram.u32(SPECIES_AREA_PTR)?)? + sp * REC + AREA)?;
                         let owned_ptr = ram.u32(OWNED_PTR)?;
                         let owned = if u32::from(f16) < N_AREAS && owned_ptr != 0 {
@@ -217,7 +229,10 @@ fn run() -> Result<(), String> {
                         ev["owned_byte"] = owned.into();
                         s.last_gate = ev.as_object().cloned().unwrap_or_default();
                     }
-                    "ret" => ev["gate_species"] = s.last_gate.get("species").cloned().unwrap_or(Value::Null),
+                    "ret" => {
+                        ev["gate_species"] =
+                            s.last_gate.get("species").cloned().unwrap_or(Value::Null)
+                    }
                     "exit" => {
                         let d = ram.u32(G_DUNGEON)?;
                         let entry = addr == EXIT[0];
@@ -259,7 +274,9 @@ fn run() -> Result<(), String> {
             .exec(0x0206E6A8, move |ctx, hit| {
                 let mut s = lock(&st);
                 if phase.turns.load(Relaxed) && s.forced_end.is_none() {
-                    s.forced_end = Some(json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]}));
+                    s.forced_end = Some(
+                        json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]}),
+                    );
                     ctx.set_reg(0, 1)?;
                 }
                 Ok(())
@@ -273,7 +290,9 @@ fn run() -> Result<(), String> {
             .exec(0x0206EB70, move |ctx, hit| {
                 let mut s = lock(&st);
                 if phase.turns.load(Relaxed) && s.over_done.is_none() {
-                    s.over_done = Some(json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]}));
+                    s.over_done = Some(
+                        json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]}),
+                    );
                     ctx.set_reg(0, over)?;
                 }
                 Ok(())
@@ -286,7 +305,8 @@ fn run() -> Result<(), String> {
         hooks
             .exec(0x0217FA74, move |ctx, hit| {
                 if phase.turns.load(Relaxed) {
-                    let g = json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]});
+                    let g =
+                        json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]});
                     lock(&st).gate_forced.push(g);
                     ctx.set_reg(0, 1)?;
                 }
@@ -304,7 +324,10 @@ fn run() -> Result<(), String> {
             s.writes.retain(|e| e["frame"].as_u64() < Some(f.into()));
             // Rewinds happen long after the setters; the gate and exit state is not rewound.
         };
-        let watch = Watch { stop_frame: None, on_rewind: Some(&mut on_rewind) };
+        let watch = Watch {
+            stop_frame: None,
+            on_rewind: Some(&mut on_rewind),
+        };
         u64::from(synced_boot(&emu, watch)?.frame)
     };
     phase.frame.store(t_boot, Relaxed);
@@ -317,18 +340,26 @@ fn run() -> Result<(), String> {
     phase.floor.store(true, Relaxed);
     let u = |a: u32| ram.u32(a).map_err(e);
     let base = u(OWNED_PTR)?;
-    let owned = if base != 0 { ram.bytes(base, N_AREAS).map_err(e)? } else { Vec::new() };
+    let owned = if base != 0 {
+        ram.bytes(base, N_AREAS).map_err(e)?
+    } else {
+        Vec::new()
+    };
     let (lit_flag, lit_area) = (u(SPECIES_FLAG_PTR)?, u(SPECIES_AREA_PTR)?);
     let (flag_base, area_base) = (u(lit_flag)?, u(lit_area)?);
     let inw = |v: u32, w: (u32, u32)| w.0 <= v && v < w.1;
     // 0x06609AD0 is the monspara first record in VRAM; read the full 424-record table.
     let table = ram.bytes(flag_base, SPECIES_COUNT * REC).map_err(e)?;
-    let flags: Vec<u8> = (0..SPECIES_COUNT).map(|s| table[(s * REC + FRIEND) as usize]).collect();
+    let flags: Vec<u8> = (0..SPECIES_COUNT)
+        .map(|s| table[(s * REC + FRIEND) as usize])
+        .collect();
     let mut hist = BTreeMap::<String, u32>::new();
     for v in &flags {
         *hist.entry(v.to_string()).or_default() += 1;
     }
-    let nonzero: Vec<u32> = (0..SPECIES_COUNT).filter(|&s| flags[s as usize] != 0).collect();
+    let nonzero: Vec<u32> = (0..SPECIES_COUNT)
+        .filter(|&s| flags[s as usize] != 0)
+        .collect();
     let snapshot = json!({"frame": t_boot, "owned_ptr": hx(base), "area0": owned.first(),
         "owned_areas": owned.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, _)| i).collect::<Vec<_>>(),
         "literal_flag": hx(lit_flag), "literal_area": hx(lit_area),
@@ -346,7 +377,10 @@ fn run() -> Result<(), String> {
         Some(p) => parse_inputs(p).map_err(|e| e.to_string())?,
         None => BTreeMap::new(),
     };
-    let set_reg = |reg: u32, v: u32| emu.block_on(emu.session().set_reg(Cpu::Arm9, reg, v)).map_err(e);
+    let set_reg = |reg: u32, v: u32| {
+        emu.block_on(emu.session().set_reg(Cpu::Arm9, reg, v))
+            .map_err(e)
+    };
     let t0 = t_boot;
     let mut forced: Option<Value> = None;
     let (mut stairs_trace, mut each_floor) = (Vec::new(), Vec::new());
@@ -355,15 +389,22 @@ fn run() -> Result<(), String> {
     for k in 0..a.frames {
         let now = t0 + u64::from(k);
         phase.frame.store(now, Relaxed);
-        if k == 0 && let Some(code) = a.force_exit {
-            let (r0, sp) = lock(&st).entry.ok_or("0206DC20 entry was not seen; no forced exit")?;
+        if k == 0
+            && let Some(code) = a.force_exit
+        {
+            let (r0, sp) = lock(&st)
+                .entry
+                .ok_or("0206DC20 entry was not seen; no forced exit")?;
             let code = (code as u32) & 0xFFFF;
-            ram.write(r0 + RESULT_CODE, &(code as u16).to_le_bytes()).map_err(e)?;
+            ram.write(r0 + RESULT_CODE, &(code as u16).to_le_bytes())
+                .map_err(e)?;
             set_reg(5, r0)?;
             set_reg(13, sp - 0x20)?; // prologue: stmdb 5 regs (20) + sub 12
             set_reg(15, 0x0206ECA0)?;
-            forced = Some(json!({"code": a.force_exit, "struct": hx(r0), "entry_sp": hx(sp),
-                                 "resume": "0206ECA0", "frame": now}));
+            forced = Some(
+                json!({"code": a.force_exit, "struct": hx(r0), "entry_sp": hx(sp),
+                                 "resume": "0206ECA0", "frame": now}),
+            );
         }
         if let Some(&mask) = turns.get(&k) {
             emu.keypad_update(mask).map_err(e)?;
@@ -411,13 +452,15 @@ fn run() -> Result<(), String> {
             if a.force_owned >= 0 {
                 let o = u(OWNED_PTR)? + a.force_owned as u32;
                 ram.write_u8(o, 1).map_err(e)?;
-                f["owned_forced"] = json!({"area": a.force_owned, "after_write": ram.u8(o).map_err(e)?});
+                f["owned_forced"] =
+                    json!({"area": a.force_owned, "after_write": ram.u8(o).map_err(e)?});
             }
             forced = Some(f);
         }
         if a.force_leader_hp != 0 && k == a.force_frame {
             let info = u(u(g + TEAM)? + 0x70)?;
-            ram.write(info + 0xE, &a.force_leader_hp.to_le_bytes()).map_err(e)?;
+            ram.write(info + 0xE, &a.force_leader_hp.to_le_bytes())
+                .map_err(e)?;
             forced = Some(json!({"leader_hp": a.force_leader_hp, "frame": now,
                                  "hp_after_write": ram.s16(info + 0xE).map_err(e)?}));
         }
@@ -433,7 +476,8 @@ fn run() -> Result<(), String> {
     let count = |v: &[Value]| {
         let mut c = BTreeMap::<String, u32>::new();
         for x in v {
-            *c.entry(x["hook"].as_str().unwrap_or("").to_owned()).or_default() += 1;
+            *c.entry(x["hook"].as_str().unwrap_or("").to_owned())
+                .or_default() += 1;
         }
         c
     };
@@ -457,15 +501,35 @@ fn run() -> Result<(), String> {
     let res = json!({"snapshot": snapshot, "summary": summary, "events": s.events,
         "owned_writes": s.writes, "forced": forced, "stairs_trace": stairs_trace,
         "stairs_each_floor": each_floor});
-    std::fs::write(&a.out, serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{}: {e}", a.out.display()))?;
-    let keys = ["owned_ptr", "area0", "owned_areas", "literal_flag", "literal_area", "species_base",
-        "flag_base_in_main_ram", "flag_base_in_vram", "flag_base_mapped", "area_base",
-        "area_base_mapped", "friend_flag_nonzero_count", "friend_flag_nonzero"];
-    let short: serde_json::Map<String, Value> =
-        keys.iter().map(|k| ((*k).to_owned(), snapshot[*k].clone())).collect();
+    std::fs::write(
+        &a.out,
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", a.out.display()))?;
+    let keys = [
+        "owned_ptr",
+        "area0",
+        "owned_areas",
+        "literal_flag",
+        "literal_area",
+        "species_base",
+        "flag_base_in_main_ram",
+        "flag_base_in_vram",
+        "flag_base_mapped",
+        "area_base",
+        "area_base_mapped",
+        "friend_flag_nonzero_count",
+        "friend_flag_nonzero",
+    ];
+    let short: serde_json::Map<String, Value> = keys
+        .iter()
+        .map(|k| ((*k).to_owned(), snapshot[*k].clone()))
+        .collect();
     let print = json!({"snapshot": short, "friend_flag_value_counts": snapshot["friend_flag_values"],
                        "summary": summary});
-    println!("{}", serde_json::to_string_pretty(&print).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&print).map_err(|e| e.to_string())?
+    );
     Ok(())
 }

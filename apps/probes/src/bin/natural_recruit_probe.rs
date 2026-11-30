@@ -33,7 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rescue_emu_probe::progression::Ctx;
-use rescue_emu_probe::{Emu, G_DUNGEON, LaunchOptions, Result as EmuResult, SessionOptions, parse_inputs};
+use rescue_emu_probe::{
+    Emu, G_DUNGEON, LaunchOptions, Result as EmuResult, SessionOptions, parse_inputs,
+};
 use serde_json::{Value, json};
 
 const REC_TABLE: u32 = 0x0209281A;
@@ -99,9 +101,16 @@ fn log(ctx: &Ctx, sh: &Shared, st: &mut St, name: &str, kw: Value) -> EmuResult<
     Ok(())
 }
 
-fn want_return(ctx: &Ctx, sh: &Arc<Shared>, st: &mut St, lr: u32, name: String, on_ret: Option<OnRet>) -> EmuResult<()> {
-    if !st.pending.contains_key(&lr) {
-        st.pending.insert(lr, Vec::new());
+fn want_return(
+    ctx: &Ctx,
+    sh: &Arc<Shared>,
+    st: &mut St,
+    lr: u32,
+    name: String,
+    on_ret: Option<OnRet>,
+) -> EmuResult<()> {
+    if let std::collections::hash_map::Entry::Vacant(v) = st.pending.entry(lr) {
+        v.insert(Vec::new());
         let sh2 = Arc::clone(sh);
         ctx.hook(lr, move |ctx, hit| {
             let mut st = lock(&sh2.st);
@@ -137,7 +146,8 @@ fn run() -> Result<(), String> {
     let usage = "usage: natural_recruit_probe ROM STATE OUT.jsonl [--inputs FILE] [--frames N] [--allow-disabled] [--firmware FW]";
     let v7 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/v7-trace");
     let (mut pos, mut firmware) = (Vec::new(), None);
-    let (mut inputs, mut frames, mut allow_disabled) = (Some(v7.join("combat_attack_inputs.txt")), 3000u32, false);
+    let (mut inputs, mut frames, mut allow_disabled) =
+        (Some(v7.join("combat_attack_inputs.txt")), 3000u32, false);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -153,10 +163,14 @@ fn run() -> Result<(), String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(e)?;
-    emu.load_state(&state).map_err(|err| format!("could not load the state: {err}"))?;
+    emu.load_state(&state)
+        .map_err(|err| format!("could not load the state: {err}"))?;
     let ram = emu.ram();
     for _ in 0..3 {
         emu.cycle().map_err(e)?;
@@ -166,12 +180,19 @@ fn run() -> Result<(), String> {
         return Err("no dungeon floor in this state".into());
     }
     let dungeon_id = ram.u8(d + ID_OFS).map_err(e)?;
-    let enabled = ram.u8(REC_TABLE + u32::from(dungeon_id) * REC_STRIDE).map_err(e)?;
+    let enabled = ram
+        .u8(REC_TABLE + u32::from(dungeon_id) * REC_STRIDE)
+        .map_err(e)?;
     if enabled == 0 && !allow_disabled {
-        return Err(format!("recruitingEnabled is 0 in dungeon id {dungeon_id}: no natural recruit can happen here (use --allow-disabled for a negative control)"));
+        return Err(format!(
+            "recruitingEnabled is 0 in dungeon id {dungeon_id}: no natural recruit can happen here (use --allow-disabled for a negative control)"
+        ));
     }
 
-    let sh = Arc::new(Shared { st: Mutex::default(), frame: AtomicU64::new(0) });
+    let sh = Arc::new(Shared {
+        st: Mutex::default(),
+        frame: AtomicU64::new(0),
+    });
     let hooks = emu.hooks();
 
     let s = Arc::clone(&sh);
@@ -222,8 +243,21 @@ fn run() -> Result<(), String> {
                     st.roll = Some(r);
                     Ok(())
                 });
-                want_return(ctx, &s, &mut st, r[14] & !1, format!("{ROLL:08X}"), Some(on_ret))?;
-                log(ctx, &s, &mut st, &format!("{ROLL:08X}"), json!({"cap": r[0]}))?;
+                want_return(
+                    ctx,
+                    &s,
+                    &mut st,
+                    r[14] & !1,
+                    format!("{ROLL:08X}"),
+                    Some(on_ret),
+                )?;
+                log(
+                    ctx,
+                    &s,
+                    &mut st,
+                    &format!("{ROLL:08X}"),
+                    json!({"cap": r[0]}),
+                )?;
             }
             Ok(())
         })
@@ -239,7 +273,13 @@ fn run() -> Result<(), String> {
             st.in_join = true;
             let r = &hit.regs.gprs;
             let lr = r[14] & !1;
-            log(ctx, &s, &mut st, &format!("{JOIN:08X}"), json!({"r0": r[0], "r1": r[1], "lr": format!("{lr:#x}")}))?;
+            log(
+                ctx,
+                &s,
+                &mut st,
+                &format!("{JOIN:08X}"),
+                json!({"r0": r[0], "r1": r[1], "lr": format!("{lr:#x}")}),
+            )?;
             let on_ret: OnRet = Box::new(|_, st, _| {
                 st.in_join = false;
                 Ok(())
@@ -269,12 +309,20 @@ fn run() -> Result<(), String> {
                 }
                 let mut st = lock(&s.st);
                 let r = &hit.regs.gprs;
-                if (in_recruit && !st.in_recruit) || (in_join && !st.in_join) || (item && r[1] != HELD_ITEM_ID) {
+                if (in_recruit && !st.in_recruit)
+                    || (in_join && !st.in_join)
+                    || (item && r[1] != HELD_ITEM_ID)
+                {
                     return Ok(());
                 }
                 let lr = r[14] & !1;
-                log(ctx, &s, &mut st, &format!("{addr:08X}"),
-                    json!({"r0": r[0], "r1": r[1], "r2": r[2], "lr": format!("{lr:#x}")}))?;
+                log(
+                    ctx,
+                    &s,
+                    &mut st,
+                    &format!("{addr:08X}"),
+                    json!({"r0": r[0], "r1": r[1], "r2": r[2], "lr": format!("{lr:#x}")}),
+                )?;
                 let on_ret: Option<OnRet> = match ret {
                     1 => Some(Box::new(|_, st, r| {
                         st.item_held = Some(r != 0);
@@ -312,9 +360,14 @@ fn run() -> Result<(), String> {
     let mut counts = BTreeMap::<String, u32>::new();
     for ev in &st.events {
         writeln!(o, "{ev}").map_err(|e| e.to_string())?;
-        *counts.entry(ev["hook"].as_str().unwrap_or("").to_owned()).or_default() += 1;
+        *counts
+            .entry(ev["hook"].as_str().unwrap_or("").to_owned())
+            .or_default() += 1;
     }
     let summary = json!({"header": header, "event_counts": counts});
-    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
     Ok(())
 }

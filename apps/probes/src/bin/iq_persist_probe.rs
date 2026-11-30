@@ -58,7 +58,8 @@ fn main() -> ExitCode {
 #[allow(clippy::too_many_lines)]
 fn run() -> Result<bool, String> {
     let usage = "usage: iq_persist_probe ROM OUT.json --firmware FW [--state STATE] [--force-call] [--frames N]";
-    let (mut pos, mut firmware, mut state, mut force_call, mut frames) = (Vec::new(), None, None, false, 6000u32);
+    let (mut pos, mut firmware, mut state, mut force_call, mut frames) =
+        (Vec::new(), None, None, false, 6000u32);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -74,7 +75,10 @@ fn run() -> Result<bool, String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(e)?;
     let ram = emu.ram();
@@ -121,9 +125,11 @@ fn run() -> Result<bool, String> {
             let via_e24 = st.last_e24.is_some_and(|(_, p)| p == src);
             st.last_e24 = None;
             st.dst = dst;
-            st.hits.push(json!({"dst": format!("{dst:#x}"), "src": format!("{src:#x}"),
+            st.hits.push(
+                json!({"dst": format!("{dst:#x}"), "src": format!("{src:#x}"),
                 "src_is_leader": src == party, "via_e24": via_e24, "src_iq": ctx.ram.s16(src + 6)?,
-                "src_sk": ctx.ram.bytes(src + 0x42, 3)?}));
+                "src_sk": ctx.ram.bytes(src + 0x42, 3)?}),
+            );
             let s2 = Arc::clone(&s);
             ctx.hook(r[14] & !1, move |ctx, _| {
                 let mut st = lock(&s2);
@@ -162,7 +168,8 @@ fn run() -> Result<bool, String> {
     for k in ["A", "A", "A", "LEFT", "RIGHT", "LEFT", "RIGHT"] {
         // dismiss tutorial boxes, then take turns
         cycle(200)?;
-        emu.keypad_update(keymask(key_by_name(k).ok_or("bad key")?)).map_err(e)?;
+        emu.keypad_update(keymask(key_by_name(k).ok_or("bad key")?))
+            .map_err(e)?;
         cycle(4)?;
         emu.keypad_update(0).map_err(e)?;
         cycle(20)?;
@@ -171,7 +178,10 @@ fn run() -> Result<bool, String> {
 
     let st = lock(&st);
     let ok = st.hits.iter().any(|h| {
-        h["via_e24"] == true && h["src_is_leader"] == true && h["dst_iq"] == json!(IQ) && h["dst_sk"] == json!(SK)
+        h["via_e24"] == true
+            && h["src_is_leader"] == true
+            && h["dst_iq"] == json!(IQ)
+            && h["dst_sk"] == json!(SK)
     });
     let mut res = head;
     res["entry_hit"] = st.entry_hit.into();
@@ -181,15 +191,26 @@ fn run() -> Result<bool, String> {
         res["trigger_fired"] = st.trigger_fired.into();
     }
     res["confirmed"] = ok.into();
-    std::fs::write(&out, serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(
+        &out,
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", out.display()))?;
     let keys = ["via_e24", "src_iq", "dst_iq", "src_sk", "dst_sk"];
     let compared: Vec<Value> = st
         .hits
         .iter()
-        .map(|h| keys.iter().map(|k| ((*k).to_owned(), h[*k].clone())).collect::<serde_json::Map<_, _>>().into())
+        .map(|h| {
+            keys.iter()
+                .map(|k| ((*k).to_owned(), h[*k].clone()))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        })
         .collect();
-    println!("{}", json!({"pass": ok, "forced_call": force_call, "e24_hits": st.e24_hits.len(),
-                          "entry_hit": st.entry_hit, "compared": compared}));
+    println!(
+        "{}",
+        json!({"pass": ok, "forced_call": force_call, "e24_hits": st.e24_hits.len(),
+                          "entry_hit": st.entry_hit, "compared": compared})
+    );
     Ok(ok)
 }

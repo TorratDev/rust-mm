@@ -36,7 +36,16 @@ impl Ctx {
 
     /// [`Emu::hook`] from inside a handler.
     pub fn hook(&self, addr: u32, handler: impl Handler) -> Result<HookId> {
-        add(&self.ram.session, &self.ram.handle, &self.errors, &self.registry, addr, false, 0, handler)
+        add(
+            &self.ram.session,
+            &self.ram.handle,
+            &self.errors,
+            &self.registry,
+            addr,
+            false,
+            0,
+            handler,
+        )
     }
 }
 
@@ -120,14 +129,32 @@ impl Hooks {
     /// handler). An error it returns fails the [`Emu::cycle`] it happened in.
     pub fn exec(&self, addr: u32, handler: impl Handler) -> Result<HookId> {
         let r = &self.ram;
-        add(&r.session, &r.handle, &self.errors, &self.registry, addr, false, 0, handler)
+        add(
+            &r.session,
+            &r.handle,
+            &self.errors,
+            &self.registry,
+            addr,
+            false,
+            0,
+            handler,
+        )
     }
 
     /// py-desmume's `register_write`: `handler` runs after each ARM9 store to the `size` bytes
     /// at `addr` (`hit.addr` is the address written).
     pub fn write(&self, addr: u32, size: u32, handler: impl Handler) -> Result<HookId> {
         let r = &self.ram;
-        add(&r.session, &r.handle, &self.errors, &self.registry, addr, true, size, handler)
+        add(
+            &r.session,
+            &r.handle,
+            &self.errors,
+            &self.registry,
+            addr,
+            true,
+            size,
+            handler,
+        )
     }
 }
 

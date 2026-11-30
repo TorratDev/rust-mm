@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rescue_emu_probe::progression::Ctx;
-use rescue_emu_probe::{Emu, G_DUNGEON, Hit, LaunchOptions, Ram, Result as EmuResult, SessionOptions, parse_inputs};
+use rescue_emu_probe::{
+    Emu, G_DUNGEON, Hit, LaunchOptions, Ram, Result as EmuResult, SessionOptions, parse_inputs,
+};
 use rescue_trace_harness::boot_sync::Watch;
 use rescue_trace_harness::capture::synced_boot;
 use serde_json::{Value, json};
@@ -65,9 +67,11 @@ fn entities(ram: &Ram) -> EmuResult<Vec<(u32, u32, u32)>> {
 }
 
 fn apply_snapshot(ram: &Ram, inf: u32) -> EmuResult<Value> {
-    Ok(json!({"species": ram.s16(inf + INFO_SPECIES)?, "target": ram.s16(inf + INFO_TARGET)?,
+    Ok(
+        json!({"species": ram.s16(inf + INFO_SPECIES)?, "target": ram.s16(inf + INFO_TARGET)?,
               "hp": ram.s16(inf + INFO_HP)?, "max_hp": ram.s16(inf + INFO_MAX_HP)?,
-              "exp": ram.u32(inf + INFO_EXP_TOTAL)?, "level": ram.u8(inf + INFO_LEVEL)?}))
+              "exp": ram.u32(inf + INFO_EXP_TOTAL)?, "level": ram.u8(inf + INFO_LEVEL)?}),
+    )
 }
 
 #[derive(Default)]
@@ -85,7 +89,11 @@ struct Phase {
 
 impl Phase {
     fn f(&self, hit: &Hit) -> u64 {
-        if self.own.load(Relaxed) { self.f.load(Relaxed) } else { hit.frame }
+        if self.own.load(Relaxed) {
+            self.f.load(Relaxed)
+        } else {
+            hit.frame
+        }
     }
 }
 
@@ -104,7 +112,8 @@ fn main() -> ExitCode {
 #[allow(clippy::too_many_lines)]
 fn run() -> Result<(), String> {
     let usage = "usage: evolution_probe ROM OUT.json --firmware FW [--force] [--force-returns] [--frames N] [--savestate PATH | --state PATH]";
-    let (mut pos, mut firmware, mut savestate, mut state) = (Vec::new(), None, None::<PathBuf>, None::<PathBuf>);
+    let (mut pos, mut firmware, mut savestate, mut state) =
+        (Vec::new(), None, None::<PathBuf>, None::<PathBuf>);
     let (mut force, mut force_returns, mut frames) = (false, false, 480u32);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -123,7 +132,10 @@ fn run() -> Result<(), String> {
     let e = |err: rescue_emu_probe::Error| err.to_string();
     let opts = LaunchOptions {
         headless_bin: None,
-        session: SessionOptions { firmware, ..Default::default() },
+        session: SessionOptions {
+            firmware,
+            ..Default::default()
+        },
     };
     let emu = Emu::launch(&rom, &opts).map_err(e)?;
     let ram = emu.ram();
@@ -162,8 +174,13 @@ fn run() -> Result<(), String> {
         x["mode_10"] = ram.u8(d + DUNGEON_MODE)?.into();
         let mut ents = Vec::new();
         for (i, _, inf) in entities(ram)? {
-            ents.push(json!([i, ram.s16(inf + INFO_SPECIES)?, ram.u8(inf + INFO_LEVEL)?,
-                             ram.u8(inf + INFO_FORCE)?, ram.u32(inf + INFO_PENDING_EXP)?]));
+            ents.push(json!([
+                i,
+                ram.s16(inf + INFO_SPECIES)?,
+                ram.u8(inf + INFO_LEVEL)?,
+                ram.u8(inf + INFO_FORCE)?,
+                ram.u32(inf + INFO_PENDING_EXP)?
+            ]));
         }
         x["ents"] = ents.into();
         Ok(())
@@ -185,7 +202,13 @@ fn run() -> Result<(), String> {
         }
         Ok(())
     };
-    fn forced(ctx: &Ctx, hit: &Hit, x: &mut Value, key: &str, force_returns: bool) -> EmuResult<()> {
+    fn forced(
+        ctx: &Ctx,
+        hit: &Hit,
+        x: &mut Value,
+        key: &str,
+        force_returns: bool,
+    ) -> EmuResult<()> {
         x[key] = hit.regs.gprs[0].into();
         if force_returns {
             ctx.set_reg(0, 1)?;
@@ -198,9 +221,21 @@ fn run() -> Result<(), String> {
     add(0x0219D058, "rand", None)?;
     add(0x02182900, "apply", Some(on_apply))?;
     add(0x02178C04, "tbl", Some(on_tbl))?;
-    add(0x02183DE0, "inlist_ret", Some(|c, h, x, _, _, f| forced(c, h, x, "ret", f)))?;
-    add(0x02183DF8, "tbl_ret", Some(|c, h, x, _, _, f| forced(c, h, x, "tblret", f)))?;
-    add(0x0218293C, "tbl_in_apply_ret", Some(|c, h, x, _, _, f| forced(c, h, x, "tbl2", f)))?;
+    add(
+        0x02183DE0,
+        "inlist_ret",
+        Some(|c, h, x, _, _, f| forced(c, h, x, "ret", f)),
+    )?;
+    add(
+        0x02183DF8,
+        "tbl_ret",
+        Some(|c, h, x, _, _, f| forced(c, h, x, "tblret", f)),
+    )?;
+    add(
+        0x0218293C,
+        "tbl_in_apply_ret",
+        Some(|c, h, x, _, _, f| forced(c, h, x, "tbl2", f)),
+    )?;
     let s = Arc::clone(&st);
     hooks
         .exec(0x02182A74, move |ctx, hit| {
@@ -220,7 +255,10 @@ fn run() -> Result<(), String> {
     if !savestate.as_ref().is_some_and(|p| p.exists()) {
         if load.is_none() {
             let mut on_rewind = |f: u32| lock(&st).ev.retain(|x| x["f"].as_u64() < Some(f.into()));
-            let watch = Watch { stop_frame: None, on_rewind: Some(&mut on_rewind) };
+            let watch = Watch {
+                stop_frame: None,
+                on_rewind: Some(&mut on_rewind),
+            };
             let booted = synced_boot(&emu, watch)?;
             ph.f.store(booted.frame.into(), Relaxed);
             ph.own.store(true, Relaxed);
@@ -230,17 +268,27 @@ fn run() -> Result<(), String> {
             emu.cycle().map_err(e)?;
         }
         if let Some(p) = &savestate {
-            emu.save_state(std::path::absolute(p).map_err(|e| e.to_string())?).map_err(e)?;
+            emu.save_state(std::path::absolute(p).map_err(|e| e.to_string())?)
+                .map_err(e)?;
         }
     }
 
     let fmt_ents = |ram: &Ram| -> EmuResult<Vec<Value>> {
         entities(ram)?
             .into_iter()
-            .map(|(i, _, inf)| Ok(json!([i, ram.s16(inf + INFO_SPECIES)?, ram.u8(inf + INFO_LEVEL)?])))
+            .map(|(i, _, inf)| {
+                Ok(json!([
+                    i,
+                    ram.s16(inf + INFO_SPECIES)?,
+                    ram.u8(inf + INFO_LEVEL)?
+                ]))
+            })
             .collect()
     };
-    println!("floor entities (slot, species, level): {}", json!(fmt_ents(&ram).map_err(e)?));
+    println!(
+        "floor entities (slot, species, level): {}",
+        json!(fmt_ents(&ram).map_err(e)?)
+    );
     if force {
         let d = ram.u32(G_DUNGEON).map_err(e)?;
         for (_, _, inf) in entities(&ram).map_err(e)? {
@@ -249,8 +297,11 @@ fn run() -> Result<(), String> {
         ram.write_u8(d + DUNGEON_FLAG, 1).map_err(e)?;
     }
 
-    let turns = parse_inputs(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/v7-trace/combat_attack_inputs.txt"))
-        .map_err(|e| e.to_string())?;
+    let turns = parse_inputs(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/v7-trace/combat_attack_inputs.txt"),
+    )
+    .map_err(|e| e.to_string())?;
     for k in 0..frames {
         ph.f.fetch_add(1, Relaxed);
         if let Some(&mask) = turns.get(&k) {
@@ -260,15 +311,27 @@ fn run() -> Result<(), String> {
     }
 
     let s = lock(&st);
-    std::fs::write(&out, serde_json::to_string_pretty(&s.ev).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{}: {e}", out.display()))?;
-    let firsts: Vec<Value> = s.ev.iter().take(40).map(|x| json!([x["h"], x["f"]])).collect();
+    std::fs::write(
+        &out,
+        serde_json::to_string_pretty(&s.ev).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", out.display()))?;
+    let firsts: Vec<Value> =
+        s.ev.iter()
+            .take(40)
+            .map(|x| json!([x["h"], x["f"]]))
+            .collect();
     println!("events {} {}", s.ev.len(), json!(firsts));
     let mut end = Vec::new();
     for (i, _, inf) in entities(&ram).map_err(e)? {
         let r = |v: EmuResult<i16>| v.map_err(e);
-        end.push(json!([i, r(ram.s16(inf + INFO_SPECIES))?, r(ram.s16(inf + INFO_TARGET))?,
-                        ram.u8(inf + INFO_LEVEL).map_err(e)?, ram.u8(inf + INFO_FORCE).map_err(e)?]));
+        end.push(json!([
+            i,
+            r(ram.s16(inf + INFO_SPECIES))?,
+            r(ram.s16(inf + INFO_TARGET))?,
+            ram.u8(inf + INFO_LEVEL).map_err(e)?,
+            ram.u8(inf + INFO_FORCE).map_err(e)?
+        ]));
     }
     println!("END {}", json!(end));
     Ok(())
