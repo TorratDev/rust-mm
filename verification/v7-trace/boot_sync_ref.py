@@ -16,6 +16,8 @@ Usage: boot_sync_ref.py ROM OUT [--boot-inputs FILE] [--max-boot-frames N]
 """
 
 import argparse
+import hashlib
+import importlib.metadata
 import os
 import sys
 
@@ -32,6 +34,7 @@ SEED_SOURCE = 0x027FFCF4
 # run seed in RunDungeon_Async (docs/re/rng.md).
 CHECKPOINTS = (0x0206C590, 0x0206C394, 0x0206DEA8)
 RUN_SEED_DRAW = 0x0206DEA8
+LIBDESMUME = "0.9.12"  # as in scripts/capture_golden.py (the version libdesmume prints)
 # The ground-script interpreter's opcode dispatch, r2 = opcode (docs/re/scripts.md).
 SCRIPT_DISPATCH = 0x02142344
 
@@ -57,6 +60,8 @@ def main():
                 lines.append((int(words[0]), words[1:]))
     boot = rt.parse_inputs(args.boot_inputs)
 
+    with open(args.rom, "rb") as f:
+        rom_sha1 = hashlib.sha1(f.read()).hexdigest()
     emu = DeSmuME()
     emu.open(args.rom)
     ram = rt.Ram(emu)
@@ -96,7 +101,8 @@ def main():
     save = None
     for f in range(args.max_boot_frames):
         if seed is None and ram.u32(S_PRNG) not in (0, 1):
-            seed = state = seed_state([ram.u8(SEED_SOURCE + i) for i in range(6)])
+            mac = [ram.u8(SEED_SOURCE + i) for i in range(6)]
+            seed = state = seed_state(mac)
         if seed is not None:
             catch_up()
         while len(indices) < len(lines) and lines[len(indices)][0] == f:
@@ -118,6 +124,8 @@ def main():
 
     with open(args.out, "w", encoding="utf-8") as out:
         out.write("# DeSmuME reference for the dust boot (#661), from boot_sync_ref.py.\n")
+        out.write(f"# py-desmume {importlib.metadata.version('py-desmume')} (libdesmume {LIBDESMUME}), "
+                  f"firmware MAC {':'.join(f'{b:02X}' for b in mac)}, ROM SHA-1 {rom_sha1}.\n")
         out.write("# seed STATE: the LCG state SeedRng sets.\n")
         out.write("# input FRAME INDEX KEYS: a boot_to_dungeon.txt line and the LCG index before that frame.\n")
         out.write("# check ADDR STATE: sPRNGState each time the ARM9 reaches ADDR, in order.\n")

@@ -38,8 +38,6 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_VERSION: u32 = 2;
 /// After the call that chooses one leader action (overlay 1, #367).
 pub const ACTION_HOOK: u32 = 0x0214_10D4;
-/// 6 bytes, the console MAC address copied at boot (docs/re/rng.md).
-pub const SEED_SOURCE: u32 = rt::SEED_SOURCE;
 pub const SEED_LEN: u32 = 6;
 pub const EMULATOR_NAME: &str = "dust (dust-headless)";
 /// The dust commit `dust-client` is pinned to in the workspace `Cargo.toml`; keep them equal.
@@ -48,7 +46,7 @@ pub const DUST_REV: &str = "b9052c9d37f7c2aff3d16e25e14cac41ae15750a";
 const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE
        rescue-trace-harness capture ROM OUT [--state STATE] [--scenario NAME]
                                     [--turn-inputs FILE] [--frames N] [--turn-reference TRACE]
-  common: [--firmware FILE] [--save FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
+  common: [--firmware FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
           [--max-boot-frames N]; dust-headless from $DUST_HEADLESS or PATH";
 
 /// Parsed `capture` arguments.
@@ -69,7 +67,6 @@ pub struct Args {
     pub frames: u32,
     pub max_boot_frames: u32,
     pub firmware: Option<PathBuf>,
-    pub save: Option<PathBuf>,
 }
 
 /// `verification/v7-trace` in this checkout, for the default input files.
@@ -91,7 +88,6 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         frames: 3000,
         max_boot_frames: 30000,
         firmware: None,
-        save: None,
     };
     let mut positional = Vec::new();
     let mut it = args.iter();
@@ -119,7 +115,6 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--frames" => a.frames = number()?,
             "--max-boot-frames" => a.max_boot_frames = number()?,
             "--firmware" => a.firmware = Some(value.into()),
-            "--save" => a.save = Some(value.into()),
             _ => return Err(format!("unknown option {arg}\n{USAGE}")),
         }
     }
@@ -145,7 +140,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         headless_bin: None,
         session: SessionOptions {
             firmware: a.firmware.clone(),
-            save: a.save.clone(),
             ..Default::default()
         },
     };
@@ -188,14 +182,15 @@ fn read_seed(emu: &Emu, before_frame: u32) -> Result<(Vec<u8>, u32), String> {
     for f in 0..before_frame {
         emu.cycle().map_err(|e| e.to_string())?;
         let seed = ram
-            .bytes(SEED_SOURCE, SEED_LEN)
+            .bytes(rt::SEED_SOURCE, SEED_LEN)
             .map_err(|e| e.to_string())?;
         if seed.iter().any(|&b| b != 0) {
             return Ok((seed, f));
         }
     }
     Err(format!(
-        "boot seed at {SEED_SOURCE:08X} stayed 0 before the first input frame (is --firmware a dump with a MAC?)"
+        "boot seed at {:08X} stayed 0 before the first input frame (is --firmware a dump with a MAC?)",
+        rt::SEED_SOURCE
     ))
 }
 
@@ -283,12 +278,7 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
             .collect::<Vec<_>>(),
         "runSeedPinnedFrom": booted.run_seed_pinned.map(|v| format!("{v:08x}")),
     });
-    for (line, frames) in &booted.moved {
-        eprintln!("boot line \"{line}\" pressed {frames:+} frames off its LCG index");
-    }
-    if let Some(v) = booted.run_seed_pinned {
-        eprintln!("run-seed draw: dust's LCG {v:08X} set to DeSmuME's");
-    }
+    report_boot(&booted);
     let side_path = sidecar(state);
     std::fs::write(&side_path, format!("{side:#}\n"))
         .map_err(|e| format!("{}: {e}", side_path.display()))?;
@@ -297,6 +287,24 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
         state.display()
     );
     Ok(())
+}
+
+/// Prints what the synced boot changed (moved presses, the run-seed pin).
+fn report_boot(booted: &boot_sync::Boot) {
+    for (line, frames) in &booted.moved {
+        eprintln!("boot line \"{line}\" pressed {frames:+} frames off its LCG index");
+    }
+    if let Some(v) = booted.run_seed_pinned {
+        eprintln!("run-seed draw: dust's LCG {v:08X} set to DeSmuME's");
+    }
+}
+
+/// The header's `emulator.version`; it notes a pinned run seed (dust's own LCG state there).
+pub fn emulator_version(run_seed_pinned_from: Option<&str>) -> String {
+    match run_seed_pinned_from {
+        Some(v) => format!("dust {DUST_REV}; run seed pinned from {v}"),
+        None => format!("dust {DUST_REV}"),
+    }
 }
 
 fn sidecar(state: &Path) -> PathBuf {
@@ -324,6 +332,7 @@ fn lock(rec: &Mutex<Recording>) -> MutexGuard<'_, Recording> {
 }
 
 fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
+    let mut pinned: Option<String> = None;
     let boot_lines = match &a.state {
         Some(state) => {
             let side_path = sidecar(state);
@@ -334,6 +343,7 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
             if side["rom"]["sha1"] != sha1 {
                 return Err("the state was made from a different ROM".to_owned());
             }
+            pinned = side["runSeedPinnedFrom"].as_str().map(str::to_owned);
             serde_json::from_value(side["bootInputs"].clone())
                 .map_err(|e| format!("{}: bootInputs: {e}", side_path.display()))?
         }
@@ -354,7 +364,9 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
     match &a.state {
         Some(state) => emu.load_state(state).map_err(|e| e.to_string())?,
         None => {
-            boot(emu, a, &boot_lines, &seed, seed_frame)?;
+            let booted = boot(emu, a, &boot_lines, &seed, seed_frame)?;
+            report_boot(&booted);
+            pinned = booted.run_seed_pinned.map(|v| format!("{v:08x}"));
         }
     }
 
@@ -451,9 +463,9 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
     let header = json!({
         "schemaVersion": SCHEMA_VERSION,
         "rom": {"sha1": sha1},
-        "emulator": {"name": EMULATOR_NAME, "version": format!("dust {DUST_REV}")},
+        "emulator": {"name": EMULATOR_NAME, "version": emulator_version(pinned.as_deref())},
         "scenario": a.scenario,
-        "initialSeed": {"source": format!("{SEED_SOURCE:08X}"), "bytes": hex(&seed)},
+        "initialSeed": {"source": format!("{:08X}", rt::SEED_SOURCE), "bytes": hex(&seed)},
         "inputs": {"boot": boot_lines, "turn": turn_lines},
     });
     // serde_json's map is sorted, so this is capture_golden.py's sort_keys output.
@@ -580,6 +592,12 @@ mod tests {
         assert!(parse_args(&args(&["rom.nds", "out", "--make-state", "s"])).is_err());
         assert!(parse_args(&args(&["rom.nds", "out", "--frames", "x"])).is_err());
         assert!(parse_args(&args(&["rom.nds", "out", "--bogus", "1"])).is_err());
+    }
+
+    #[test]
+    fn version_notes_a_pinned_run_seed() {
+        assert_eq!(emulator_version(None), format!("dust {DUST_REV}"));
+        assert!(emulator_version(Some("fb433107")).ends_with("; run seed pinned from fb433107"));
     }
 
     #[test]

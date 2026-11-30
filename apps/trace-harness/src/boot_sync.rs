@@ -26,8 +26,9 @@
 //! The run seed is the exception. It is drawn after the dungeon load, which takes dust fewer
 //! frames than DeSmuME (about 2, runtime #661), and no key press reaches the LCG there (the
 //! VBlank handler already takes its 4 steps a frame). So at the draw the boot sets
-//! `sPRNGState` to DeSmuME's value and reports it ([`Boot::run_seed_pinned`]); every earlier
-//! checkpoint is met by timing alone.
+//! `sPRNGState` to DeSmuME's value and reports it ([`Boot::run_seed_pinned`]), but only when
+//! dust's state is within [`MAX_PIN_DISTANCE`] LCG steps of DeSmuME's; further off it is a
+//! failed checkpoint. Every earlier checkpoint is met by timing alone.
 //!
 //! It stops after the run-seed draw, once the dungeon exists and the LCG index has reached
 //! the one after DeSmuME's state frame.
@@ -50,7 +51,10 @@ const MAX_MARKS: usize = 4;
 /// Rewind point: taken when the LCG is this many steps short of the next press.
 const MARGIN: u64 = 16;
 /// The LCG never jumps further than this in one frame (the largest seen is about 120).
-const MAX_STEPS_PER_FRAME: u64 = 100_000;
+const MAX_STEPS_PER_FRAME: u64 = 1000;
+/// The run seed is pinned only when dust's LCG at the draw is within this many steps of
+/// DeSmuME's (#661 saw 14); further off is a divergence, not load timing.
+pub const MAX_PIN_DISTANCE: u64 = 64;
 
 /// A parsed `boot_to_dungeon.sync.txt`.
 #[derive(Debug, PartialEq)]
@@ -215,6 +219,12 @@ impl Checks {
     }
 }
 
+/// Whether one LCG state is within [`MAX_PIN_DISTANCE`] steps of the other, either way.
+fn pin_distance_ok(a: u32, b: u32) -> bool {
+    LcgClock::new(a).advance_to(b, MAX_PIN_DISTANCE).is_some()
+        || LcgClock::new(b).advance_to(a, MAX_PIN_DISTANCE).is_some()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -302,7 +312,7 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot,
                 return Ok(());
             };
             let got = ram.u32(rt::S_PRNG)?;
-            if addr == RUN_SEED_DRAW && want_addr == addr && got != want {
+            if addr == RUN_SEED_DRAW && want_addr == addr && got != want && pin_distance_ok(got, want) {
                 ram.write_u32(rt::S_PRNG, want)?;
                 c.run_seed_pinned = Some(got);
             } else if c.mismatch.is_none() && (want_addr, want) != (addr, got) {
@@ -409,6 +419,7 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot,
             let c = lock(&checks);
             if c.mismatch.is_none()
                 && c.at.next >= c.expected.len()
+                && c.at.script_next == c.scripts.len()
                 && c.clock.is_some_and(|k| k.index >= sync.save_index)
                 && ram.u32(rt::G_DUNGEON).map_err(e)? != 0
             {
@@ -521,6 +532,16 @@ mod tests {
         assert!(c.script_mismatch(150, 0x30, 0x30, 160).is_none());
         assert!(c.script_mismatch(90, 0x30, 0x30, 110).is_none()); // just after press 1
         assert!(c.script_mismatch(90, 0x30, 0x30, 300).is_some());
+    }
+
+    #[test]
+    fn pins_only_near_states() {
+        let step =
+            |s: u32, n: u32| (0..n).fold(s, |s, _| s.wrapping_mul(rt::LCG_MUL).wrapping_add(1));
+        let s = 0xFB43_3107;
+        assert!(pin_distance_ok(s, step(s, 14)));
+        assert!(pin_distance_ok(step(s, 14), s));
+        assert!(!pin_distance_ok(s, step(s, 65)));
     }
 
     #[test]

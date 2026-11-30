@@ -1,4 +1,5 @@
 # DeSmuME reference for the dust boot (#661), from boot_sync_ref.py.
+# py-desmume 0.0.9 (libdesmume 0.9.12), firmware MAC 00:09:BF:12:34:56, ROM SHA-1 6f01887356268de39085df01490347bbcc3aa330.
 # seed STATE: the LCG state SeedRng sets.
 # input FRAME INDEX KEYS: a boot_to_dungeon.txt line and the LCG index before that frame.
 # check ADDR STATE: sPRNGState each time the ARM9 reaches ADDR, in order.
