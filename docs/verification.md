@@ -204,6 +204,8 @@ Copy this section for each check.
 
 ## V7 — Scriptable DS emulator for RAM and RNG dumps
 
+> **Current runtime tooling (#660, #666):** The py-desmume / Python runtime scripts below have been replaced by our Rust `dust` fork (`dust-headless`, from `TorratDev/dust`), driven over gRPC through [`crates/emu-probe`](../crates/emu-probe), [`apps/trace-harness`](../apps/trace-harness) (`capture`), and [`apps/probes`](../apps/probes). No Python, `SDL_*`, or `XDG_CONFIG_HOME` setup is needed; see [`scripts/README.md`](../scripts/README.md) and [`docs/golden-traces.md`](golden-traces.md). The log below is kept as historical Phase 0 evidence.
+
 - **Assumption:** a DS emulator can be scripted to dump ARM9 memory and RNG state per turn (DeSmuME Lua, BizHawk + melonDS core, or melonDS GDB stub).
 - **Date:** 2026-10-13
 - **Environment:** Linux (Ubuntu 24.04), Python 3.13. `desmume-cli` 0.9.11 from apt. `py-desmume` 0.0.9 from PyPI (bundles libdesmume 0.9.12; wheels for Linux, Windows and macOS). CI: `ubuntu-latest` and `windows-latest`, job `v7` in `.github/workflows/verify.yml` (the workflow file was removed in `320b68d`; the link was broken, see #161).
