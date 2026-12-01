@@ -16,3 +16,5 @@ serde_json.workspace = true
 # The LCG-synced boot from power-on, and the supported-dump check (#665).
 rescue-trace-harness = { path = "../trace-harness" }
 rescue-nds = { path = "../../crates/nds" }
+sha1.workspace = true
+sha2.workspace = true

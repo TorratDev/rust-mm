@@ -3309,6 +3309,8 @@ dependencies = [
  "rescue-nds",
  "rescue-trace-harness",
  "serde_json",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]

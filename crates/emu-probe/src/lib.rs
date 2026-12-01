@@ -24,6 +24,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod poke;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, Write};
