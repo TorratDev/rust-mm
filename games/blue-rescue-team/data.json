@@ -1,0 +1,12 @@
+{
+  "info": {
+    "dungeon_ptr": { "address": "0x020E0788", "type": "<u4" },
+    "floor": { "address": "0x02113F61", "type": "|u1" },
+    "team_leader": { "address": "0x02124C38", "type": "<u4" },
+    "leader_species": { "address": "0x02113FB2", "type": "<u2" },
+    "leader_hp": { "address": "0x02113FBE", "type": "<i2" },
+    "leader_max_hp": { "address": "0x02113FC0", "type": "<i2" },
+    "leader_exp": { "address": "0x02113FC8", "type": "<i4" },
+    "partner_hp": { "address": "0x02114192", "type": "<i2" }
+  }
+}
