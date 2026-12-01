@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cpu;
 pub mod poke;
 
 use std::collections::BTreeMap;

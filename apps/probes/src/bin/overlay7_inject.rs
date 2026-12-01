@@ -22,12 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use rescue_emu_probe::{
-    Emu,
-    dust_client::ImageFormat,
-    parse_inputs,
-    poke::{Poke, take_firmware},
-};
+use rescue_emu_probe::{Emu, dust_client::ImageFormat, parse_inputs, poke::take_firmware};
 use sha1::{Digest, Sha1};
 
 const SUPPORTED_SHA1: &str = "6f01887356268de39085df01490347bbcc3aa330";

@@ -14,10 +14,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rescue_emu_probe::{
-    Emu, parse_inputs,
-    poke::{Poke, take_firmware},
-};
+use rescue_emu_probe::{Emu, parse_inputs, poke::take_firmware};
 use serde_json::{Value, json};
 
 const RUNNER: u32 = 0x0206_F7EC;
