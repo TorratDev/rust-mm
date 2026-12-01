@@ -251,9 +251,50 @@ fn shift(attempt: usize) -> Option<i32> {
     (s.abs() <= MAX_SHIFT).then_some(s)
 }
 
+impl Sync {
+    /// DeSmuME's LCG index before `frame`, interpolated between the input lines around it.
+    pub fn index_at(&self, frame: u32) -> u64 {
+        let mut points: Vec<(u32, u64)> = self.inputs.iter().map(|i| (i.frame, i.index)).collect();
+        points.push((self.save_frame, self.save_index));
+        points.sort_unstable();
+        let mut prev = (0, 0);
+        for (f, i) in points {
+            if f >= frame {
+                let span = u64::from(f - prev.0).max(1);
+                return prev.1 + (i - prev.1) * u64::from(frame - prev.0) / span;
+            }
+            prev = (f, i);
+        }
+        prev.1
+    }
+}
+
+/// What the probes (#665) add to [`boot`].
+#[derive(Default)]
+pub struct Watch<'a> {
+    /// Stop before DeSmuME frame `stop_frame`, by its LCG index ([`Sync::index_at`]), for a
+    /// probe that plays the boot inputs for a number of frames.
+    pub stop_frame: Option<u32>,
+    /// Called with the frame a rewind goes back to, before it is replayed: hooks that log
+    /// events drop the ones from that frame on.
+    pub on_rewind: Option<&'a mut dyn FnMut(u32)>,
+}
+
 /// Runs the synced boot from frame `start` (after the boot seed is set) until the run seed is
 /// drawn, the dungeon exists and the LCG index has reached DeSmuME's at its state frame.
 pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot, String> {
+    boot_with(emu, sync, start, max_frames, Watch::default())
+}
+
+/// [`boot`], stopping early or reporting rewinds as `watch` asks.
+pub fn boot_with(
+    emu: &Emu,
+    sync: &Sync,
+    start: u32,
+    max_frames: u32,
+    mut watch: Watch<'_>,
+) -> Result<Boot, String> {
+    let stop_index = watch.stop_frame.map(|f| sync.index_at(f));
     let e = |err: rt::Error| err.to_string();
     let checks = Arc::new(Mutex::new(Checks {
         expected: sync.checks.clone(),
@@ -353,6 +394,17 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot,
                     format!("frame {frame}: the global LCG left the boot seed's sequence")
                 })?;
             lock(&checks).clock = Some(clock);
+        }
+        if stop_index.is_some_and(|stop| seeded && clock.index >= stop) {
+            let c = lock(&checks);
+            return Ok(Boot {
+                frame,
+                run_seed_pinned: c.run_seed_pinned,
+                moved: moved
+                    .iter()
+                    .map(|&(s, frames)| (sync.inputs[s].line.clone(), frames))
+                    .collect(),
+            });
         }
         if let Some(input) = sync.inputs.get(step).filter(|_| seeded) {
             let by_index = step == 0 || sync.inputs[step - 1].mask == 0;
@@ -464,6 +516,9 @@ pub fn boot(emu: &Emu, sync: &Sync, start: u32, max_frames: u32) -> Result<Boot,
                 sync.inputs[m.step].line,
                 shift(m.attempt).unwrap_or(0)
             );
+            if let Some(on_rewind) = watch.on_rewind.as_mut() {
+                on_rewind(m.frame);
+            }
             emu.load_state_bytes(&m.state).map_err(e)?;
             emu.keypad_update(m.held).map_err(e)?;
             (frame, clock, step, held, carry) = (m.frame, m.clock, m.step, m.held, m.carry);

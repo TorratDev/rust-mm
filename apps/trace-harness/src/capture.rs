@@ -217,6 +217,12 @@ fn boot(
             moved: Vec::new(),
         });
     };
+    let sync = read_sync(path, boot_lines, seed)?;
+    boot_sync::boot(emu, &sync, seed_frame + 1, a.max_boot_frames)
+}
+
+/// Reads a sync file and checks it against the boot inputs and the boot seed.
+fn read_sync(path: &Path, boot_lines: &[String], seed: &[u8]) -> Result<boot_sync::Sync, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let sync = boot_sync::parse_sync(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     boot_sync::check_matches(&sync, boot_lines)?;
@@ -229,7 +235,19 @@ fn boot(
             sync.seed
         ));
     }
-    boot_sync::boot(emu, &sync, seed_frame + 1, a.max_boot_frames)
+    Ok(sync)
+}
+
+/// The synced boot from power-on with the committed `boot_to_dungeon.txt` and its sync file,
+/// for the probes (#665): `emu` must be fresh, launched with DeSmuME's firmware.
+pub fn synced_boot(emu: &Emu, watch: boot_sync::Watch<'_>) -> Result<boot_sync::Boot, String> {
+    let dir = v7_dir();
+    let boot_lines = read_input_lines(&dir.join("boot_to_dungeon.txt"))?;
+    let (seed, seed_frame) = read_seed(emu, first_input_frame(&boot_lines)?)?;
+    let sync = read_sync(&dir.join("boot_to_dungeon.sync.txt"), &boot_lines, &seed)?;
+    let booted = boot_sync::boot_with(emu, &sync, seed_frame + 1, 30000, watch)?;
+    report_boot(&booted);
+    Ok(booted)
 }
 
 /// Replays boot inputs from power-on (absolute frame numbers) until the dungeon exists.
