@@ -10,8 +10,6 @@ One entry per line, merged with `merge=union` (see [workflow](../workflow.md#sha
 | `ov_0001::02183994` | raise level by N | blue-verified (static) |
 | `ov_0001::02182E5C` | move learning, once per level | blue-verified |
 | `02001AF4` | moves learned at exactly one level | blue-verified |
-| `ov_0001::02182A94` | random move removal (non-team) | blue-verified (static) |
-| `ov_0001::0216D77C` | forget-a-move menu | blue-verified (entry at runtime) |
 | `ov_0001::0217F9B8` | recruit roll (`TryRecruitMonster` by structure) | blue-verified |
 | `ov_0001::0217F388` | join sequence (`MonsterJoinSequence_Async`) | blue-verified |
 | `ov_0001::0217F7EC` | recruit-allowed check (friend area) | blue-verified (flow); name red-hypothesis |
@@ -50,3 +48,4 @@ One entry per line, merged with `merge=union` (see [workflow](../workflow.md#sha
 | `ov_0001::02182A94` | random move removal (non-team): `DungeonRandInt(valid count, new move included)`, removes that entry, compacts the copy, returns 0 | blue-verified runtime (#642, forced gates) |
 | `ov_0001::0216D77C` | forget-a-move menu `(entity, copy, 1, 0)`: Forget / Delink / Info, Yes / No confirm; returns 1, compacts the copy | blue-verified runtime (#642, forced gates) |
 | `ov_0001::021830D0`, `ov_0001::021830E8`, `ov_0001::021830F8` | call sites in `02182E5C`: prompt `0215439C`, menu `0216D77C`, removal `02182A94` | blue-verified (ghidra-cli; each hit at runtime, #642) |
+| `ov_0001::02183064`, `ov_0001::02183080` | call sites in `02182E5C`: learned jingle `0213F50C` and learned message `0215436C` | blue-verified runtime (#608, forced gates) |
