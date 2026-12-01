@@ -172,6 +172,10 @@ pub struct Boot {
     pub run_seed_pinned: Option<u32>,
     /// Presses moved to meet a checkpoint, as (boot line, frames).
     pub moved: Vec<(String, i32)>,
+    /// Every key change the boot kept (rewound ones removed), as (dust frame, mask) from
+    /// power-on: replayed by frame number, they give the same dust run without the sync
+    /// (the run-seed pin aside). The probes in `apps/probes` boot from them (#663).
+    pub inputs: Vec<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -383,6 +387,7 @@ pub fn boot_with(
     let mut carry: i64 = 0;
     // (step, frames) of each press made off its LCG index to meet a checkpoint.
     let mut moved: Vec<(usize, i32)> = Vec::new();
+    let mut applied: Vec<(u32, u32)> = Vec::new();
     while frame < max_frames {
         let value = ram.u32(rt::S_PRNG).map_err(e)?;
         // Before SeedRng runs the state is 0 or 1 (docs/re/rng.md).
@@ -404,6 +409,7 @@ pub fn boot_with(
                     .iter()
                     .map(|&(s, frames)| (sync.inputs[s].line.clone(), frames))
                     .collect(),
+                inputs: applied,
             });
         }
         if let Some(input) = sync.inputs.get(step).filter(|_| seeded) {
@@ -454,6 +460,7 @@ pub fn boot_with(
                     carry = m.carry + (moved - planned);
                 }
                 emu.keypad_update(input.mask).map_err(e)?;
+                applied.push((frame, input.mask));
                 if input.mask != 0 {
                     let mut c = lock(&checks);
                     c.at.presses += 1;
@@ -483,6 +490,7 @@ pub fn boot_with(
                     frame,
                     run_seed_pinned: c.run_seed_pinned,
                     moved,
+                    inputs: applied,
                 });
             }
         }
@@ -523,6 +531,8 @@ pub fn boot_with(
             emu.keypad_update(m.held).map_err(e)?;
             (frame, clock, step, held, carry) = (m.frame, m.clock, m.step, m.held, m.carry);
             moved.retain(|&(s, _)| s < m.step);
+            // The mark is taken before its frame's input, so that frame's change is undone too.
+            applied.retain(|&(f, _)| f < m.frame);
             let mut c = lock(&checks);
             blame = Some((m.step, blame.map_or(c.at, |b| b.1)));
             c.clock = Some(clock);

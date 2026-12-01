@@ -215,6 +215,10 @@ fn boot(
             frame,
             run_seed_pinned: None,
             moved: Vec::new(),
+            inputs: boot
+                .range(seed_frame + 1..=frame)
+                .map(|(&f, &m)| (f, m))
+                .collect(),
         });
     };
     let sync = read_sync(path, boot_lines, seed)?;
@@ -303,6 +307,9 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
             .map(|(line, frames)| json!({"line": line, "frames": frames}))
             .collect::<Vec<_>>(),
         "runSeedPinnedFrom": booted.run_seed_pinned.map(|v| format!("{v:08x}")),
+        "dustBootInputs": booted.inputs.iter()
+            .map(|&(frame, mask)| input_line(frame, mask))
+            .collect::<Vec<_>>(),
     });
     report_boot(&booted);
     let side_path = sidecar(state);
@@ -314,6 +321,22 @@ fn make_state(emu: &Emu, a: &Args, state: &Path, sha1: &str) -> Result<(), Strin
         state.display()
     );
     Ok(())
+}
+
+/// A `FRAME KEY ...` input line (`-` for no key), as `parse_inputs` reads it.
+pub fn input_line(frame: u32, mask: u32) -> String {
+    const NAMES: [&str; 12] = [
+        "A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y",
+    ];
+    let keys: Vec<&str> = (0..12)
+        .filter(|b| mask >> b & 1 != 0)
+        .map(|b| NAMES[b])
+        .collect();
+    if keys.is_empty() {
+        format!("{frame} -")
+    } else {
+        format!("{frame} {}", keys.join(" "))
+    }
 }
 
 /// Prints what the synced boot changed (moved presses, the run-seed pin).
@@ -659,6 +682,14 @@ mod tests {
         let lines = input_lines("# c\n0  A B # x\n\n4 -\n");
         assert_eq!(lines, ["0 A B", "4 -"]);
         assert_eq!(first_input_frame(&lines), Ok(0));
+    }
+
+    #[test]
+    fn input_line_round_trips() {
+        for line in ["900 START", "906 -", "30 A UP"] {
+            let (&f, &m) = rt::parse_inputs_str(line).unwrap().iter().next().unwrap();
+            assert_eq!(input_line(f, m), line);
+        }
     }
 
     #[test]
