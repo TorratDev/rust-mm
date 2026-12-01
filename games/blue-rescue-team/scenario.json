@@ -1,0 +1,24 @@
+{
+  "reward": {
+    "variables": {
+      "floor": 100.0,
+      "leader_exp": 1.0,
+      "leader_hp": 1.0
+    }
+  },
+  "done": {
+    "condition": "any",
+    "variables": {
+      "leader_hp": { "op": "less-or-equal", "reference": 0 },
+      "dungeon_ptr": { "op": "zero" }
+    }
+  },
+  "start_states": ["states/floor1.state"],
+  "actions": [
+    [], ["A"], ["B"],
+    ["UP"], ["DOWN"], ["LEFT"], ["RIGHT"],
+    ["UP", "LEFT"], ["UP", "RIGHT"], ["DOWN", "LEFT"], ["DOWN", "RIGHT"]
+  ],
+  "frame_skip": 8,
+  "max_episode_frames": 18000
+}

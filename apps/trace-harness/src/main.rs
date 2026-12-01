@@ -1,6 +1,8 @@
 //! Golden-trace replay and state diff CLI.
 //!
-//! Usage: `rescue-trace-harness <trace.jsonl> [--scenario <scenario.json>]`. The sim starts from
+//! Usage: `rescue-trace-harness <trace.jsonl> [--scenario <scenario.json>]`, or
+//! `rescue-trace-harness capture ...` to record a trace on dust (see
+//! `rescue_trace_harness::capture`). The sim starts from
 //! the trace's first row and steps through each row's leader actions (see
 //! `rescue_trace_harness::replay`). The optional scenario file gives the dungeon and floor ids
 //! (see `rescue_trace_harness::scenario`). With a scenario, the first floor is generated from
@@ -31,6 +33,15 @@ const USAGE: &str = "usage: rescue-trace-harness <trace.jsonl> [--scenario <scen
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "capture") {
+        return match rescue_trace_harness::capture::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("rescue-trace-harness capture: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(&args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
