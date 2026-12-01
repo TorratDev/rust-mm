@@ -91,19 +91,7 @@ fn run() -> Result<(), String> {
                                      "r1": hex(r[1]), "r2": hex(r[2])});
                 let mut events = lock(&events);
                 if matches!(name, "ReadSaveSector" | "WriteSaveSector") {
-                    // The sector is *r0, on the stack in DTCM, which dust's memory reads do not
-                    // see (they read the main-RAM mirror). The function passes it on as r0 of
-                    // ReadFlashData/WriteFlashData, where it is filled in (runtime #665: equal
-                    // to *r0 on every call in DeSmuME).
-                    rec["sector"] = Value::Null;
-                }
-                if matches!(name, "ReadFlashData" | "WriteFlashData")
-                    && let Some(open) = events
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e["sector"].is_null() && e.get("sector").is_some())
-                {
-                    open["sector"] = r[0].into();
+                    rec["sector"] = (ctx.ram.u32(r[0])? as i32).into();
                 }
                 if matches!(name, "WriteSavetoPak" | "ReadSaveFromPak") {
                     rec["structptr"] = hex(ctx.ram.u32(STRUCT_PTR)?).into();
