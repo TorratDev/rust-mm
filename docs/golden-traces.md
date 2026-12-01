@@ -141,11 +141,10 @@ Byte-for-byte equality of two files needs one writer. The rows are equal as pars
 
 ## Status
 
-- The format is written and the reader is in `crates/trace`. `scripts/capture_golden.py` writes the complete trace: header, rows with `actions`, and a read-back check with the crate (see [`scripts/README.md`](../scripts/README.md)). `retail_trace.py` still writes rows only, as it did in V7; its rows are the ones the capture script reuses, and the script adds `actions` to each.
-- **The action hook is unverified at runtime.** The hook at `ov_0001::021410D4` was written from the static findings in #367. It has not been run, because no emulator was available when the change was made. Check the first capture by hand before relying on its `actions`.
+- The format is written and the reader is in `crates/trace`. `rescue-trace-harness capture` (on `dust-headless`, #661) writes the complete trace — header, rows with `actions`, and an in-process read-back check with `rescue_trace::read_trace` (see [`scripts/README.md`](../scripts/README.md)). The historical Python capture script (`scripts/capture_golden.py` / `retail_trace.py`) was removed in #666.
 - `inventory` is out of this version.
-- `initialSeed` is read by `capture_golden.py`, from `027FFCF4` in the power-on run, at the first frame where it is set (frame 15 in the retail run), before any input. `retail_trace.py` does not read it.
-- The field widths for `type` and `speedStage` follow `retail_trace.py`; they are not confirmed against the struct layout.
+- `initialSeed` is read from `027FFCF4` in the power-on run, at the first frame where it is set before any input.
+- The field widths for `type` and `speedStage` follow the v1 schema; they are not confirmed against the struct layout.
 
 ## Not dumped
 
@@ -157,14 +156,11 @@ These fields are not in v1 rows. Each is either out of the schema or not documen
 - The Mersenne Twister state (`sStateArray`, `sStateIndex`) and the 16-bit generator in `other_random.c`, whose use is not known yet ([`re/rng.md`](re/rng.md)).
 - Save data, sound and graphics. Not part of the game state a trace records.
 
-## Capture scripts
+## Capture tool (`rescue-trace-harness capture`, #661)
 
-- Windows setup, the save state and the self-test: [`scripts/README.md`](../scripts/README.md).
-- The capture script is `scripts/capture_golden.py`. It uses the emulator and the row reader in [`verification/v7-trace`](../verification/v7-trace).
+Setup and usage: [`scripts/README.md`](../scripts/README.md).
 
-### On dust (#661)
-
-`rescue-trace-harness capture` is the Rust port of `capture_golden.py` on the dust emulator (#660). It runs `dust-headless` (from `$DUST_HEADLESS`, else `PATH`; build it in the dust repo with `cargo build --release -p dust-headless`) through `crates/emu-probe`, with the same arguments plus `--firmware`. DeSmuME `.dst` states do not load in dust, so make a dust state first:
+`rescue-trace-harness capture` runs `dust-headless` (from `$DUST_HEADLESS`, else `PATH`; build it in the dust repo with `cargo build --release -p dust-headless`) through `crates/emu-probe`, replacing the retired py-desmume `capture_golden.py` (#660, #666). Make a dust state first:
 
 ```sh
 export DUST_HEADLESS=~/dust/target/release/dust-headless

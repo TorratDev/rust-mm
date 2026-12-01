@@ -4,9 +4,10 @@
 # or pi under hc with the environment the role scripts read, and checks it came up.
 #
 # Usage: scripts/orch/spawn.sh ROLE --issue N [fields] [--engine pi|go|claude] [--model M] [--dry-run]
-#   Every role gets RESCUE_ROM (the main checkout's pmdb.nds) and RESCUE_PY (the py-desmume
-#   interpreter, default ~/venvs/desmume/bin/python). An investigator is refused when either is
-#   missing. A tracker issue with a "## Members" section names its member issues in the dispatch.
+#   Every role gets RESCUE_ROM (the main checkout's pmdb.nds) and DUST_HEADLESS (the dust-headless
+#   binary, default $HOME/Documents/github/dust/target/release/dust-headless or on PATH). An
+#   investigator is refused when either is missing. A tracker issue with a "## Members" section
+#   names its member issues in the dispatch.
 #   --engine pi (default): pi with Claude models. go: pi with OpenCode Go models (on a Claude
 #   limit). claude: Claude Code.
 #   investigator  --points "P1, P2" [--findings FILE]
@@ -48,10 +49,10 @@ model=${a[model]:-${models[$engine.$role]:-}}
 orch=${HC_TERMINAL_ID:-}
 [ -n "$orch" ] || [ "$dry" = 1 ] || die "HC_TERMINAL_ID is empty: run the orchestrator under hc"
 repo=$(main_repo "$HARNESS_DIR")
-rom="$repo/pmdb.nds" py=${RESCUE_PY:-$HOME/venvs/desmume/bin/python}
+rom="$repo/pmdb.nds" dust=${DUST_HEADLESS:-$(command -v dust-headless 2>/dev/null || echo "$HOME/Documents/github/dust/target/release/dust-headless")}
 if [ "$role" = investigator ]; then
   [ -f "$rom" ] || die "spawn.sh: no ROM at $rom; put the supported dump there (docs/supported-dumps.md)"
-  "$py" -I -c 'import desmume' 2>/dev/null || die "spawn.sh: $py cannot import desmume (py-desmume)"
+  [ -x "$dust" ] || die "spawn.sh: no executable dust-headless at $dust (set DUST_HEADLESS)"
 fi
 # Members of a batch tracker: the #N numbers in its "## Members" section.
 members=$(gh issue view "$n" --json body --jq .body 2>/dev/null | python3 -c 'import re,sys
@@ -98,7 +99,7 @@ esac
 
 env_args=(env ORCH="$orch" AGENT_ROLE="$role" AGENT_NAME="$name" AGENT_ENGINE="$engine"
   AGENT_MODEL="$model" AGENT_GHIDRA="$copy" TASK_FILES="$files" TASK_ISSUE="$n"
-  RESCUE_ROM="$rom" RESCUE_PY="$py")
+  RESCUE_ROM="$rom" DUST_HEADLESS="$dust")
 role_line="Read prompts/$role.md in your working directory; it defines your role."
 readonly_role=0; [ "$role" = executor ] || readonly_role=1
 if [ "$engine" = claude ]; then
