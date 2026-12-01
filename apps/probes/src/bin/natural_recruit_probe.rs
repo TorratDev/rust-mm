@@ -10,7 +10,9 @@
 //! on the link register taken at entry. Gate hooks only log inside 0217F9B8 (in_recruit).
 //!   0217F9B8 recruit entry (r0 recruiter, r1 target), return = result
 //!   02006400 gate 1, recruitingEnabled for the dungeon id, return = byte
-//!   0217F7EC gate 4, species gate;  020817E0 gate 5, adjacency helper;  02141C08 gate 7, reach
+//!   0217F7EC gate 4, species gate; also "gate4:reads" on every call (species +0x12, +0x16,
+//!            the owned byte of that area) and the return sites 0217FB40, 02172168, 0217F274
+//!   020817E0 gate 5, adjacency helper;  02141C08 gate 7, reach
 //!   021432E8 held-item search, logged for item id 0x2E, return = pointer
 //!   0219D058 DungeonRandInt, logged only inside 0217F9B8 with cap 1000, return = roll
 //!   020021B0 species recruit rate, return = rate (per mille)
@@ -61,6 +63,14 @@ const JOIN: u32 = 0x0217F388;
 const FAINT: u32 = 0x021778F4;
 const SPAWN: u32 = 0x02179990;
 const PROMPT: u32 = 0x02153E80;
+// Gate-4 friend-area reads (same chain as friend_areas_probe, p4-friend-areas.md P4)
+const OWNED_PTR: u32 = 0x020DED04;
+const SPECIES_FLAG_PTR: u32 = 0x020022A0;
+const SPECIES_AREA_PTR: u32 = 0x020022F4;
+const REC: u32 = 0x48;
+const FRIEND: u32 = 0x12;
+const AREA: u32 = 0x16;
+const GATE_RET_SITES: [u32; 3] = [0x0217FB40, 0x02172168, 0x0217F274];
 
 type OnRet = Box<dyn FnOnce(&Ctx, &mut St, u32) -> EmuResult<()> + Send>;
 
@@ -309,13 +319,35 @@ fn run() -> Result<(), String> {
                 }
                 let mut st = lock(&s.st);
                 let r = &hit.regs.gprs;
+                let lr = r[14] & !1;
+                if addr == GATE_SPECIES {
+                    // P4 friend-area branch (#641): every gate-4 call, from any caller.
+                    let sp = r[0] & 0xFFFF;
+                    let sbase = ctx.ram.u32(ctx.ram.u32(SPECIES_FLAG_PTR)?)?;
+                    let abase = ctx.ram.u32(ctx.ram.u32(SPECIES_AREA_PTR)?)?;
+                    let plus12 = ctx.ram.u8(sbase + sp * REC + FRIEND)?;
+                    let area = ctx.ram.u8(abase + sp * REC + AREA)?;
+                    let owned = ctx.ram.u32(OWNED_PTR)?;
+                    let owned_byte = if owned != 0 && area < 58 {
+                        Some(ctx.ram.u8(owned + u32::from(area))?)
+                    } else {
+                        None
+                    };
+                    log(
+                        ctx,
+                        &s,
+                        &mut st,
+                        "gate4:reads",
+                        json!({"species": sp, "plus12": plus12, "plus16": area,
+                               "owned_byte": owned_byte, "lr": format!("{lr:#x}")}),
+                    )?;
+                }
                 if (in_recruit && !st.in_recruit)
                     || (in_join && !st.in_join)
                     || (item && r[1] != HELD_ITEM_ID)
                 {
                     return Ok(());
                 }
-                let lr = r[14] & !1;
                 log(
                     ctx,
                     &s,
@@ -335,6 +367,33 @@ fn run() -> Result<(), String> {
                     _ => None,
                 };
                 want_return(ctx, &s, &mut st, lr, format!("{addr:08X}"), on_ret)
+            })
+            .map_err(e)?;
+    }
+
+    // P4 friend-area branch (#641): log the three known gate-4 return sites, while still
+    // dispatching any pending `want_return` entries registered for the same address.
+    for site in GATE_RET_SITES {
+        lock(&sh.st).pending.entry(site).or_default();
+        let s = Arc::clone(&sh);
+        hooks
+            .exec(site, move |ctx, hit| {
+                let mut st = lock(&s.st);
+                let r = hit.regs.gprs[0];
+                log(
+                    ctx,
+                    &s,
+                    &mut st,
+                    &format!("gate4:{site:08X}"),
+                    json!({"r0": r}),
+                )?;
+                if let Some((name, on_ret)) = st.pending.get_mut(&site).and_then(Vec::pop) {
+                    log(ctx, &s, &mut st, &format!("{name}:ret"), json!({"r0": r}))?;
+                    if let Some(f) = on_ret {
+                        f(ctx, &mut st, r)?;
+                    }
+                }
+                Ok(())
             })
             .map_err(e)?;
     }

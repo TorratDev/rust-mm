@@ -11,6 +11,8 @@
 //!               02177FD8, 02178068 (entry: r0 = flag)
 //!   gate      : 0217F7EC (entry: r0 = species; record +0x12, +0x16 and the owned byte of that
 //!               area), return sites 0217FB40, 02172168, 0217F274 (r0 = the gate's return value)
+//!   areas     : at the floor, the area table through each reader's literal (02009110 field 3 u32,
+//!               02009120 field 2 u8, capacity s16 before it; stride 8) and *(*020428E8)+0x234
 //!   writes    : 020E7B6C+9 and +26 (owned bytes for areas 9 and 26 on the fresh-save path; the
 //!               writer's pc is logged).
 //!
@@ -52,6 +54,9 @@ const EXIT: [u32; 6] = [
 const GATE: u32 = 0x0217F7EC;
 const GATE_RET: [u32; 3] = [0x0217FB40, 0x02172168, 0x0217F274];
 const RESULT_CODE: u32 = 0x60;
+const AREA_F3_LIT: u32 = 0x0200911C; // 02009110: u32 field 3 at base + area*8
+const AREA_F2_LIT: u32 = 0x0200912C; // 02009120: u8 field 2 at base + area*8 (capacity s16 two bytes before)
+const STORED_LIT: u32 = 0x020428E8; // 02042674: *(*lit)+0x234 is the value field 3 is compared with
 const WRITE_WATCHES: [(u32, &str); 2] = [(9, "area9"), (26, "area26")];
 
 #[derive(Default)]
@@ -68,6 +73,7 @@ struct Args {
     force_over: u32,
     force_stairs: bool,
     stairs_each_floor: bool,
+    force_668_at_end: bool,
     force_plus6: i32,
     force_668: bool,
     force_leader_hp: i16,
@@ -85,6 +91,7 @@ struct St {
     setup: Option<u32>,
     forced_end: Option<Value>,
     over_done: Option<Value>,
+    mk_done: Option<Value>,
     gate_forced: Vec<Value>,
 }
 
@@ -126,7 +133,7 @@ fn main() -> ExitCode {
 }
 
 fn parse() -> Result<Args, String> {
-    let usage = "usage: friend_areas_probe ROM OUT.json --firmware FW [--state STATE] [--turn-inputs FILE] [--frames N] [--force-exit CODE] [--force-kind K] [--force-frame F] [--force-over V] [--force-stairs] [--stairs-each-floor] [--force-plus6 V] [--force-668] [--force-leader-hp HP] [--force-recruit-gate] [--force-owned AREA]";
+    let usage = "usage: friend_areas_probe ROM OUT.json --firmware FW [--state STATE] [--turn-inputs FILE] [--frames N] [--force-exit CODE] [--force-kind K] [--force-frame F] [--force-over V] [--force-stairs] [--stairs-each-floor] [--force-668-at-end] [--force-plus6 V] [--force-668] [--force-leader-hp HP] [--force-recruit-gate] [--force-owned AREA]";
     let v7 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/v7-trace");
     let mut a = Args {
         turn_inputs: Some(v7.join("combat_attack_inputs.txt")),
@@ -153,6 +160,7 @@ fn parse() -> Result<Args, String> {
             "--force-over" => a.force_over = num(val()?)? as u32,
             "--force-stairs" => a.force_stairs = true,
             "--stairs-each-floor" => a.stairs_each_floor = true,
+            "--force-668-at-end" => a.force_668_at_end = true,
             "--force-plus6" => a.force_plus6 = num(val()?)? as i32,
             "--force-668" => a.force_668 = true,
             "--force-leader-hp" => a.force_leader_hp = num(val()?)? as i16,
@@ -284,12 +292,25 @@ fn run() -> Result<(), String> {
             .map_err(e)?;
     }
     // FORCED post-loop "game over" test return (0206EB70).
-    if a.force_over != 0 {
-        let (st, phase, over) = (Arc::clone(&st), Arc::clone(&phase), a.force_over);
+    if a.force_over != 0 || a.force_668_at_end {
+        let (st, phase, over, force_mk) = (
+            Arc::clone(&st),
+            Arc::clone(&phase),
+            a.force_over,
+            a.force_668_at_end,
+        );
         hooks
             .exec(0x0206EB70, move |ctx, hit| {
                 let mut s = lock(&st);
-                if phase.turns.load(Relaxed) && s.over_done.is_none() {
+                if force_mk && phase.turns.load(Relaxed) && s.mk_done.is_none() {
+                    let g = ctx.ram.u32(G_DUNGEON)?;
+                    s.mk_done = Some(json!({
+                        "frame": phase.frame(hit.frame),
+                        "natural": ctx.ram.u8(g + 0x668)?,
+                    }));
+                    ctx.ram.write_u8(g + 0x668, 1)?;
+                }
+                if over != 0 && phase.turns.load(Relaxed) && s.over_done.is_none() {
                     s.over_done = Some(
                         json!({"frame": phase.frame(hit.frame), "r0_natural": hit.regs.gprs[0]}),
                     );
@@ -360,6 +381,26 @@ fn run() -> Result<(), String> {
     let nonzero: Vec<u32> = (0..SPECIES_COUNT)
         .filter(|&s| flags[s as usize] != 0)
         .collect();
+    // Area table (P4 fields): each reader's own literal gives its base, stride 8, 58 areas.
+    let (f3_base, f2_base) = (u(AREA_F3_LIT)?, u(AREA_F2_LIT)?);
+    let capacity_sum: i32 = (0..N_AREAS)
+        .map(|i| ram.s16(f2_base - 2 + i * 8).map(i32::from).map_err(e))
+        .sum::<Result<_, _>>()?;
+    let field2: Vec<u8> = (0..N_AREAS)
+        .map(|i| ram.u8(f2_base + i * 8).map_err(e))
+        .collect::<Result<_, _>>()?;
+    let field3: Vec<u32> = (0..N_AREAS)
+        .map(|i| ram.u32(f3_base + i * 8).map_err(e))
+        .collect::<Result<_, _>>()?;
+    let value_234 = u(u(u(STORED_LIT)?)? + 0x234)?;
+    let area_table = json!({
+        "field3_base": hx(f3_base),
+        "field2_base": hx(f2_base),
+        "capacity_sum": capacity_sum,
+        "field2": field2,
+        "field3": field3,
+        "value_234": value_234,
+    });
     let snapshot = json!({"frame": t_boot, "owned_ptr": hx(base), "area0": owned.first(),
         "owned_areas": owned.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, _)| i).collect::<Vec<_>>(),
         "literal_flag": hx(lit_flag), "literal_area": hx(lit_area),
@@ -371,7 +412,8 @@ fn run() -> Result<(), String> {
         "area_base_in_main_ram": inw(area_base, MAIN_RAM), "area_base_in_vram": inw(area_base, VRAM),
         "area_base_mapped": inw(area_base, MAIN_RAM) || inw(area_base, VRAM),
         "friend_flag_values": hist, "friend_flag_nonzero": nonzero,
-        "friend_flag_nonzero_count": nonzero.len()});
+        "friend_flag_nonzero_count": nonzero.len(),
+        "area_table": area_table});
 
     let turns = match &a.turn_inputs {
         Some(p) => parse_inputs(p).map_err(|e| e.to_string())?,
@@ -468,6 +510,10 @@ fn run() -> Result<(), String> {
     }
     emu.keypad_update(0).map_err(e)?;
     let s = lock(&st);
+    if a.force_668_at_end {
+        let f = forced.get_or_insert_with(|| json!({}));
+        f["mission_kind_at_end"] = s.mk_done.clone().unwrap_or(Value::Null);
+    }
     if let Some(f) = forced.as_mut() {
         f["floor_end"] = s.forced_end.clone().unwrap_or(Value::Null);
         f["post_loop_868"] = s.over_done.clone().unwrap_or(Value::Null);
@@ -526,7 +572,7 @@ fn run() -> Result<(), String> {
         .map(|k| ((*k).to_owned(), snapshot[*k].clone()))
         .collect();
     let print = json!({"snapshot": short, "friend_flag_value_counts": snapshot["friend_flag_values"],
-                       "summary": summary});
+                       "area_table": snapshot["area_table"], "summary": summary});
     println!(
         "{}",
         serde_json::to_string_pretty(&print).map_err(|e| e.to_string())?
