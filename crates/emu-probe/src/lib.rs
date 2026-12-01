@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
 
 pub mod progression;
+pub mod rng;
 
 // Addresses from docs/re/*.md (supported EUR dump only), as in retail_trace.py.
 /// `RunFractionalTurn_Async` (overlay 1).
