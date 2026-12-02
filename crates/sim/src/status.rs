@@ -88,6 +88,9 @@ pub struct Status {
     pub burn_turns: u8,
     /// `+0x9D`: end-of-turns until the burn's next damage.
     pub burn_countdown: u8,
+    /// `+0xA0`: frozen class (0 none, 6 petrified; 1, 2, 3, 4, 5, 7 block ally-swap).
+    #[serde(default)]
+    pub frozen: u8,
     /// `+0xAC`: cringe class, 0 or [`FLINCH`].
     pub cringe: u8,
     /// `+0xAD`: cringe turns left.
@@ -358,7 +361,7 @@ impl EntityInfo {
 
     /// The modelled part of `02181530(self, 0)`, the first gate of `ChooseAIMove` (`02192D24`):
     /// `+0x99` not 0, 2 or 4 (sleep), `+0xAC` of 1, 3 or 7 (flinch), or `+0x9B == 4` (paralysis).
-    /// The frozen byte `+0xA0` is not kept. Confusion (`+0xAC == 2`) is not in the list.
+    /// The frozen byte `+0xA0` is not checked here (setters/ticks are unmodelled). Confusion (`+0xAC == 2`) is not in the list.
     #[must_use]
     pub(crate) fn skips_move_choice(&self) -> bool {
         let s = &self.status;
