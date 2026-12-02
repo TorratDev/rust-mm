@@ -81,6 +81,8 @@ pub struct Floor {
     pub(crate) rooms: Vec<Room>,
     /// Stairs position, if placed.
     pub stairs: Option<(i16, i16)>,
+    /// Shop centre (`pair_c`, `021B45C8`) set by floor generation when a shop was made.
+    pub shop_centre: Option<(i16, i16)>,
 }
 
 impl Default for Floor {
@@ -98,6 +100,7 @@ impl Floor {
             tiles: vec![Tile::EMPTY; WIDTH * HEIGHT],
             rooms: Vec::new(),
             stairs: None,
+            shop_centre: None,
         };
         for y in 0..HEIGHT {
             for x in 0..WIDTH {

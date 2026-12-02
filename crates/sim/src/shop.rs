@@ -5,17 +5,20 @@
 //! baseline). Floor-item spawn and removal on a shop tile move them ([`ItemState::spawn_on`]).
 //! Debt is `baseline - stock`. The game's yes/no prompts are not interactive here: the answer
 //! the leave sequence uses is a setting ([`GameState::set_shop_answer`]).
-// shortcut: no shopkeeper is spawned at the shop's centre (the floor generator's `pair_c` call is
-// a no-op); a caller places one with `GameState::place_shopkeeper`.
-// shortcut: the leave sequence takes any shopkeeper on the floor as the one in the room, and the
-// warp and push paths into and out of the shop are not modelled, only the leader's steps.
-// shortcut: the shop state (keepers, stolen flag, counters) is not in `DungeonSnapshot`, as the
-// floor items are not either.
+// shortcut: the game queues `(x, y, 0x17C, 0)` with `02179060` (`02152534`) and spawns via
+// `02178FC8` -> `02179CFC`, whose timing, stats/level and RNG draws are unknown; the sim places a
+// Kecleon at `Floor::shop_centre` at dungeon entry after `seed_wild_ai` without drawing RNG.
+// shortcut: the warp and push paths into and out of the shop (`param != 0` in `0219635C`) are not
+// modelled, only the leader's steps.
+// shortcut: plain `GameState::restore` (the trace path) leaves the shop state empty;
+// `GameState::resume` / `restore_with` carries it through `DungeonResume`.
+
+use serde::{Deserialize, Serialize};
 
 use crate::command::{Blocked, Outcome};
-use crate::floor::TERRAIN_SHOP;
+use crate::floor::{NO_ROOM, TERRAIN_SHOP};
 use crate::items::{FLAG_SHOP, Item, ItemState, POKE, Pickup, STACKABLE_BELOW};
-use crate::state::{Dungeon, GameState, Monster};
+use crate::state::{Dungeon, GameState, Monster, WILD_SLOTS, wild_monster};
 use crate::status::NO_END;
 
 /// The Kecleon's species id (`0x17C`): the shopkeeper's, and the thief's after it turns hostile.
@@ -24,7 +27,7 @@ pub const KECLEON: u16 = 0x17C;
 pub const GROUND_MENU: u8 = 4;
 
 /// The shop totals (`+0x67C`, `+0x680`, `+0x684`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShopTotals {
     /// `+0x67C`: the buy prices of the stock on the shop tiles.
     pub stock: i32,
@@ -83,6 +86,59 @@ impl Default for ShopState {
     }
 }
 
+/// The shop state of a floor as a [`crate::state::DungeonResume`] snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShopSnapshot {
+    pub totals: ShopTotals,
+    pub stolen: bool,
+    pub keepers: Vec<(i16, i16)>,
+    pub leader_in: bool,
+    pub leader_was_in: bool,
+    #[serde(default)]
+    pub pending_menu: Option<u8>,
+    pub pay_answer: bool,
+}
+
+impl Default for ShopSnapshot {
+    fn default() -> Self {
+        Self {
+            totals: ShopTotals::default(),
+            stolen: false,
+            keepers: Vec::new(),
+            leader_in: false,
+            leader_was_in: false,
+            pending_menu: None,
+            pay_answer: true,
+        }
+    }
+}
+
+impl ShopSnapshot {
+    pub(crate) fn capture(d: &Dungeon) -> Self {
+        Self {
+            totals: d.items.shop,
+            stolen: d.shop.stolen,
+            keepers: d.shop.keepers.clone(),
+            leader_in: d.shop.leader_in,
+            leader_was_in: d.shop.leader_was_in,
+            pending_menu: d.shop.pending_menu,
+            pay_answer: d.shop.pay_answer,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, d: &mut Dungeon) {
+        d.items.shop = self.totals;
+        d.shop = ShopState {
+            stolen: self.stolen,
+            keepers: self.keepers.clone(),
+            leader_in: self.leader_in,
+            leader_was_in: self.leader_was_in,
+            pending_menu: self.pending_menu,
+            pay_answer: self.pay_answer,
+        };
+    }
+}
+
 /// Whether an item id is shop stock when it lies on a shop tile (the test of `0200747C`).
 const fn is_stock_id(id: u8) -> bool {
     !matches!(id, 0 | POKE | 0x77..=0x7A)
@@ -119,6 +175,47 @@ impl Dungeon {
         self.floor
             .tile(i32::from(pos.0), i32::from(pos.1))
             .is_some_and(|t| t.terrain & TERRAIN_SHOP != 0)
+    }
+
+    /// `02142AD4`: the raw room byte of the tile at `pos` (`NO_ROOM` off-map or in a corridor).
+    #[must_use]
+    fn tile_room(&self, pos: (i16, i16)) -> u8 {
+        self.floor
+            .tile(i32::from(pos.0), i32::from(pos.1))
+            .map_or(NO_ROOM, |t| t.room)
+    }
+
+    /// Marks the wild Kecleon at `pos` as a shopkeeper (`info+8 == 1`).
+    pub(crate) fn mark_shopkeeper(&mut self, pos: (i16, i16)) -> bool {
+        let is_kecleon = |m: &Monster| m.pos == pos && m.info.species == KECLEON;
+        if !self.wild.iter().any(is_kecleon) {
+            return false;
+        }
+        if !self.shop.keepers.contains(&pos) {
+            self.shop.keepers.push(pos);
+        }
+        true
+    }
+
+    /// Spawns a wild Kecleon at `Floor::shop_centre` and marks it as a shopkeeper when the tile
+    /// is free and `WILD_SLOTS` has room.
+    // shortcut: the game queues `(x, y, 0x17C, 0)` with `02179060` (`02152534`), and consumes it
+    // in `02178FC8` -> `02179CFC`, whose caller (when it runs) and RNG draws for `0x17C` are
+    // unknown (`docs/re/dungeon-generation.md`, "Spawn-request list"). Placed after `seed_wild_ai`
+    // so it draws no RNG.
+    pub(crate) fn spawn_floor_shopkeeper(&mut self, level: u8) {
+        let Some(pos) = self.floor.shop_centre else {
+            return;
+        };
+        if self.wild.len() >= WILD_SLOTS
+            || self.team.iter().any(|m| m.pos == pos)
+            || self.wild.iter().any(|m| m.pos == pos)
+        {
+            return;
+        }
+        self.wild.push(wild_monster(KECLEON, level, pos));
+        self.sync_wild_slots();
+        self.mark_shopkeeper(pos);
     }
 
     /// The shop totals.
@@ -252,22 +349,51 @@ impl Dungeon {
         Settle::Ok
     }
 
-    /// `0219635C`, after the leader's move: the leader leaves the shop room with debt or
-    /// credit. Sell, then pay; a declined or short result makes the shopkeeper hostile.
+    /// `0219635C`, after the leader's move: updates `+0x688`/`+0x689`, and when leaving the shop
+    /// tiles (`+0x65E == 0`, `baseline != 0`) runs sell/pay when a keeper is in the leader's room
+    /// and the leader can act, or calls `make_hostile` when debt remains (`stock < baseline`).
     pub(crate) fn shop_leader_moved(&mut self) {
-        let now = self.team.first().is_some_and(|l| self.tile_is_shop(l.pos));
-        self.shop.leader_was_in = std::mem::replace(&mut self.shop.leader_in, now);
-        let was = self.shop.leader_was_in;
+        let (now, leader_room, leader_acts) = match self.team.first() {
+            Some(l) => (
+                self.tile_is_shop(l.pos),
+                self.tile_room(l.pos),
+                // shortcut: `021816EC` checks sleep-like and incapacitating statuses; only sleep
+                // is modelled here.
+                !l.info.is_asleep(),
+            ),
+            None => (false, NO_ROOM, false),
+        };
+        let was = self.shop.leader_in;
+        self.shop.leader_in = now;
+        self.shop.leader_was_in = now;
         let totals = self.items.shop;
-        if self.shop.stolen || (totals.baseline == 0 && totals.credit == 0) {
+        if self.shop.stolen || totals.baseline == 0 {
             return;
         }
-        if !(was && !now) || self.shop.keepers.is_empty() {
+        if !(was && !now) {
             return;
         }
-        let yes = self.shop.pay_answer;
-        if self.shop_sell(yes) != Settle::Ok || self.shop_pay(yes) != Settle::Ok {
-            self.make_hostile();
+        // shortcut: the keeper validity gate `021816EC` is not modelled, so every listed keeper
+        // counts. `02142AD4` returns the raw tile room byte (`NO_ROOM == NO_ROOM` matches).
+        // shortcut: the keeper's walk to the leader (`021938C8`), facing each other, and the
+        // greeting/thanks messages (`0215439C`) are not modelled.
+        let keeper_here = self
+            .shop
+            .keepers
+            .iter()
+            .any(|&pos| self.tile_room(pos) == leader_room);
+        let owes = totals.debt() > 0 || totals.credit != 0;
+        let can_settle = owes && keeper_here && leader_acts;
+        if owes && !can_settle {
+            if totals.stock < totals.baseline {
+                self.make_hostile();
+            }
+        } else {
+            let yes = self.shop.pay_answer;
+            let _ = self.shop_sell(yes);
+            if self.shop_pay(yes) != Settle::Ok {
+                self.make_hostile();
+            }
         }
     }
 
@@ -338,14 +464,7 @@ impl GameState {
         let Some(d) = self.dungeon_mut() else {
             return false;
         };
-        let is_kecleon = |m: &Monster| m.pos == pos && m.info.species == KECLEON;
-        if !d.wild.iter().any(is_kecleon) {
-            return false;
-        }
-        if !d.shop.keepers.contains(&pos) {
-            d.shop.keepers.push(pos);
-        }
-        true
+        d.mark_shopkeeper(pos)
     }
 }
 
@@ -441,6 +560,7 @@ mod tests {
         };
         let dg = g.dungeon_mut().unwrap();
         dg.wild.push(kecleon);
+        dg.sync_wild_slots();
         dg.items.tables = priced_tables(&[(STOCK_ID, BUY)], &[(0x41, SELL)]);
         assert!(g.place_shopkeeper((9, 9)));
         g
@@ -616,6 +736,147 @@ mod tests {
             d(&mut g)
                 .floor_item_at((6, 5))
                 .is_some_and(|i| i.flags & FLAG_SHOP != 0)
+        );
+    }
+
+    #[test]
+    fn generated_shop_floor_spawns_a_keeper_at_the_centre_that_passes_its_turn() {
+        use crate::floor_gen::{FloorProperties, GenState, PortedSteps, generate_floor};
+        use crate::rng::DungeonRng;
+
+        let props = FloorProperties {
+            layout: 1,
+            room_density: 5,
+            byte_05: 15,
+            byte_06: 4,
+            byte_07: 100,
+            byte_0f: 2,
+            byte_13: 5,
+            ..FloorProperties::default()
+        };
+        let mut floor = Floor::new();
+        let mut gen_rng = DungeonRng::new(0x1234_5678);
+        let mut gs = GenState::default();
+        generate_floor(
+            &props,
+            false,
+            &mut floor,
+            &mut gen_rng,
+            &mut gs,
+            &mut PortedSteps::default(),
+            false,
+        )
+        .unwrap();
+        let centre = floor.shop_centre.expect("forced shop has a centre");
+
+        let team = vec![Monster {
+            pos: gs.stairs_a,
+            visible: true,
+            info: info(true, 1),
+        }];
+        let mut g = GameState::new(7);
+        g.enter_dungeon(floor.clone(), team.clone(), 0, &[])
+            .unwrap();
+        g.set_speed_stage(crate::turn::MAX_SPEED_STAGE);
+
+        // Spawning the keeper draws no dungeon RNG compared to the same floor without a shop.
+        let mut no_shop = floor;
+        no_shop.shop_centre = None;
+        let mut g_no_shop = GameState::new(7);
+        g_no_shop.enter_dungeon(no_shop, team, 0, &[]).unwrap();
+        assert_eq!(
+            g.dungeon().unwrap().rng.state(),
+            g_no_shop.dungeon().unwrap().rng.state()
+        );
+
+        let dg = g.dungeon().unwrap();
+        assert!(dg.keepers_at(centre));
+        assert!(
+            dg.wild()
+                .iter()
+                .any(|m| m.pos == centre && m.info.species == KECLEON)
+        );
+        for _ in 0..12 {
+            g.step(Command::Wait);
+        }
+        assert!(
+            g.dungeon()
+                .unwrap()
+                .wild()
+                .iter()
+                .any(|m| m.pos == centre && m.info.species == KECLEON)
+        );
+    }
+
+    /// Shop tiles (5, 5) and (6, 5) plus exit (7, 5) in room 0, keeper at (9, 9) in room 1.
+    fn two_room_shop() -> GameState {
+        let mut f = shop_floor();
+        for x in 5..=7 {
+            f.tile_mut(x, 5).unwrap().room = 0;
+        }
+        f.tile_mut(9, 9).unwrap().room = 1;
+        let mut g = GameState::new(7);
+        let team = vec![Monster {
+            pos: (5, 5),
+            visible: true,
+            info: info(true, 1),
+        }];
+        g.enter_dungeon(f, team, 0, &[]).unwrap();
+        g.set_speed_stage(crate::turn::MAX_SPEED_STAGE);
+        let kecleon = Monster {
+            pos: (9, 9),
+            visible: true,
+            info: info(false, KECLEON),
+        };
+        let dg = g.dungeon_mut().unwrap();
+        dg.wild.push(kecleon);
+        dg.sync_wild_slots();
+        dg.items.tables = priced_tables(&[(STOCK_ID, BUY)], &[(0x41, SELL)]);
+        assert!(g.place_shopkeeper((9, 9)));
+        g
+    }
+
+    #[test]
+    fn leaving_with_debt_and_keeper_in_another_room_turns_hostile_without_paying() {
+        let mut g = two_room_shop();
+        lay(&mut g, (6, 5), stock(STOCK_ID), true);
+        d(&mut g).items.bag.money = 1_000;
+        g.step(Command::Move(Direction::Right));
+        g.buy_shop_stock();
+        g.step(Command::Move(Direction::Right));
+        let dg = g.dungeon().unwrap();
+        assert!(dg.shop_stolen());
+        assert_eq!(g.bag().money, 1_000);
+    }
+
+    #[test]
+    fn leaving_with_credit_only_and_keeper_in_another_room_does_nothing() {
+        let mut g = two_room_shop();
+        lay(&mut g, (6, 5), stock(STOCK_ID), true);
+        lay(&mut g, (5, 5), Item::new(0x41, 1), true);
+        d(&mut g).items.bag.money = 1_000;
+        // Step onto (6, 5) without buying, then leave the shop tiles to (7, 5).
+        g.step(Command::Move(Direction::Right));
+        g.step(Command::Move(Direction::Right));
+        let dg = g.dungeon().unwrap();
+        assert!(!dg.shop_stolen());
+        assert_eq!(g.bag().money, 1_000);
+        assert_eq!(dg.shop_totals().credit, SELL as i32);
+    }
+
+    #[test]
+    fn shop_state_round_trips_through_resume_and_restore_with() {
+        let mut g = run().with_item_tables(priced_tables(&[(STOCK_ID, BUY)], &[(0x41, SELL)]));
+        d(&mut g).floor.shop_centre = Some((9, 9));
+        lay(&mut g, (6, 5), stock(STOCK_ID), true);
+        lay(&mut g, (5, 5), Item::new(0x41, 1), true);
+        g.set_shop_answer(false);
+        g.step(Command::Move(Direction::Right));
+        let restored = GameState::restore_with(&g.snapshot(), &g.resume()).unwrap();
+        assert_eq!(restored, g);
+        assert_eq!(
+            restored.dungeon().unwrap().shop_totals(),
+            g.dungeon().unwrap().shop_totals()
         );
     }
 }
