@@ -28,7 +28,7 @@ use crate::items::{
     spawn_floor_items,
 };
 use crate::rng::{DungeonPreseed, DungeonRng, GlobalRng};
-use crate::shop::ShopState;
+use crate::shop::{ShopSnapshot, ShopState};
 use crate::status::{self, Status};
 use crate::targeting::Slot;
 use crate::throw::{ThrowParams, ThrowResult, ThrowSource};
@@ -1044,6 +1044,8 @@ impl GameState {
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
             dungeon.seed_wild_ai(true);
+            let shop_level = spawns.first().map_or(1, |s| s.level);
+            dungeon.spawn_floor_shopkeeper(shop_level);
         }
         // The arrival reveal (`docs/re/visibility.md`, P2): the leader's start is seen at once.
         if let Some(dungeon) = self.dungeon.as_mut() {
@@ -1304,6 +1306,7 @@ impl GameState {
             },
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
+            dungeon.spawn_floor_shopkeeper(1);
             dungeon.reveal_from_leader();
         }
         Outcome::NextFloor
@@ -1363,6 +1366,8 @@ impl GameState {
                 floor_items: d.items.floor.clone(),
                 num_items: d.items.num_items,
                 traps: d.traps.list.clone(),
+                shop: ShopSnapshot::capture(d),
+                shop_centre: d.floor.shop_centre,
             }),
             items: ItemsResume {
                 bag: *self.bag(),
@@ -1433,6 +1438,8 @@ impl GameState {
                         .is_some()
                 })
                 .collect();
+            r.shop.apply_to(d);
+            d.floor.shop_centre = r.shop_centre;
         }
         Ok(state)
     }
@@ -1564,6 +1571,12 @@ pub struct DungeonResume {
     /// The floor's traps.
     #[serde(default)]
     pub traps: Vec<Trap>,
+    /// The shop state and totals.
+    #[serde(default)]
+    pub shop: ShopSnapshot,
+    /// The generated shop centre, if any.
+    #[serde(default)]
+    pub shop_centre: Option<(i16, i16)>,
 }
 
 /// One tile, as a snapshot: the fields of [`Tile`].

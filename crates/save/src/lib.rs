@@ -24,14 +24,15 @@
 //!
 //! Version 1: the snapshot alone. Version 2: the snapshot and [`Resume`] (spawn state, sport
 //! timers, AI records, species sleep chances). Version 3: the items ([`Resume`] holds the team
-//! bag and money, the item tables, the held items and the floor item slots).
+//! bag and money, the item tables, the held items and the floor item slots). Version 4: the shop
+//! state in [`DungeonResume`].
 
 #![forbid(unsafe_code)]
 
 use rescue_sim::state::{GameState, Resume, Snapshot, StateError};
 
 pub const MAGIC: [u8; 4] = *b"RSAV";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const HEADER_LEN: usize = 16;
 /// Largest payload the reader accepts.
 pub const MAX_PAYLOAD: usize = 64 << 20;
