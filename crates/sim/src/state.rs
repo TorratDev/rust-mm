@@ -471,7 +471,7 @@ impl Dungeon {
 
 impl Dungeon {
     /// The monster standing on (`x`, `y`), if any: team or wild.
-    fn occupied(&self, x: i16, y: i16) -> bool {
+    pub(crate) fn occupied(&self, x: i16, y: i16) -> bool {
         self.team
             .iter()
             .chain(self.wild.iter())

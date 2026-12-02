@@ -141,27 +141,29 @@ fn all_slots(d: &Dungeon) -> Vec<Slot> {
         .collect()
 }
 
+/// Movement-class 3 override: Mobile status (`+0xC7 == 3`) or Super Mobile IQ skill (`0xD`).
+fn is_mobile(info: &EntityInfo) -> bool {
+    info.status.invisible == crate::status::MOBILE || info.has_iq_skill(0xD)
+}
+
 /// `021820B0` (`IsBlockedForCut`, `docs/re/combat.md`): true when the tile at `(x, y)` blocks a
-/// step onto it. The tile is off the map, a wall (flag `0x10`), or of type 0. Only the
-/// destination counts: the user's own tile and the two sides of a diagonal are not read.
-// shortcut: the test uses class 2 for every user. Class 3 (movement type 3 species, `info +0xC7 ==
-// 3`, held item 9 (`has_held_item`), IQ bit 0xD) never blocks on type 0, so a class-3 user may be
-// blocked here when the game is not. It waits with the class-3 mask of `ai.rs` (`02148F50`'s rule
-// is not in the docs). The gate `FUN_0206d474` is not modelled either.
-// shortcut: step 3 of `021820B0` (a non-monster entity on the tile blocks) is not modelled. The
-// sim keeps monsters only on the tile's entity link, so it cannot arise here.
-fn blocked_for_cut(d: &Dungeon, x: i32, y: i32) -> bool {
+/// step onto it. Class-3 (`mobile`) users only block on off-map or impassable wall (`0x10`);
+/// normal walls (type 0) do not block them.
+fn blocked_for_cut(d: &Dungeon, x: i32, y: i32, mobile: bool) -> bool {
     match d.floor().tile(x, y) {
         None => true,
-        Some(t) => t.terrain & TERRAIN_IMPASSABLE_WALL != 0 || t.terrain & TERRAIN_TYPE_MASK == 0,
+        Some(t) => {
+            t.terrain & TERRAIN_IMPASSABLE_WALL != 0
+                || (!mobile && t.terrain & TERRAIN_TYPE_MASK == 0)
+        }
     }
 }
 
 /// `021775F0` (`FacingTileMonster`): the monster on the facing tile, when `021820B0` does not
 /// block that tile. No corner test: a diagonal facing needs no open sides.
-fn facing_monster(d: &Dungeon, lx: i32, ly: i32, facing: Direction) -> Option<Slot> {
+fn facing_monster(d: &Dungeon, lx: i32, ly: i32, facing: Direction, mobile: bool) -> Option<Slot> {
     let (x, y) = step(lx, ly, facing);
-    if blocked_for_cut(d, x, y) {
+    if blocked_for_cut(d, x, y, mobile) {
         return None;
     }
     monster_at(d, x, y)
@@ -169,13 +171,19 @@ fn facing_monster(d: &Dungeon, lx: i32, ly: i32, facing: Direction) -> Option<Sl
 
 /// `021774FC` (`TwoAheadMonster`): the monster two tiles ahead. Nothing is returned when the
 /// facing tile or the tile two ahead is blocked, so a wall or an empty map edge stops the shot.
-fn two_ahead_monster(d: &Dungeon, lx: i32, ly: i32, facing: Direction) -> Option<Slot> {
+fn two_ahead_monster(
+    d: &Dungeon,
+    lx: i32,
+    ly: i32,
+    facing: Direction,
+    mobile: bool,
+) -> Option<Slot> {
     let (x1, y1) = step(lx, ly, facing);
-    if blocked_for_cut(d, x1, y1) {
+    if blocked_for_cut(d, x1, y1, mobile) {
         return None;
     }
     let (x2, y2) = step(x1, y1, facing);
-    if blocked_for_cut(d, x2, y2) {
+    if blocked_for_cut(d, x2, y2, mobile) {
         return None;
     }
     monster_at(d, x2, y2)
@@ -186,19 +194,14 @@ fn two_ahead_monster(d: &Dungeon, lx: i32, ly: i32, facing: Direction) -> Option
 /// tile two ahead is the fallback that [`executor_targets`] tries when that one is filtered out.
 fn candidates(d: &Dungeon, user: Slot, area: Area, facing: Direction) -> Option<Vec<Slot>> {
     let leader = monster_of(d, user)?;
+    let mobile = is_mobile(&leader.info);
     let (lx, ly) = (i32::from(leader.pos.0), i32::from(leader.pos.1));
     let dir = index_of(facing);
     Some(match area {
         Area::Facing => {
             let (x, y) = step(lx, ly, facing);
             let (dx, dy) = facing.delta();
-            // `02180FFC` at class 2: the facing tile is not blocked (`021820B0` at class 2: not a
-            // wall, not type 0), and a diagonal step has both orthogonal neighbours open. The
-            // corner test is shared with the leader's step (`Dungeon::corner_open`).
-            // shortcut: class 2 is used for every user. Class 3 (movement type 3 species,
-            // `info +0xC7 == 3`, held item 9, IQ bits 0xC and 0xD) and the gate `FUN_0206d474`
-            // are not modelled, so a user in those cases may get a different answer here.
-            if !blocked_for_cut(d, x, y) && d.corner_open(lx, ly, dx, dy) {
+            if !blocked_for_cut(d, x, y, mobile) && (mobile || d.corner_open(lx, ly, dx, dy)) {
                 monster_at(d, x, y).into_iter().collect()
             } else {
                 Vec::new()
@@ -251,12 +254,16 @@ fn candidates(d: &Dungeon, user: Slot, area: Area, facing: Direction) -> Option<
             })
             .collect(),
         // `0x40`: the facing monster; the fallback (two ahead) is in `executor_targets`.
-        Area::TwoAhead => facing_monster(d, lx, ly, facing).into_iter().collect(),
+        Area::TwoAhead => facing_monster(d, lx, ly, facing, mobile)
+            .into_iter()
+            .collect(),
         // `0x60`: every valid slot, with no room test.
         Area::Floor => all_slots(d),
         // `0x80`: the facing monster, with the blocked test and no corner check (`0215A520`,
         // branch `0x80`, calls `021775F0` alone).
-        Area::CutCorners => facing_monster(d, lx, ly, facing).into_iter().collect(),
+        Area::CutCorners => facing_monster(d, lx, ly, facing, mobile)
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -267,22 +274,26 @@ fn two_ahead_fallback(d: &Dungeon, user: Slot, facing: Direction) -> Vec<Slot> {
     let Some(leader) = monster_of(d, user) else {
         return Vec::new();
     };
+    let mobile = is_mobile(&leader.info);
     let (lx, ly) = (i32::from(leader.pos.0), i32::from(leader.pos.1));
-    two_ahead_monster(d, lx, ly, facing).into_iter().collect()
+    two_ahead_monster(d, lx, ly, facing, mobile)
+        .into_iter()
+        .collect()
 }
 
-/// Whether the class `class` keeps candidate `slot` (`0215A3A8`, the relation tests). Relation 1
-/// is a foe (a wild monster); relation 0 is an ally or the user (a team member).
-fn keeps(class: u8, move_id: u16, user_slot: Slot, slot: Slot) -> bool {
+/// Whether the class `class` keeps candidate `slot` (`0215A3A8`, the relation tests). When `user`
+/// is Confused (`+0xAC == 2`) or Blinker (`+0xC9 == 1`), `skipRelation` makes foe/ally classes
+/// target any non-user monster.
+fn keeps(d: &Dungeon, class: u8, move_id: u16, user_slot: Slot, slot: Slot) -> bool {
     let user = slot == user_slot;
     if move_id == MOVE_AIMED_AT_USER && user {
         return false;
     }
-    // shortcut: the game's other rejects (`info +0x8 == 1`, `info +0x98` of 1 or 4) and the
-    // veto `0215A054` (`info +0xDC`, `+0xAE`) read fields the sim does not keep, so they are
-    // not applied. The sim's monsters all pass them.
-    // shortcut: `skipRelation` (argument 7) reads `info +0xAC` and `+0xC9`, which the sim does
-    // not keep. It is 0 here, as it is for a leader with both fields clear.
+    let skip_relation = monster_of(d, user_slot)
+        .is_some_and(|m| m.info.is_confused() || m.info.status.blinker == crate::status::BLINKER);
+    if skip_relation && matches!(class, 0 | 1 | 4) {
+        return !user;
+    }
     // A foe is on the other side of the user: a wild monster for a team member, a team member
     // for a wild monster.
     let foe = matches!(slot, Slot::Wild(_)) != matches!(user_slot, Slot::Wild(_));
@@ -300,7 +311,6 @@ fn keeps(class: u8, move_id: u16, user_slot: Slot, slot: Slot) -> bool {
 /// used by `user` (the leader or a wild monster) facing `facing`, in the game's order: the candidates that pass the class
 /// filter. `None` when the range is not modelled. An empty list is a use with no target, which
 /// the caller refuses.
-// shortcut: `sunny` is always `None` in the sim (see [`rewrite_class_four`]).
 #[must_use]
 pub(crate) fn executor_targets(
     d: &Dungeon,
@@ -323,7 +333,7 @@ pub(crate) fn executor_targets(
     let class = byte & 0xF;
     let kept = |list: Vec<Slot>| -> Vec<Slot> {
         list.into_iter()
-            .filter(|&slot| keeps(class, move_id, user, slot))
+            .filter(|&slot| keeps(d, class, move_id, user, slot))
             .collect()
     };
     let targets = kept(candidates(d, user, area, facing)?);
@@ -931,5 +941,98 @@ mod tests {
     fn a_nibble_outside_the_areas_is_not_modelled() {
         let g = dungeon(vec![monster((10, 10), false)], vec![]);
         assert_eq!(targets(&g, 0x90, Direction::Right), None);
+    }
+
+    #[test]
+    fn mobile_class_cuts_corners_and_reaches_through_normal_walls() {
+        // Normal wall at (11, 10) blocks normal users, but MOBILE / IQ 0xD can target through it.
+        let mut wall_g = dungeon(
+            vec![monster((10, 10), false)],
+            vec![monster((11, 10), true)],
+        );
+        set_terrain(&mut wall_g, 11, 10, 0);
+        assert_eq!(targets(&wall_g, 0x00, Direction::Right), Some(vec![]));
+
+        wall_g.dungeon_mut().unwrap().team[0].info.status.invisible = crate::status::MOBILE;
+        assert_eq!(
+            targets(&wall_g, 0x00, Direction::Right),
+            Some(vec![Slot::Wild(0)])
+        );
+
+        // IQ bit 0xD also grants movement-class 3, even cutting a diagonal wall corner.
+        let mut iq_g = dungeon_with(
+            vec![monster((10, 10), false)],
+            vec![monster((11, 9), true)],
+            |f| set_wall(f, 11, 10),
+        );
+        assert_eq!(targets(&iq_g, 0x00, Direction::UpRight), Some(vec![]));
+        iq_g.dungeon_mut().unwrap().team[0].info.iq_skills = 1 << 0xD;
+        assert_eq!(
+            targets(&iq_g, 0x00, Direction::UpRight),
+            Some(vec![Slot::Wild(0)])
+        );
+
+        // Impassable wall (0x10) still blocks even with MOBILE.
+        let impassable = dungeon_with(
+            vec![monster((10, 10), false)],
+            vec![monster((11, 10), true)],
+            |f| set_wall(f, 11, 10),
+        );
+        assert_eq!(targets(&impassable, 0x00, Direction::Right), Some(vec![]));
+    }
+
+    #[test]
+    fn skip_relation_lets_confused_or_blinker_user_target_allies() {
+        let mut g = dungeon(
+            vec![monster((10, 10), false), monster((11, 10), false)],
+            vec![],
+        );
+        // Normally foe-only byte 0x00 skips an ally on the facing tile.
+        assert_eq!(targets(&g, 0x00, Direction::Right), Some(vec![]));
+
+        // Confused or Blinker skips relation check for any non-user monster.
+        g.dungeon_mut().unwrap().team[0].info.status.cringe = crate::status::CONFUSED;
+        assert_eq!(
+            targets(&g, 0x00, Direction::Right),
+            Some(vec![Slot::Team(1)])
+        );
+
+        g.dungeon_mut().unwrap().team[0].info.status.cringe = 0;
+        g.dungeon_mut().unwrap().team[0].info.status.blinker = crate::status::BLINKER;
+        assert_eq!(
+            targets(&g, 0x00, Direction::Right),
+            Some(vec![Slot::Team(1)])
+        );
+    }
+
+    #[test]
+    fn solarbeam_targets_foe_in_sunny_weather_and_self_otherwise() {
+        let g = dungeon(
+            vec![monster((10, 10), false)],
+            vec![monster((11, 10), true)],
+        );
+        let d = lead(&g);
+        assert_eq!(
+            executor_targets(
+                d,
+                Slot::Team(0),
+                SOLARBEAM,
+                0x74,
+                Direction::Right,
+                Some(true)
+            ),
+            Some(vec![Slot::Wild(0)])
+        );
+        assert_eq!(
+            executor_targets(
+                d,
+                Slot::Team(0),
+                SOLARBEAM,
+                0x74,
+                Direction::Right,
+                Some(false)
+            ),
+            Some(vec![Slot::Team(0)])
+        );
     }
 }

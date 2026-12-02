@@ -95,6 +95,7 @@ pub const POWER_BAND: u8 = 0x13;
 pub const DEF_SCARF: u8 = 0x1E;
 pub const SPECIAL_BAND: u8 = 0x21;
 pub const ZINC_BAND: u8 = 0x22;
+pub const DETECT_BAND: u8 = 0x23;
 pub const MUNCH_BELT: u8 = 0x2B;
 pub const DIET_RIBBON: u8 = 0x1B;
 

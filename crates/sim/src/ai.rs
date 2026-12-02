@@ -1020,10 +1020,10 @@ impl Dungeon {
         match cond {
             0x100 => self.rng.int(100) < i32::from(mv.accuracy[2]),
             0x200 => i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4,
-            0x300 => has_negative_status(t_info),
+            0x300 => t_info.has_negative_status(),
             0x400 => is_ai_sleeping(t_info),
             0x500 => {
-                has_negative_status(t_info) || i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4
+                t_info.has_negative_status() || i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4
             }
             0x600 => {
                 (t_info.types[0] == GHOST_TYPE || t_info.types[1] == GHOST_TYPE) && !t_info.exposed
@@ -1306,8 +1306,8 @@ impl Dungeon {
         data: &CombatData<'_>,
     ) -> Option<(usize, i32)> {
         let id = self.ai_info(me)?.moves[slot].id;
-        move_effects::effect_of(id)?;
         let mv = data.moves.get(usize::from(id))?;
+        move_effects::effect_for_move(mv)?;
         self.search_move_target(me, mv, data)
     }
 
@@ -1379,9 +1379,10 @@ impl Dungeon {
         };
         info.direction = dir as u8;
         let id = info.moves[slot].id;
-        let (Some(mv), Some(effect)) =
-            (data.moves.get(usize::from(id)), move_effects::effect_of(id))
-        else {
+        let Some(mv) = data.moves.get(usize::from(id)) else {
+            return false;
+        };
+        let Some(effect) = move_effects::effect_for_move(mv) else {
             return false;
         };
         if let Some(targets) = self
@@ -1794,25 +1795,6 @@ fn move_slot_usable(info: &EntityInfo, idx: usize, check_pp: bool, moves: &[Move
         return true;
     }
     false
-}
-
-/// `02181904` (`HasNegativeStatus`, `docs/re/ai.md`): whether `info` has a negative status.
-fn has_negative_status(info: &EntityInfo) -> bool {
-    let s = &info.status;
-    matches!(s.sleep, 1 | 3 | 4)
-        || s.burn_class != 0
-        || (s.frozen != 0 && s.frozen != 5)
-        || s.cringe != 0
-        || matches!(s.curse, status::CURSED | status::DECOY)
-        || s.leech_seed != 0
-        || s.sure_shot == status::WHIFFER
-        || matches!(s.blinker, status::BLINKER | status::CROSS_EYED)
-        || s.muzzled == status::MUZZLED
-        || info.speed_down.iter().any(|&c| c != 0)
-        || info
-            .moves
-            .iter()
-            .any(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags2 & MoveSlot::SEALED != 0)
 }
 
 /// `021818D0` (`IsSleeping`): `+0x99` in `{1, 3, 5}`.

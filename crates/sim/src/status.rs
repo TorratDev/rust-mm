@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::items::Item;
 use crate::rng::DungeonRng;
-use crate::state::EntityInfo;
+use crate::state::{EntityInfo, MoveSlot};
 
 /// The turns value that never counts down (`DecrementStatusTurns`, `0219BF1C`).
 pub const NO_END: u8 = 0x7F;
@@ -77,6 +77,7 @@ const FOCUS_ENERGY_TURNS: (i32, i32) = (2, 4);
 const RAGE_TURNS: (i32, i32) = (4, 10);
 const LEECH_SEED_TURNS: (i32, i32) = (10, 12);
 const SPEED_DOWN_TURNS: (i32, i32) = (6, 8);
+const SPEED_UP_TURNS: (i32, i32) = (5, 8);
 
 /// Burn's damage: 5 (`021AA1BC`) every 20 end-of-turns (`021AA224`).
 const BURN_DAMAGE: i16 = 5;
@@ -201,26 +202,51 @@ pub struct Status {
     pub terrified_turns: u8,
 }
 
-/// One of the nine statuses, as a setter call.
+/// One of the statuses, as a setter call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Inflict {
     Paralysis,
     Burn,
+    Poison,
+    BadlyPoison,
     Sleep,
+    Freeze,
+    Petrify,
     Flinch,
+    Confuse,
+    Safeguard,
     Whiffer,
     FocusEnergy,
     Enraged,
     LeechSeed,
     SpeedDown,
+    SpeedUp,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    Blinker,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    CrossEyed,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    Eyedrops,
+    Invisible,
+    Mobile,
+    Muzzle,
+    Terrify,
+    Expose,
 }
 
 impl Inflict {
-    /// Whether the move's range is the user (Focus Energy and Rage: the status lands on the user).
-    // shortcut: both ranges are read as the user's, as in the game's move rows; the dump's
-    // targeting word is not checked here, and `use_move` refuses a row that disagrees.
+    /// Whether the move's range is the user (status lands on the user).
     pub(crate) const fn on_user(self) -> bool {
-        matches!(self, Self::FocusEnergy | Self::Enraged)
+        matches!(
+            self,
+            Self::FocusEnergy
+                | Self::Enraged
+                | Self::Safeguard
+                | Self::Eyedrops
+                | Self::Invisible
+                | Self::Mobile
+                | Self::SpeedUp
+        )
     }
 }
 
@@ -258,13 +284,28 @@ pub(crate) fn inflict(
     match kind {
         Inflict::Paralysis => paralyse(rng, target),
         Inflict::Burn => burn(rng, target),
+        Inflict::Poison => poison(rng, target),
+        Inflict::BadlyPoison => badly_poison(rng, target),
         Inflict::Sleep => sleep(rng, target, held),
+        Inflict::Freeze => freeze(rng, target),
+        Inflict::Petrify => petrify(rng, target),
         Inflict::Flinch => flinch(rng, target),
+        Inflict::Confuse => confuse(rng, target),
+        Inflict::Safeguard => safeguard(rng, target),
         Inflict::Whiffer => whiffer(rng, target),
         Inflict::FocusEnergy => focus_energy(rng, target),
         Inflict::Enraged => enrage(rng, target),
         Inflict::LeechSeed => leech_seed(rng, target, same),
         Inflict::SpeedDown => lower_speed(rng, target, base_stage),
+        Inflict::SpeedUp => raise_speed(rng, target),
+        Inflict::Blinker => set_blinker(rng, target, BLINKER),
+        Inflict::CrossEyed => set_blinker(rng, target, CROSS_EYED),
+        Inflict::Eyedrops => set_blinker(rng, target, EYEDROPS),
+        Inflict::Invisible => set_invisible(rng, target, INVISIBLE),
+        Inflict::Mobile => set_invisible(rng, target, MOBILE),
+        Inflict::Muzzle => muzzle(rng, target),
+        Inflict::Terrify => terrify(rng, target),
+        Inflict::Expose => expose(target),
     }
 }
 
@@ -427,7 +468,6 @@ fn leech_seed(rng: &mut DungeonRng, t: &mut EntityInfo, same: bool) {
 
 /// Sets Poison (`+0x9B = 2`). Refused by Safeguard, Poison/Steel types, Immunity, or existing
 /// `POISON`/`BADLY_POISONED`.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD
         || t.types.contains(&7)
@@ -442,7 +482,6 @@ pub(crate) fn poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Badly Poisoned (`+0x9B = 3`).
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn badly_poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD
         || t.types.contains(&7)
@@ -457,7 +496,6 @@ pub(crate) fn badly_poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Frozen (`+0xA0 = 1`), refused by Safeguard or Ice type.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn freeze(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD || t.types.contains(&6) || t.status.frozen == FROZEN {
         return;
@@ -467,7 +505,6 @@ pub(crate) fn freeze(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Petrified (`+0xA0 = 6`), refused by Safeguard.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn petrify(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD || t.status.frozen == PETRIFIED {
         return;
@@ -477,7 +514,6 @@ pub(crate) fn petrify(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Safeguard (`+0xB1 = 2`).
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn safeguard(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD {
         return;
@@ -486,8 +522,7 @@ pub(crate) fn safeguard(rng: &mut DungeonRng, t: &mut EntityInfo) {
     t.status.reflect_turns = status_turns(rng, t, SAFEGUARD_TURNS, false).saturating_add(1);
 }
 
-/// Sets Confused (`+0xAC = 2`), refused by Safeguard or Own Tempo (`0x14`? ability check left simple).
-#[allow(dead_code)] // #690 will wire remaining move/item setters
+/// Sets Confused (`+0xAC = 2`), refused by Safeguard.
 pub(crate) fn confuse(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD || t.status.cringe == CONFUSED {
         return;
@@ -497,7 +532,6 @@ pub(crate) fn confuse(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Blinker/Cross-Eyed/Eyedrops (`+0xC9`). Bad classes (`BLINKER`/`CROSS_EYED`) respect Safeguard.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn set_blinker(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) {
     let bad = matches!(kind, BLINKER | CROSS_EYED);
     if (bad && t.status.reflect == SAFEGUARD) || t.status.blinker == kind {
@@ -508,7 +542,6 @@ pub(crate) fn set_blinker(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) {
 }
 
 /// Sets Invisible/Mobile (`+0xC7`).
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn set_invisible(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) {
     if t.status.invisible == kind {
         return;
@@ -518,7 +551,6 @@ pub(crate) fn set_invisible(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) 
 }
 
 /// Sets Muzzled (`+0xCB = 1`), refused by Safeguard.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn muzzle(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD || t.status.muzzled == MUZZLED {
         return;
@@ -528,13 +560,26 @@ pub(crate) fn muzzle(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// Sets Terrified (`+0xD7 = 1`), refused by Safeguard.
-#[allow(dead_code)] // #690 will wire remaining move/item setters
 pub(crate) fn terrify(rng: &mut DungeonRng, t: &mut EntityInfo) {
     if t.status.reflect == SAFEGUARD || t.status.terrified == TERRIFIED {
         return;
     }
     t.status.terrified = TERRIFIED;
     t.status.terrified_turns = status_turns(rng, t, TERRIFIED_TURNS, true).saturating_add(1);
+}
+
+/// Adds one speed-up stage (`+0xE4..+0xE8`) using the first free counter.
+pub(crate) fn raise_speed(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if let Some(i) = t.speed_up.iter().position(|&c| c == 0) {
+        let turns = status_turns(rng, t, SPEED_UP_TURNS, false);
+        t.speed_up[i] = turns.saturating_add(1);
+    }
+}
+
+/// `ExposeMoveAction` (`0218BD60`): marks Ghost exposed (`+0xD2`) and resets evasion stage to 10.
+pub(crate) fn expose(t: &mut EntityInfo) {
+    t.exposed = true;
+    t.evasion_stage = 10;
 }
 
 /// `021882D0` with one stage: at speed stage 0 nothing changes and nothing is drawn; else the
@@ -593,6 +638,26 @@ impl EntityInfo {
     #[must_use]
     pub(crate) fn is_confused(&self) -> bool {
         self.status.cringe == CONFUSED
+    }
+
+    /// `02181904` (`HasNegativeStatus`, `docs/re/ai.md`): whether the monster has a negative status.
+    #[must_use]
+    pub(crate) fn has_negative_status(&self) -> bool {
+        let s = &self.status;
+        matches!(s.sleep, 1 | 3 | 4)
+            || s.burn_class != 0
+            || (s.frozen != 0 && s.frozen != 5)
+            || s.cringe != 0
+            || matches!(s.curse, CURSED | DECOY)
+            || s.leech_seed != 0
+            || s.sure_shot == WHIFFER
+            || matches!(s.blinker, BLINKER | CROSS_EYED)
+            || s.muzzled == MUZZLED
+            || self.speed_down.iter().any(|&c| c != 0)
+            || self
+                .moves
+                .iter()
+                .any(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags2 & MoveSlot::SEALED != 0)
     }
 
     /// Whether `02172ADC` refuses the monster's attack: flinching (`+0xAC == 1`), frozen/petrified,
