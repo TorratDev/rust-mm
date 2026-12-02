@@ -25,14 +25,14 @@ use crate::floor::{self, Floor, HEIGHT, Room, Tile, WIDTH};
 use crate::floor_gen::{GenState, PortedSteps, UNSET, generate_floor, properties_from_record};
 use crate::items::{
     Bag, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemState, ItemTables, ItemsSnapshot, SwapSource,
-    spawn_floor_items,
+    spawn_floor_items_for_floor,
 };
 use crate::rng::{DungeonPreseed, DungeonRng, GlobalRng};
 use crate::shop::{ShopSnapshot, ShopState};
 use crate::status::{self, Status};
 use crate::targeting::Slot;
 use crate::throw::{ThrowParams, ThrowResult, ThrowSource};
-use crate::traps::{Trap, TrapState, TrapTables, place_traps};
+use crate::traps::{Trap, TrapState, TrapTables, place_traps_for_floor};
 use crate::turn::{FRACTIONAL_TURNS, MAX_SPEED_STAGE, WeatherState};
 
 /// Team slots: `teamPokemon[4]` (`+0x11314`).
@@ -889,6 +889,7 @@ impl GameState {
                 weights: Vec::new(),
                 damage: 0,
                 spike_damage: 0,
+                floor_weights: Vec::new(),
             },
         }
     }
@@ -1082,14 +1083,12 @@ impl GameState {
         let wild = wild_monsters(&floor, spawns);
         let floor_seed = self.preseed.next_floor_seed();
         let mut rng = DungeonRng::new(floor_seed);
+        let floor_no = self.floors_entered.saturating_add(1);
         // The traps come from the trap marks (`02198824`) and draw before the items do.
-        let traps = place_traps(&floor, &self.trap_tables, &mut rng);
+        let traps = place_traps_for_floor(&floor, &self.trap_tables, floor_no, &mut rng);
         // The floor items come from the item marks, which `enter_floor` clears, and draw from the
         // floor's generator (`02144714`).
-        // shortcut: the generator is not at the game's position here (the floor is given, not
-        // generated: no `FLOOR_ENTRY_STEPS`, no generation draws), so the item draws are right
-        // in order but not in state; `take_stairs` places them at the game's position.
-        let mut items = spawn_floor_items(&floor, &self.item_tables, &mut rng);
+        let mut items = spawn_floor_items_for_floor(&floor, &self.item_tables, floor_no, &mut rng);
         // The bag moves into the dungeon for the floor's length (see `drop_dungeon`).
         items.bag = std::mem::take(&mut self.bag);
         crate::visibility::enter_floor(&mut floor);
@@ -1348,8 +1347,8 @@ impl GameState {
         // The floor items follow the generation on the same generator (`02144714`).
         // shortcut: the wild monsters (`02179E2C`), which the game draws for before the traps
         // and items, are not placed on a later floor, so their draws are missing.
-        let traps = place_traps(&floor, &self.trap_tables, &mut rng);
-        let mut items = spawn_floor_items(&floor, &self.item_tables, &mut rng);
+        let traps = place_traps_for_floor(&floor, &self.trap_tables, next, &mut rng);
+        let mut items = spawn_floor_items_for_floor(&floor, &self.item_tables, next, &mut rng);
         items.bag = leaving.items.bag;
         items.held = leaving.items.held;
         crate::visibility::enter_floor(&mut floor);
@@ -1607,7 +1606,12 @@ impl GameState {
             chance_asleep: Vec::new(),
             bag: Bag::default(),
             item_tables: ItemTables::new(),
-            trap_tables: TrapTables::default(),
+            trap_tables: TrapTables {
+                weights: Vec::new(),
+                damage: 0,
+                spike_damage: 0,
+                floor_weights: Vec::new(),
+            },
         })
     }
 }
@@ -1801,6 +1805,7 @@ mod tests {
     use super::*;
     use crate::command::MenuAction;
     use crate::floor::TERRAIN_FLOOR;
+    use crate::items::spawn_floor_items;
     use crate::traps;
     use crate::visibility::{LIT_BIT, REVEALED_BIT};
 

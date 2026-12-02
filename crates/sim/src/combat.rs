@@ -1418,7 +1418,7 @@ impl Dungeon {
         }
     }
 
-    fn warp_monster(&mut self, target: Slot) {
+    pub(crate) fn warp_monster(&mut self, target: Slot) {
         let mut candidates = Vec::new();
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
@@ -1439,20 +1439,21 @@ impl Dungeon {
             let idx = usize::try_from(self.rng.int(len)).unwrap_or(0);
             if let Some(&pos) = candidates.get(idx) {
                 self.set_pos(target, pos);
+                if target == Slot::Team(0) {
+                    self.shop_leader_moved_warp();
+                }
             }
         }
     }
 
-    fn blowback_monster(&mut self, user: Slot, target: Slot) {
-        let (Some(upos), Some(mut pos)) = (self.monster_pos(user), self.monster_pos(target)) else {
+    pub(crate) fn push_in_direction(&mut self, target: Slot, dx: i16, dy: i16, steps: u8) {
+        let Some(mut pos) = self.monster_pos(target) else {
             return;
         };
-        let dx = (pos.0 - upos.0).signum();
-        let dy = (pos.1 - upos.1).signum();
         if dx == 0 && dy == 0 {
             return;
         }
-        for _ in 0..10 {
+        for _ in 0..steps {
             let next = (pos.0 + dx, pos.1 + dy);
             let open = self
                 .floor
@@ -1465,6 +1466,18 @@ impl Dungeon {
             pos = next;
         }
         self.set_pos(target, pos);
+        if target == Slot::Team(0) {
+            self.shop_leader_moved_warp();
+        }
+    }
+
+    fn blowback_monster(&mut self, user: Slot, target: Slot) {
+        let (Some(upos), Some(pos)) = (self.monster_pos(user), self.monster_pos(target)) else {
+            return;
+        };
+        let dx = (pos.0 - upos.0).signum();
+        let dy = (pos.1 - upos.1).signum();
+        self.push_in_direction(target, dx, dy, 10);
     }
 
     /// Absorb / Drain heal: the user gains half of `dealt` (at least 1), up to its max HP, or

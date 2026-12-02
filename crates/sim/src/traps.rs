@@ -53,10 +53,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::floor::{self, Floor};
-use crate::items::FLAG_STICKY;
+use crate::floor::{
+    self, Floor, HEIGHT, NO_ROOM, TERRAIN_FLOOR, TERRAIN_IMPASSABLE_WALL, TERRAIN_TYPE_MASK, WIDTH,
+};
+use crate::items::{FLAG_SHOP, FLAG_STICKY, Item, NOSTICK_CAP, PECHA_SCARF, PERSIM_BAND};
 use crate::rng::DungeonRng;
-use crate::state::{Dungeon, MoveSlot};
+use crate::state::{DIRECTIONS, Dungeon, MoveSlot};
+use crate::status::{self, Inflict};
 use crate::targeting::Slot;
 
 /// Trap ids in a floor's weight list.
@@ -71,17 +74,31 @@ const ROLL: i32 = 0x2710;
 /// The id `PickRandomTrapId` falls back to.
 const FALLBACK_ID: u8 = 0x10;
 
-/// Trap ids with a decoded effect.
+/// Trap ids (`0..=0x13` in `ov_0001::02197D88`).
 pub mod id {
+    pub const TRIP: u8 = 0;
+    pub const MUD: u8 = 1;
     pub const STICKY: u8 = 2;
+    pub const GRIMY: u8 = 3;
+    pub const SUMMON: u8 = 4;
+    pub const PITFALL: u8 = 5;
     pub const WARP: u8 = 6;
+    pub const GUST: u8 = 7;
+    pub const SPIN: u8 = 8;
+    pub const SLUMBER: u8 = 9;
+    pub const SLOW: u8 = 0xA;
     pub const SEAL: u8 = 0xB;
+    pub const POISON: u8 = 0xC;
+    pub const SELFDESTRUCT: u8 = 0xD;
+    pub const EXPLOSION: u8 = 0xE;
     pub const PP: u8 = 0xF;
     /// Damage trap (Red's chestnut) [red-hypothesis].
     pub const DAMAGE: u8 = 0x10;
     pub const WONDER: u8 = 0x11;
+    pub const POKEMON: u8 = 0x12;
     /// Spike trap [red-hypothesis].
     pub const SPIKE: u8 = 0x13;
+    pub const PITFALL_TRIGGERED: u8 = 0x1B;
 }
 
 /// Who laid the trap (record byte 1): natural, a team member, or a wild monster.
@@ -122,6 +139,21 @@ pub struct TrapTables {
     pub damage: i16,
     /// The damage of id `0x13` (`s16 *PTR_021AA0A8`).
     pub spike_damage: i16,
+    /// Optional per-floor cumulative trap weights indexed by `floor_number - 1`.
+    #[serde(default)]
+    pub floor_weights: Vec<Vec<u16>>,
+}
+
+impl TrapTables {
+    /// Returns the cumulative trap weights for 1-based `floor_number`, falling back to `weights`.
+    #[must_use]
+    pub fn weights_for_floor(&self, floor_number: u32) -> &[u16] {
+        let idx = usize::try_from(floor_number.saturating_sub(1)).unwrap_or(0);
+        self.floor_weights
+            .get(idx)
+            .filter(|w| !w.is_empty())
+            .map_or(&self.weights, Vec::as_slice)
+    }
 }
 
 /// The traps of a floor and the tables they use.
@@ -133,10 +165,9 @@ pub struct TrapState {
 
 /// `PickRandomTrapId` (`02138C68`): one roll, the first id with a non-zero cumulative weight at
 /// or above it, else [`FALLBACK_ID`].
-fn pick_id(tables: &TrapTables, rng: &mut DungeonRng) -> u8 {
+fn pick_id_from(weights: &[u16], rng: &mut DungeonRng) -> u8 {
     let roll = rng.int(ROLL);
-    tables
-        .weights
+    weights
         .iter()
         .take(TRAP_IDS)
         .position(|&w| w != 0 && roll <= i32::from(w))
@@ -144,11 +175,27 @@ fn pick_id(tables: &TrapTables, rng: &mut DungeonRng) -> u8 {
         .unwrap_or(FALLBACK_ID)
 }
 
+#[cfg(test)]
+fn pick_id(tables: &TrapTables, rng: &mut DungeonRng) -> u8 {
+    pick_id_from(&tables.weights, rng)
+}
+
 /// `PlaceRandomTraps` (`02198824`): the traps of a floor just generated, read from the spawn
 /// marks (call before the visibility reset clears them, and before the floor items).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn place_traps(floor: &Floor, tables: &TrapTables, rng: &mut DungeonRng) -> Vec<Trap> {
+    place_traps_for_floor(floor, tables, 1, rng)
+}
+
+pub(crate) fn place_traps_for_floor(
+    floor: &Floor,
+    tables: &TrapTables,
+    floor_number: u32,
+    rng: &mut DungeonRng,
+) -> Vec<Trap> {
     let mut list = Vec::new();
-    if tables.weights.is_empty() {
+    let weights = tables.weights_for_floor(floor_number);
+    if weights.is_empty() {
         return list;
     }
     for y in 0..floor::HEIGHT as i32 {
@@ -163,7 +210,7 @@ pub(crate) fn place_traps(floor: &Floor, tables: &TrapTables, rng: &mut DungeonR
             let id = if marks & SPAWN_WARP != 0 {
                 id::WARP
             } else {
-                pick_id(tables, rng)
+                pick_id_from(weights, rng)
             };
             let wonder = id == id::WONDER;
             list.push(Trap {
@@ -235,7 +282,7 @@ impl Dungeon {
                 return None;
             }
         }
-        self.trap_effect(trap.id, slot);
+        self.trap_effect(trap.id, index, slot);
         Some(trap.id)
     }
 
@@ -249,22 +296,90 @@ impl Dungeon {
     }
 
     /// The switch of `02197D88`.
-    fn trap_effect(&mut self, trap: u8, slot: Slot) {
+    fn trap_effect(&mut self, trap: u8, index: usize, slot: Slot) {
         match trap {
+            id::TRIP => self.trip_trap(slot),
+            id::MUD => self.mud_trap(slot),
             id::STICKY => self.sticky_trap(slot),
+            id::GRIMY => self.grimy_trap(),
+            id::SUMMON => self.summon_trap(index),
+            id::PITFALL | id::PITFALL_TRIGGERED => self.pitfall_trap(index, slot),
+            id::WARP => self.warp_monster(slot),
+            id::GUST => self.gust_trap(slot),
+            id::SPIN => self.spin_trap(slot),
+            id::SLUMBER => self.slumber_trap(slot),
+            id::SLOW => self.slow_trap(slot),
             id::SEAL => self.seal_trap(slot),
+            id::POISON => self.poison_trap(slot),
+            id::SELFDESTRUCT => self.explosion_trap(index, 1, None),
+            id::EXPLOSION => self.explosion_trap(index, 2, Some(40)),
             id::PP => self.pp_trap(slot),
             id::DAMAGE => self.trap_damage(slot, self.traps.tables.damage),
+            id::WONDER => self.wonder_trap(slot),
+            id::POKEMON => self.pokemon_trap(index),
             id::SPIKE => self.trap_damage(slot, self.traps.tables.spike_damage),
-            // shortcut: see the module doc.
             _ => {}
         }
     }
 
-    /// `02197AF8`: one bag item that exists and is not sticky becomes sticky. The pick is
-    /// `DungeonRandInt(n)` over those items in slot order.
+    fn trap_inflict(&mut self, slot: Slot, kind: Inflict) {
+        let same = slot == Slot::Team(0);
+        let base = match slot {
+            Slot::Team(_) => self.leader_speed,
+            Slot::Wild(_) => status::WILD_BASE_STAGE,
+        };
+        let held = self.held_of(slot);
+        let mut rng = self.rng;
+        if let Some(info) = self.info_mut(slot) {
+            status::inflict(kind, &mut rng, info, same, base, held);
+        }
+        self.rng = rng;
+    }
+
+    /// `02196F84`: drops `slot`'s held item on an adjacent open tile (or underfoot if none).
+    fn trip_trap(&mut self, slot: Slot) {
+        let Slot::Team(member) = slot else {
+            return;
+        };
+        let item = self.items.held.get(member).copied().unwrap_or_default();
+        if !item.exists() {
+            return;
+        }
+        let pos = self.team[member].pos;
+        self.items.held[member] = Item::default();
+        let drop_pos = DIRECTIONS
+            .iter()
+            .map(|d| {
+                let (dx, dy) = d.delta();
+                (pos.0 + dx as i16, pos.1 + dy as i16)
+            })
+            .find(|&p| {
+                self.floor
+                    .tile(i32::from(p.0), i32::from(p.1))
+                    .is_some_and(|t| t.terrain & TERRAIN_TYPE_MASK == TERRAIN_FLOOR)
+                    && !self.occupied(p.0, p.1)
+                    && self.items.slot_at(p).is_none()
+            })
+            .unwrap_or(pos);
+        self.items.spawn_on(drop_pos, item, false);
+    }
+
+    /// `02197CB8`: lowers one random offensive or defensive stage by 1.
+    fn mud_trap(&mut self, slot: Slot) {
+        let stat = self.rng.int(4);
+        if let Some(info) = self.info_mut(slot) {
+            match stat {
+                0 => info.offensive_stages[0] = (info.offensive_stages[0] - 1).max(0),
+                1 => info.offensive_stages[1] = (info.offensive_stages[1] - 1).max(0),
+                2 => info.defensive_stages[0] = (info.defensive_stages[0] - 1).max(0),
+                _ => info.defensive_stages[1] = (info.defensive_stages[1] - 1).max(0),
+            }
+        }
+    }
+
+    /// `02197AF8`: one bag item that exists and is not sticky becomes sticky (unless Nostick Cap).
     fn sticky_trap(&mut self, slot: Slot) {
-        if matches!(slot, Slot::Wild(_)) {
+        if matches!(slot, Slot::Wild(_)) || self.held_of(slot).holds(NOSTICK_CAP) {
             return;
         }
         let candidates: Vec<usize> = self
@@ -283,6 +398,175 @@ impl Dungeon {
         if let Some(&i) = candidates.get(pick) {
             self.items.bag.slots[i].flags |= FLAG_STICKY;
         }
+    }
+
+    /// `02197828`: turns one random food-category bag item into Grimy Food (`0x54`).
+    fn grimy_trap(&mut self) {
+        let candidates: Vec<usize> = self
+            .items
+            .bag
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.exists() && self.items.tables.category(s.id) == 2)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(n) = i32::try_from(candidates.len()).ok().filter(|&n| n > 0) else {
+            return;
+        };
+        let pick = usize::try_from(self.rng.int(n)).unwrap_or(0);
+        if let Some(&i) = candidates.get(pick) {
+            self.items.bag.slots[i].id = 0x54;
+        }
+    }
+
+    /// `0219752C`: spawns 1..=3 wild monsters nearby and consumes the trap.
+    fn summon_trap(&mut self, index: usize) {
+        let pos = self.traps.list[index].pos;
+        let count = usize::try_from(self.rng.int(3) + 1).unwrap_or(1);
+        let mut tiles = Vec::new();
+        for dy in -2i16..=2 {
+            for dx in -2i16..=2 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let p = (pos.0 + dx, pos.1 + dy);
+                if self
+                    .floor
+                    .tile(i32::from(p.0), i32::from(p.1))
+                    .is_some_and(|t| t.terrain & TERRAIN_TYPE_MASK == TERRAIN_FLOOR)
+                    && !self.occupied(p.0, p.1)
+                {
+                    tiles.push(p);
+                }
+            }
+        }
+        for p in tiles.into_iter().take(count) {
+            self.spawn_wild_at(p);
+        }
+        self.traps.list.remove(index);
+    }
+
+    /// `02197684`: leader queues next-floor descent; non-leader takes 5 HP. Removes the trap.
+    fn pitfall_trap(&mut self, index: usize, slot: Slot) {
+        if slot == Slot::Team(0) {
+            self.stairs_pending = true;
+        } else {
+            self.trap_damage(slot, 5);
+        }
+        self.traps.list.remove(index);
+    }
+
+    /// `021972B4`: pushes `slot` up to 10 open tiles in a random direction.
+    fn gust_trap(&mut self, slot: Slot) {
+        let dir_idx = usize::try_from(self.rng.int(8)).unwrap_or(0);
+        let (dx, dy) = DIRECTIONS[dir_idx % DIRECTIONS.len()].delta();
+        self.push_in_direction(slot, dx as i16, dy as i16, 10);
+    }
+
+    fn spin_trap(&mut self, slot: Slot) {
+        if !self.held_of(slot).holds(PERSIM_BAND) {
+            self.trap_inflict(slot, Inflict::Confuse);
+        }
+    }
+
+    fn slumber_trap(&mut self, slot: Slot) {
+        self.trap_inflict(slot, Inflict::Sleep);
+    }
+
+    fn slow_trap(&mut self, slot: Slot) {
+        self.trap_inflict(slot, Inflict::SpeedDown);
+    }
+
+    fn poison_trap(&mut self, slot: Slot) {
+        if !self.held_of(slot).holds(PECHA_SCARF) {
+            self.trap_inflict(slot, Inflict::Poison);
+        }
+    }
+
+    /// `021979FC`/`021979CC`: blasts walls within `radius` into floor and damages nearby monsters.
+    fn explosion_trap(&mut self, index: usize, radius: i16, fixed_damage: Option<i16>) {
+        let center = self.traps.list[index].pos;
+        let x0 = (center.0 - radius).max(1);
+        let x1 = (center.0 + radius).min(WIDTH as i16 - 2);
+        let y0 = (center.1 - radius).max(1);
+        let y1 = (center.1 + radius).min(HEIGHT as i16 - 2);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(tile) = self.floor.tile_mut(i32::from(x), i32::from(y))
+                    && tile.terrain & TERRAIN_IMPASSABLE_WALL == 0
+                    && tile.terrain & TERRAIN_TYPE_MASK == 0
+                {
+                    tile.terrain = (tile.terrain & !TERRAIN_TYPE_MASK) | TERRAIN_FLOOR;
+                }
+            }
+        }
+        let in_blast = |pos: (i16, i16)| {
+            (pos.0 - center.0).abs() <= radius && (pos.1 - center.1).abs() <= radius
+        };
+        for m in self.team.iter_mut().chain(self.wild.iter_mut()) {
+            if in_blast(m.pos) {
+                let dmg = fixed_damage.unwrap_or_else(|| (m.info.hp / 2).max(1));
+                m.info.hp = m.info.hp.saturating_sub(dmg).max(0);
+            }
+        }
+        self.traps.list.remove(index);
+    }
+
+    /// `02197404`: Wonder Tile resets any lowered stat stages (`< 10`) on `slot` back to 10.
+    fn wonder_trap(&mut self, slot: Slot) {
+        if let Some(info) = self.info_mut(slot) {
+            for s in &mut info.offensive_stages {
+                if *s < 10 {
+                    *s = 10;
+                }
+            }
+            for s in &mut info.defensive_stages {
+                if *s < 10 {
+                    *s = 10;
+                }
+            }
+            if info.accuracy_stage < 10 {
+                info.accuracy_stage = 10;
+            }
+            if info.evasion_stage < 10 {
+                info.evasion_stage = 10;
+            }
+        }
+    }
+
+    /// `0219706C`: converts non-shop floor items in the room (or radius 2) to wild monsters.
+    fn pokemon_trap(&mut self, index: usize) {
+        let center = self.traps.list[index].pos;
+        let room = self
+            .floor
+            .tile(i32::from(center.0), i32::from(center.1))
+            .map_or(NO_ROOM, |t| t.room);
+        let victims: Vec<(usize, (i16, i16))> = self
+            .items
+            .floor
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let fi = slot.as_ref()?;
+                if fi.item.flags & FLAG_SHOP != 0 || self.occupied(fi.pos.0, fi.pos.1) {
+                    return None;
+                }
+                let in_area = if room != NO_ROOM {
+                    self.floor
+                        .tile(i32::from(fi.pos.0), i32::from(fi.pos.1))
+                        .is_some_and(|t| t.room == room)
+                } else {
+                    (fi.pos.0 - center.0).abs() <= 2 && (fi.pos.1 - center.1).abs() <= 2
+                };
+                in_area.then_some((i, fi.pos))
+            })
+            .collect();
+        for (slot_idx, pos) in victims {
+            self.items.remove_on(slot_idx, false);
+            self.spawn_wild_at(pos);
+        }
+        self.traps.list.remove(index);
     }
 
     /// `021972E8`: one move slot that holds a move and is not sealed gets sealed, picked by
@@ -808,9 +1092,7 @@ mod tests {
 
     #[test]
     fn an_undecoded_id_marks_the_trap_seen_and_changes_nothing_else() {
-        for trap in [
-            0, 1, 3, 4, 5, 6, 7, 8, 9, 0xA, 0xC, 0xD, 0xE, 0x11, 0x12, 0x14,
-        ] {
+        for trap in 0x14..=0x1A {
             let mut g = setup();
             d(&mut g).traps.tables.damage = 9;
             lay(&mut g, trap, (5, 5), by::WILD, false);
@@ -839,5 +1121,136 @@ mod tests {
         assert_eq!(d(&mut g).team[0].pos, (5, 6));
         assert_eq!(d(&mut g).team[0].info.hp, hp - 4);
         assert!(d(&mut g).trap_at((5, 6)).unwrap().seen);
+    }
+
+    #[test]
+    fn remaining_traps_apply_effects_and_consume_when_needed() {
+        // TRIP drops held item; NOSTICK_CAP protects Sticky Trap.
+        let mut g = setup();
+        d(&mut g).items.held[0] = Item::new(0x10, 1);
+        lay(&mut g, id::TRIP, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(!d(&mut g).items.held[0].exists());
+        assert_eq!(d(&mut g).items.floor.iter().flatten().count(), 1);
+
+        let mut g = setup();
+        d(&mut g).items.held[0] = Item::new(NOSTICK_CAP, 1);
+        d(&mut g).items.bag.slots[0] = Item::new(0x20, 1);
+        lay(&mut g, id::STICKY, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(!d(&mut g).items.bag.slots[0].sticky());
+
+        // GRIMY converts a food-category bag item to 0x54.
+        let mut g = setup();
+        let mut cats = vec![0; 256];
+        cats[0x52] = 2;
+        d(&mut g).items.tables.categories = cats;
+        d(&mut g).items.bag.slots[0] = Item::new(0x52, 1);
+        lay(&mut g, id::GRIMY, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_eq!(d(&mut g).items.bag.slots[0].id, 0x54);
+
+        // MUD drops one offensive or defensive stage; WONDER restores lowered stages.
+        let mut g = setup();
+        lay(&mut g, id::MUD, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        let l = &d(&mut g).team[0].info;
+        assert!(l.offensive_stages.contains(&9) || l.defensive_stages.contains(&9));
+        d(&mut g).team[0].info.accuracy_stage = 6;
+        lay(&mut g, id::WONDER, (6, 6), by::WILD, true);
+        d(&mut g).team[0].pos = (6, 6);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        let l = &d(&mut g).team[0].info;
+        assert_eq!(l.offensive_stages, [10, 10]);
+        assert_eq!(l.defensive_stages, [10, 10]);
+        assert_eq!(l.accuracy_stage, 10);
+
+        // SPIN (+ Persim Band), SLUMBER, SLOW, POISON (+ Pecha Scarf).
+        let mut g = setup();
+        d(&mut g).items.held[0] = Item::new(PERSIM_BAND, 1);
+        lay(&mut g, id::SPIN, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(!d(&mut g).team[0].info.is_confused());
+        d(&mut g).items.held[0] = Item::default();
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(d(&mut g).team[0].info.is_confused());
+
+        let mut g = setup();
+        lay(&mut g, id::SLUMBER, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(d(&mut g).team[0].info.is_asleep());
+
+        let mut g = setup();
+        lay(&mut g, id::SLOW, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(d(&mut g).team[0].info.speed_down.iter().any(|&c| c > 0));
+
+        let mut g = setup();
+        d(&mut g).items.held[0] = Item::new(PECHA_SCARF, 1);
+        lay(&mut g, id::POISON, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_ne!(d(&mut g).team[0].info.status.burn_class, status::POISON);
+        d(&mut g).items.held[0] = Item::default();
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_eq!(d(&mut g).team[0].info.status.burn_class, status::POISON);
+
+        // EXPLOSION breaks walls, hurts nearby monsters, and is consumed; SUMMON & POKEMON consume.
+        let mut g = setup();
+        d(&mut g).floor.tile_mut(4, 5).unwrap().terrain = 0;
+        lay(&mut g, id::EXPLOSION, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_eq!(d(&mut g).team[0].info.hp, 60);
+        assert_eq!(
+            d(&mut g).floor.tile(4, 5).unwrap().terrain & TERRAIN_TYPE_MASK,
+            TERRAIN_FLOOR
+        );
+        assert!(d(&mut g).traps().is_empty());
+
+        let mut g = setup();
+        d(&mut g).wild.clear();
+        lay(&mut g, id::SUMMON, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(!d(&mut g).wild.is_empty());
+        assert!(d(&mut g).traps().is_empty());
+
+        let mut g = setup();
+        d(&mut g).wild.clear();
+        d(&mut g).items.spawn_on((6, 5), Item::new(0x37, 1), false);
+        lay(&mut g, id::POKEMON, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_eq!(d(&mut g).wild.len(), 1);
+        assert_eq!(d(&mut g).wild[0].pos, (6, 5));
+        assert_eq!(d(&mut g).items.floor.iter().flatten().count(), 0);
+        assert!(d(&mut g).traps().is_empty());
+
+        // PITFALL queues next floor and consumes trap; WARP & GUST move leader.
+        let mut g = setup();
+        lay(&mut g, id::PITFALL, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert!(d(&mut g).stairs_pending());
+        assert!(d(&mut g).traps().is_empty());
+
+        let mut g = setup();
+        lay(&mut g, id::GUST, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_ne!(d(&mut g).team[0].pos, (5, 5));
+
+        let mut g = setup();
+        lay(&mut g, id::WARP, (5, 5), by::WILD, true);
+        d(&mut g).step_on_trap(Slot::Team(0));
+        assert_ne!(d(&mut g).team[0].pos, (5, 5));
+
+        // Per-floor trap weights override default weights.
+        let tables = TrapTables {
+            weights: vec![10_000; TRAP_IDS],
+            floor_weights: vec![vec![], {
+                let mut w = vec![0; TRAP_IDS];
+                w[id::WARP as usize] = 10_000;
+                w
+            }],
+            ..TrapTables::default()
+        };
+        assert_eq!(tables.weights_for_floor(1), tables.weights.as_slice());
+        assert_eq!(tables.weights_for_floor(2)[id::WARP as usize], 10_000);
     }
 }

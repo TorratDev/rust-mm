@@ -86,18 +86,25 @@ impl Item {
 /// Held item ids the sim tests (`docs/re/items.md`, P4; the ids are blue-verified, the names are
 /// Red's by numeric match).
 pub const MOBILE_SCARF: u8 = 0x09;
+pub const HEAL_RIBBON: u8 = 0x0A;
 pub const TWIST_BAND: u8 = 0x0B;
 pub const SCOPE_LENS: u8 = 0x0C;
 pub const PATSY_BAND: u8 = 0x0D;
-pub const INSOMNISCOPE: u8 = 0x15;
-pub const GOGGLE_SPECS: u8 = 0x1A;
+pub const NOSTICK_CAP: u8 = 0x0E;
+pub const PERSIM_BAND: u8 = 0x12;
 pub const POWER_BAND: u8 = 0x13;
+pub const PECHA_SCARF: u8 = 0x14;
+pub const INSOMNISCOPE: u8 = 0x15;
+pub const WARP_SCARF: u8 = 0x16;
+pub const TIGHT_BELT: u8 = 0x17;
+pub const GOGGLE_SPECS: u8 = 0x1A;
+pub const DIET_RIBBON: u8 = 0x1B;
 pub const DEF_SCARF: u8 = 0x1E;
+pub const STAMINA_BAND: u8 = 0x1F;
 pub const SPECIAL_BAND: u8 = 0x21;
 pub const ZINC_BAND: u8 = 0x22;
 pub const DETECT_BAND: u8 = 0x23;
 pub const MUNCH_BELT: u8 = 0x2B;
-pub const DIET_RIBBON: u8 = 0x1B;
 
 /// Why a held-item action did nothing: `give`, `take`, `set_marker` and `unset_marker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +201,9 @@ pub struct ItemTables {
     /// The sell price by id (item record `+8`): what the shop pays for an own item. Empty: 0.
     #[serde(default)]
     pub sell_prices: Vec<u32>,
+    /// Optional per-floor picker rows indexed by `floor_number - 1`. Falls back to `rows`.
+    #[serde(default)]
+    pub floor_rows: Vec<Vec<PickerRow>>,
 }
 
 impl Default for ItemTables {
@@ -218,7 +228,18 @@ impl ItemTables {
             use_params: UseParams::new(),
             buy_prices: Vec::new(),
             sell_prices: Vec::new(),
+            floor_rows: Vec::new(),
         }
+    }
+
+    /// Returns the picker rows for 1-based `floor_number`, falling back to `rows`.
+    #[must_use]
+    pub fn rows_for_floor(&self, floor_number: u32) -> &[PickerRow] {
+        let idx = usize::try_from(floor_number.saturating_sub(1)).unwrap_or(0);
+        self.floor_rows
+            .get(idx)
+            .filter(|r| !r.is_empty())
+            .map_or(&self.rows, Vec::as_slice)
     }
 
     /// `020082FC`: the category of item `id`. An id past the table reads 0, except that Poké
@@ -255,8 +276,17 @@ impl ItemTables {
 /// category (`020082FC`) is the winner; no such item gives [`POKE`]. Both tests are
 /// `roll <= weight` (the weights are cumulative).
 pub fn pick_floor_item(tables: &ItemTables, row: usize, rng: &mut DungeonRng) -> u8 {
+    pick_floor_item_rows(tables, &tables.rows, row, rng)
+}
+
+fn pick_floor_item_rows(
+    tables: &ItemTables,
+    rows: &[PickerRow],
+    row: usize,
+    rng: &mut DungeonRng,
+) -> u8 {
     let roll = rng.int(PICKER_ROLL);
-    let Some(r) = tables.rows.get(row) else {
+    let Some(r) = rows.get(row) else {
         return POKE;
     };
     let Some(category) = r
@@ -934,11 +964,22 @@ const SPAWN_ITEM: u16 = 0x2;
 /// draws still happen).
 // shortcut: `0200747C` also reads `0200813C` and `02008154`, which are not read: every id but
 // 0, Poké and `0x77` to `0x7A` counts as stock.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_floor_items(
     floor: &Floor,
     tables: &ItemTables,
     rng: &mut DungeonRng,
 ) -> ItemState {
+    spawn_floor_items_for_floor(floor, tables, 1, rng)
+}
+
+pub(crate) fn spawn_floor_items_for_floor(
+    floor: &Floor,
+    tables: &ItemTables,
+    floor_number: u32,
+    rng: &mut DungeonRng,
+) -> ItemState {
+    let rows = tables.rows_for_floor(floor_number);
     let mut state = ItemState::new(Bag::default(), tables.clone());
     let (w, h) = (floor::WIDTH as i32, floor::HEIGHT as i32);
     let x0 = rng.int(w);
@@ -965,7 +1006,7 @@ pub(crate) fn spawn_floor_items(
             } else {
                 0
             };
-            let id = pick_floor_item(tables, row, rng);
+            let id = pick_floor_item_rows(tables, rows, row, rng);
             let mut item = new_floor_item(tables, id, rng);
             if shop && !matches!(id, 0 | POKE | 0x77..=0x7A) {
                 item.flags |= FLAG_SHOP;
