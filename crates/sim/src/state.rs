@@ -146,6 +146,9 @@ pub(crate) fn wild_monster(species: u16, level: u8, pos: (i16, i16)) -> Monster 
             regen_speed: 0,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         },
     }
 }
@@ -229,6 +232,15 @@ pub struct EntityInfo {
     /// The statuses of the first dungeon (`+0x99` to `+0xC5`, see [`crate::status`]).
     #[serde(default)]
     pub status: Status,
+    /// `+0x87`: enabled IQ skills bitmask (`021805B0`, `docs/re/ai.md`).
+    #[serde(default)]
+    pub iq_skills: u32,
+    /// `+0xB0`: slot index (0 to 3) used by the bide/charge block (`docs/re/ai.md`).
+    #[serde(default)]
+    pub bide_move_slot: u8,
+    /// `+0xD2`: Ghost exposed flag (`0x600` AI target check, `docs/re/ai.md`).
+    #[serde(default)]
+    pub exposed: bool,
 }
 
 /// One move slot of a monster: the six bytes at `info + 0xF4 + 6 * slot` (`docs/re/combat.md`,
@@ -251,6 +263,14 @@ pub struct MoveSlot {
 impl MoveSlot {
     /// Bit 0 of [`flags`](Self::flags): the slot holds a move.
     pub const HOLDS_MOVE: u8 = 1;
+    /// Bit 1 of [`flags`](Self::flags): the slot is linked to the previous slot.
+    pub const LINKED: u8 = 0x02;
+    /// Bit 4 of [`flags`](Self::flags): the last move used (Encore check).
+    pub const LAST_USED: u8 = 0x10;
+    /// Bit 5 of [`flags`](Self::flags): the move is disabled (`02159D8C`).
+    pub const DISABLED: u8 = 0x20;
+    /// Bit 0 of [`flags2`](Self::flags2): the move is sealed (`02159E58`).
+    pub const SEALED: u8 = 0x01;
     /// Bit 3 of [`flags2`](Self::flags2): the move was used and its PP is still to be taken.
     pub const USE_MARK: u8 = 0x08;
 
@@ -280,6 +300,12 @@ impl EntityInfo {
     #[must_use]
     pub fn has_ability(&self, id: u8) -> bool {
         self.abilities.contains(&id)
+    }
+
+    /// Whether IQ skill bit `bit` is enabled in [`Self::iq_skills`] (`021805B0`).
+    #[must_use]
+    pub(crate) const fn has_iq_skill(&self, bit: u8) -> bool {
+        bit < 32 && (self.iq_skills & (1u32 << bit)) != 0
     }
 }
 
@@ -1785,6 +1811,9 @@ mod tests {
             regen_speed: 0,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         }
     }
 

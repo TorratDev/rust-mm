@@ -101,6 +101,7 @@ impl Tables {
             accuracy_stage: neutral,
             evasion_stage: neutral,
             regular_attack_weight: [9, 7, 5, 3, 1],
+            bide_moves: [(0, 0); rescue_data::combat::BIDE_MOVE_COUNT],
         };
         let mv = |id: u16| Move {
             id,
@@ -404,6 +405,9 @@ mod tests {
                 regen_speed: 0,
                 exp: 0,
                 exp_gained: 0,
+                iq_skills: 0,
+                bide_move_slot: 0,
+                exposed: false,
             },
         }
     }

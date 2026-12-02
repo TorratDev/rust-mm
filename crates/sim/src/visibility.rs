@@ -202,6 +202,9 @@ mod tests {
             regen_speed: 200,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         };
         let leader = Monster {
             pos,

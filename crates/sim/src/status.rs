@@ -504,6 +504,9 @@ mod tests {
             abilities: [0, 0],
             moves: [MoveSlot::default(); 4],
             status: Status::default(),
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         }
     }
 

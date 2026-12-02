@@ -300,6 +300,9 @@ mod tests {
                 regen_speed: 0,
                 exp: 0,
                 exp_gained: 0,
+                iq_skills: 0,
+                bide_move_slot: 0,
+                exposed: false,
             },
         };
         let mut g = GameState::in_dungeon(seed, floor, vec![leader], 0)

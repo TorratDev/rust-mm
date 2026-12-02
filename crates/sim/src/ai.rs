@@ -15,12 +15,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rescue_data::combat::CombatTables;
+use rescue_data::moves::Move;
 use serde::{Deserialize, Serialize};
 
 use crate::combat::{CombatData, REGULAR_ATTACK, REGULAR_ATTACK_ARG8};
 use crate::floor::{self, NO_ROOM};
 use crate::move_effects::{self, Effect};
-use crate::state::{DIRECTIONS, Dungeon, MoveSlot, StateError, WILD_SLOTS};
+use crate::state::{DIRECTIONS, Dungeon, EntityInfo, Monster, MoveSlot, StateError, WILD_SLOTS};
 use crate::status;
 use crate::targeting::Slot;
 use crate::turn::acts;
@@ -43,11 +45,19 @@ const TEAM_PICK_TOTAL: i32 = 65;
 const REGULAR_ENTRY: usize = 4;
 /// Bit 2 of a move slot's flag byte: the slot is enabled for the AI (`+0xF4 + 6 * slot`).
 const SLOT_AI_ENABLED: u8 = 0x04;
-/// The area nibble classes of a move's AI targeting field the sim reads as the adjacent foes
-/// (`02192728`: `0x00`, `0x10` and `0x20`, and `0x40`, Growl's: the foe one or two tiles ahead).
-// shortcut: area `0x40` is read for the adjacent foes only; a foe two tiles ahead is not a target
-// (#507: the partner's Growl at a foe next to it).
-const ADJACENT_AREAS: [u16; 4] = [0x00, 0x10, 0x20, 0x40];
+/// Ghost type id (`0x0E`) for the `0x600` unexposed-Ghost AI target condition (`02192274`).
+const GHOST_TYPE: u8 = 0x0E;
+/// Struggle / regular-attack id checked by `02159D8C` (`0x163`) and `02159E58` (`0x160`).
+const MOVE_REGULAR_ID: u16 = 0x163;
+
+/// IQ skill bit numbers (`021805B0`, `docs/re/ai.md`, "Move and target selection").
+pub const IQ_COURSE_CHECKER: u8 = 3;
+pub const IQ_PP_CHECKER: u8 = 6;
+pub const IQ_STATUS_CHECKER: u8 = 8;
+pub const IQ_EFFICIENCY_EXPERT: u8 = 9;
+pub const IQ_WEAK_TARGET_PICKER: u8 = 10;
+pub const IQ_WEAK_TYPE_PICKER: u8 = 11;
+pub const IQ_EXCLUSIVE_MOVE_USER: u8 = 23;
 
 /// `gFaceDirectionIncrements`, the order `DecideMovement` tries directions in: ahead, then 45
 /// degrees one way and the other (the loop stops at index 2 without a run-away or turn-around
@@ -712,32 +722,28 @@ impl Dungeon {
         skip
     }
 
-    /// `ChooseAIMove` (`02192D24`) for wild monster `i`, then the action it picks. Returns whether
+    /// `ChooseAIMove` (`02192D24`) for monster `me`, then the action it picks. Returns whether
     /// the monster attacked (the end-of-turn follows) or not (it moves: `AIMovement`).
     ///
-    /// The flow, in the game's order: the move slots are counted (`n` enabled, and the PP sum);
-    /// with no PP at all the regular attack's target is searched and used, with no weighted pick.
-    /// Otherwise each usable enabled move weighs its AI weight (`0200B428`), the regular attack
-    /// weighs `table[n]` (`regular_attack_weight`), and `DungeonRandInt(total)` (`02193260`)
-    /// picks; then the regular attack's target is searched (`02191F84`, one draw when a foe is
-    /// adjacent); then the entry the roll lands on (the first with `cumulative >= roll`) is used:
-    /// a move needs a target (`02192728`, one draw), and a move with none falls back to the
-    /// regular attack when it has one.
+    /// The flow, in the game's order:
+    /// 1. Bide/charge forced move (`+0xAE`, `+0xB0`, `0215A2C0`), using the linked chain head.
+    /// 2. With 0 total PP across held moves, search Struggle (`0x160`) via `02192728`.
+    /// 3. Otherwise apply PP Checker (bit 6), move usability (`02159E58`/`02159D8C`), Weak-Type
+    ///    Picker (bit 11), and Exclusive Move-User (bit 23), then roll `DungeonRandInt(total)`,
+    ///    search the regular attack (`02191F84`) unless Exclusive Move-User is set, search the
+    ///    rolled move (`02192728`), and fall back to the regular attack if the move had no target.
     // The gates before the move choice (`02181530`, the confusion roll) run in `wild_turn_with`.
-    // shortcut: the bide block (`+0xAE`) reads a status the sim keeps no field for, so it passes.
-    // No IQ skill is set (PP Checker, Weak-Type Picker, Exclusive
-    // Move-User), as the sim derives none from the monster's IQ (`+0x87`).
-    // shortcut: a move is usable (`02159E58`) when it has PP; its other tests are not read.
-    // shortcut: a move's target search (`02192728`) is modelled for the adjacent areas of its AI
-    // field (`0x00`, `0x10`, `0x20`), every foe weighing 1 (`021921B0`'s type weights are not
-    // read), and for moves `move_effects` models. A move with another area, a non-zero condition
-    // nibble (`02192274`, which can draw) or no modelled effect finds no target, so the monster
-    // falls back to the regular attack. The game's eligibility filters beyond adjacency
-    // (`02192508`) are read as passing.
+    // shortcut: only moves with a modelled `move_effects::effect_of` return a target in
+    // `search_move_target` so unmodelled moves still fall back to the regular attack.
     fn choose_ai_move(&mut self, me: Slot, data: &CombatData<'_>) -> bool {
-        let Some(slots) = self.ai_info(me).map(|info| info.moves) else {
+        let Some(info) = self.ai_info(me).cloned() else {
             return false;
         };
+        if let Some(head_slot) = bide_forced_slot(&info, data.tables) {
+            let dir = usize::from(info.direction) & 7;
+            return self.use_move_slot(me, head_slot, dir, data);
+        }
+        let slots = info.moves;
         let enabled = slots
             .iter()
             .filter(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags & SLOT_AI_ENABLED != 0)
@@ -749,42 +755,105 @@ impl Dungeon {
             .sum();
         if pp_sum == 0 {
             // `InitPokemonMove(0x160)` then `02192728`, action 0x17: Struggle, no weighted pick.
-            // The target search is `02192728`'s, so it draws the candidate pick.
-            let dirs = self.adjacent_foe_directions(me);
-            return match self.pick_direction(&dirs) {
+            let dir = match data.moves.get(usize::from(move_effects::STRUGGLE)) {
+                Some(mv) => self.search_move_target(me, mv, data).map(|(d, _)| d),
+                None => {
+                    let dirs = self.adjacent_foe_directions(me);
+                    self.pick_direction(&dirs)
+                }
+            };
+            return match dir {
                 Some(dir) => self.use_struggle(me, dir, data),
                 None => false,
             };
         }
-        // The weights: slots 0 to 3 by `GetMoveAIWeight`, then the regular attack.
+
+        let pp_checker = info.has_iq_skill(IQ_PP_CHECKER);
+        let weak_type_picker = info.has_iq_skill(IQ_WEAK_TYPE_PICKER);
+        let exclusive_user = info.has_iq_skill(IQ_EXCLUSIVE_MOVE_USER);
+        let can_use_link = can_use_link_flags(&info);
+
+        // The weights: slots 0 to 3 by `GetMoveAIWeight` (or `02192728` under Weak-Type Picker),
+        // then the regular attack.
         let mut weights = [0i32; 5];
-        for (w, slot) in weights.iter_mut().zip(slots.iter()) {
-            let usable = slot.flags & MoveSlot::HOLDS_MOVE != 0
-                && slot.flags & SLOT_AI_ENABLED != 0
-                && slot.pp > 0;
-            if usable {
-                *w = data
+        let mut eligible = [false; 5];
+        let mut total = 0i32;
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.flags & MoveSlot::HOLDS_MOVE == 0
+                || !can_use_link[idx]
+                || !move_slot_usable(&info, idx, pp_checker, data.moves)
+                || slot.flags & SLOT_AI_ENABLED == 0
+            {
+                continue;
+            }
+            if info.status.enraged == 0xB {
+                if slot.id == 0x80 {
+                    continue;
+                }
+                let mv_type = data.moves.get(usize::from(slot.id)).map_or(0, |mv| mv.kind);
+                weights[idx] = if mv_type == 5 {
+                    data.moves
+                        .get(usize::from(slot.id))
+                        .map_or(0, |mv| i32::from(mv.ai_weight))
+                } else {
+                    1
+                };
+                eligible[idx] = true;
+            } else if weak_type_picker {
+                if let Some((_, max_w)) = self.move_target_search(me, idx, data) {
+                    weights[idx] = max_w;
+                    eligible[idx] = true;
+                }
+            } else {
+                weights[idx] = data
                     .moves
                     .get(usize::from(slot.id))
                     .map_or(0, |mv| i32::from(mv.ai_weight));
+                eligible[idx] = true;
+            }
+            total += weights[idx];
+        }
+        if !exclusive_user && info.status.enraged != 0xB {
+            eligible[REGULAR_ENTRY] = true;
+            weights[REGULAR_ENTRY] = if weak_type_picker {
+                2
+            } else {
+                data.tables
+                    .regular_attack_weight
+                    .get(enabled)
+                    .map_or(0, |&w| i32::from(w))
+            };
+            total += weights[REGULAR_ENTRY];
+        }
+        if weak_type_picker {
+            let max_w = (0..5)
+                .filter(|&i| eligible[i])
+                .map(|i| weights[i])
+                .max()
+                .unwrap_or(0);
+            total = 0;
+            for i in 0..5 {
+                if !eligible[i] || weights[i] != max_w {
+                    weights[i] = 0;
+                } else {
+                    total += weights[i];
+                }
             }
         }
-        weights[REGULAR_ENTRY] = data
-            .tables
-            .regular_attack_weight
-            .get(enabled)
-            .map_or(0, |&w| i32::from(w));
-        let total: i32 = weights.iter().sum();
         if total <= 0 {
             return false;
         }
         let roll = self.rng.int(total);
-        // `02191F84`: the regular attack's target, searched whatever the roll picks. A wild
-        // monster's IQ set has no multi-target mode, so it takes the first adjacent foe, no draw.
-        let regular = self.regular_attack_direction(me);
+        // `02191F84`: the regular attack's target, searched whatever the roll picks (skipped when
+        // Exclusive Move-User is active).
+        let regular = if exclusive_user {
+            None
+        } else {
+            self.regular_attack_direction(me, data)
+        };
         let mut cumulative = 0;
         for (entry, &w) in weights.iter().enumerate() {
-            if w == 0 {
+            if !eligible[entry] || w == 0 {
                 continue;
             }
             cumulative += w;
@@ -802,26 +871,38 @@ impl Dungeon {
         regular.is_some_and(|dir| self.use_regular_attack(me, dir, data))
     }
 
-    /// The info of the monster at `me` (`Dungeon::info_of` is private to `combat`).
-    fn ai_info(&self, me: Slot) -> Option<&crate::state::EntityInfo> {
-        match me {
-            Slot::Team(i) => self.team.get(i).map(|m| &m.info),
-            Slot::Wild(i) => self.wild.get(i).map(|m| &m.info),
+    /// The monster entity at `slot`.
+    fn ai_monster(&self, slot: Slot) -> Option<&Monster> {
+        match slot {
+            Slot::Team(i) => self.team.get(i),
+            Slot::Wild(i) => self.wild.get(i),
         }
     }
 
+    /// The info of the monster at `me` (`Dungeon::info_of` is private to `combat`).
+    fn ai_info(&self, me: Slot) -> Option<&EntityInfo> {
+        self.ai_monster(me).map(|m| &m.info)
+    }
+
     /// [`ai_info`](Self::ai_info), mutably.
-    fn ai_info_mut(&mut self, me: Slot) -> Option<&mut crate::state::EntityInfo> {
+    fn ai_info_mut(&mut self, me: Slot) -> Option<&mut EntityInfo> {
         match me {
             Slot::Team(i) => self.team.get_mut(i).map(|m| &mut m.info),
             Slot::Wild(i) => self.wild.get_mut(i).map(|m| &mut m.info),
         }
     }
 
-    /// The directions (indices into [`DIRECTIONS`]) of the adjacent foes monster `i` can hit with
-    /// a regular attack: the team members one tile away with no wall corner between (the
-    /// `02180FFC` test), scanned from the facing byte `+0x44` round the 8 neighbours
-    /// (`02191F84`; `02192728` uses the same set).
+    /// Whether `user` and `target` are foes (`02180994` relation 1): opposite sides.
+    fn are_foes(&self, user: Slot, target: Slot) -> bool {
+        matches!(
+            (user, target),
+            (Slot::Team(_), Slot::Wild(_)) | (Slot::Wild(_), Slot::Team(_))
+        )
+    }
+
+    /// The directions (indices into [`DIRECTIONS`]) of the adjacent foes monster `me` can hit
+    /// with a regular attack: foes one tile away with no wall corner between (the `02180FFC` test),
+    /// scanned from the facing byte `+0x44` round the 8 neighbours (`02191F84`).
     fn adjacent_foe_directions(&self, me: Slot) -> Vec<usize> {
         let (pos, facing, foes) = match me {
             Slot::Wild(i) => (self.wild[i].pos, self.wild[i].info.direction, &self.team),
@@ -840,7 +921,7 @@ impl Dungeon {
     }
 
     /// The weighted target pick among `dirs`, every foe weighing 1: one `DungeonRandInt(count)`
-    /// (`0219D058` at `02192CC0`), the first candidate whose running sum passes the roll.
+    /// (`0219D058` at `02192CC0`).
     fn pick_direction(&mut self, dirs: &[usize]) -> Option<usize> {
         if dirs.is_empty() {
             return None;
@@ -849,30 +930,387 @@ impl Dungeon {
         dirs.get(usize::try_from(roll).unwrap_or(0)).copied()
     }
 
-    /// `02191F84`: the regular attack's direction. A wild monster's IQ set (`021804CC`: skills 8,
-    /// 6, 2, 18, 22) has no multi-target mode (9, 10), so the scan takes the first adjacent foe
-    /// and draws nothing (#73 P2.4).
-    fn regular_attack_direction(&self, me: Slot) -> Option<usize> {
-        self.adjacent_foe_directions(me).first().copied()
+    /// `02191F84`: the regular attack's direction. Without multi-target IQ modes (bits 9, 10),
+    /// takes the first adjacent foe from `facing` with no draw. With Efficiency Expert (bit 9)
+    /// or Weak-Target Picker (bit 10), weights candidates by `021921B0`, filters to max weight,
+    /// and draws `DungeonRandInt`. With Status Checker (bit 8), skips frozen (`+0xA0 == 1`) foes.
+    fn regular_attack_direction(&mut self, me: Slot, data: &CombatData<'_>) -> Option<usize> {
+        let info = self.ai_info(me)?;
+        let multi =
+            info.has_iq_skill(IQ_EFFICIENCY_EXPERT) || info.has_iq_skill(IQ_WEAK_TARGET_PICKER);
+        let status_checker = info.has_iq_skill(IQ_STATUS_CHECKER);
+        let pos = self.ai_monster(me)?.pos;
+        let facing = usize::from(info.direction);
+        let mut dirs = [0usize; 8];
+        let mut weights = [0i32; 8];
+        let mut count = 0usize;
+        for k in 0..DIRECTIONS.len() {
+            let d = (facing + k) % DIRECTIONS.len();
+            let (dx, dy) = DIRECTIONS[d].delta();
+            let at = (pos.0 + dx as i16, pos.1 + dy as i16);
+            if !self.corner_open(i32::from(pos.0), i32::from(pos.1), dx, dy) {
+                continue;
+            }
+            let target = match me {
+                Slot::Wild(_) => self
+                    .team
+                    .iter()
+                    .position(|m| m.pos == at && m.info.hp > 0)
+                    .map(Slot::Team),
+                Slot::Team(_) => self
+                    .wild
+                    .iter()
+                    .position(|m| m.pos == at && m.info.hp > 0)
+                    .map(Slot::Wild),
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            if status_checker && self.ai_info(target).is_some_and(|ti| ti.status.frozen == 1) {
+                continue;
+            }
+            if !multi {
+                return Some(d);
+            }
+            dirs[count] = d;
+            weights[count] = self.ai_target_weight(me, 0, target, 0, data);
+            count += 1;
+        }
+        pick_max_weighted(&mut self.rng, &dirs[..count], &mut weights[..count]).map(|(d, _)| d)
     }
 
-    /// `02192728` for the move in slot `slot` of monster `i`: the direction of the foe it would
-    /// use the move on, with the target pick drawn, or `None` when the move has no target.
+    /// `02192274` (`IsAITargetEligible`): checks target class (`ai & 0x0F`) and condition nibble
+    /// (`ai & 0xF00`). `0x100` draws `DungeonRandInt(100) < accuracy[2]` regardless of IQ; `0x200`
+    /// through `0x600` require Status Checker (bit 8).
+    fn is_ai_target_eligible(
+        &mut self,
+        ai: u16,
+        user: Slot,
+        target: Slot,
+        mv: &Move,
+        status_checker: bool,
+    ) -> bool {
+        let class_ok = match ai & 0x0F {
+            0 => self.are_foes(user, target),
+            1 => !self.are_foes(user, target),
+            2 => true,
+            3 | 4 => true,
+            5 => user != target,
+            6 => user != target && !self.are_foes(user, target),
+            _ => false,
+        };
+        if !class_ok {
+            return false;
+        }
+        let cond = ai & 0x0F00;
+        if !status_checker {
+            if cond == 0x100 {
+                return self.rng.int(100) < i32::from(mv.accuracy[2]);
+            }
+            return true;
+        }
+        let Some(t_info) = self.ai_info(target) else {
+            return false;
+        };
+        match cond {
+            0x100 => self.rng.int(100) < i32::from(mv.accuracy[2]),
+            0x200 => i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4,
+            0x300 => has_negative_status(t_info),
+            0x400 => is_ai_sleeping(t_info),
+            0x500 => {
+                has_negative_status(t_info) || i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4
+            }
+            0x600 => {
+                (t_info.types[0] == GHOST_TYPE || t_info.types[1] == GHOST_TYPE) && !t_info.exposed
+            }
+            _ => true,
+        }
+    }
+
+    /// `021921B0` and `WeightWeakTypePicker` (`0217CB3C`): target priority weight.
+    fn ai_target_weight(
+        &self,
+        user: Slot,
+        ai: u16,
+        target: Slot,
+        move_type: u8,
+        data: &CombatData<'_>,
+    ) -> i32 {
+        let Some(u_info) = self.ai_info(user) else {
+            return 1;
+        };
+        let Some(t_info) = self.ai_info(target) else {
+            return 1;
+        };
+        if !t_info.not_team_member || (ai & 0x0F) != 0 {
+            return 1;
+        }
+        if u_info.has_iq_skill(IQ_EFFICIENCY_EXPERT) {
+            return 1;
+        }
+        if u_info.has_iq_skill(IQ_WEAK_TARGET_PICKER) {
+            let w = (500 - i32::from(t_info.hp)) & 0xFF;
+            return if w == 0 { 1 } else { w };
+        }
+        if u_info.has_iq_skill(IQ_WEAK_TYPE_PICKER) {
+            let picker = self.weight_weak_type_picker(u_info, t_info, move_type, data.tables);
+            return (picker + 1) & 0xFF;
+        }
+        1
+    }
+
+    /// `WeightWeakTypePicker` (`0217CB3C`): returns 2..=5 for a move of `move_type` against
+    /// `target`.
+    fn weight_weak_type_picker(
+        &self,
+        user: &EntityInfo,
+        target: &EntityInfo,
+        move_type: u8,
+        tables: &CombatTables,
+    ) -> i32 {
+        const CHART_MULT: [i32; 4] = [0, 1, 2, 4];
+        let mut weight = 1i32;
+        let ghost_block = move_type == 1 || move_type == 7;
+        for t in target.types {
+            let cell = if ghost_block && t == GHOST_TYPE && !target.exposed {
+                0
+            } else {
+                tables
+                    .type_chart
+                    .get(usize::from(move_type))
+                    .and_then(|row| row.get(usize::from(t)))
+                    .copied()
+                    .unwrap_or(2)
+                    .clamp(0, 3) as usize
+            };
+            weight = (weight * CHART_MULT[cell]) / 2;
+            if weight == 0 {
+                return 2;
+            }
+        }
+        if user.types.contains(&move_type) {
+            weight <<= 1;
+        }
+        if self.mud_sport > 0 && move_type == 5 {
+            return 2;
+        }
+        if self.water_sport > 0 && move_type == 2 {
+            return 2;
+        }
+        if move_type == 5 && user.status.enraged == 0xB {
+            weight <<= 1;
+        }
+        weight.min(3) + 2
+    }
+
+    /// `02191E70`: whether `target` is reachable along `dir` within `max_range` tiles (checking
+    /// walls and blocking monsters when `IQ_COURSE_CHECKER` bit 3 is enabled).
+    fn ai_line_clear(
+        &self,
+        user_pos: (i16, i16),
+        target: Slot,
+        target_pos: (i16, i16),
+        dir: usize,
+        max_range: i32,
+        course_checker: bool,
+    ) -> bool {
+        let dist = chebyshev(user_pos, target_pos).min(max_range);
+        if !course_checker {
+            return dist <= max_range;
+        }
+        let (dx, dy) = DIRECTIONS[dir].delta();
+        let (mut x, mut y) = (i32::from(user_pos.0), i32::from(user_pos.1));
+        for _ in 0..=dist {
+            x += dx;
+            y += dy;
+            let Some(tile) = self.floor.tile(x, y) else {
+                return false;
+            };
+            if tile.terrain & floor::TERRAIN_TYPE_MASK == 0 {
+                return false;
+            }
+            let at = (x as i16, y as i16);
+            if let Some(m) = self.monster_slot_at(at) {
+                return m == target;
+            }
+        }
+        false
+    }
+
+    /// Alive monster slot at `pos`, if any.
+    fn monster_slot_at(&self, pos: (i16, i16)) -> Option<Slot> {
+        if let Some(i) = self.team.iter().position(|m| m.pos == pos && m.info.hp > 0) {
+            return Some(Slot::Team(i));
+        }
+        self.wild
+            .iter()
+            .position(|m| m.pos == pos && m.info.hp > 0)
+            .map(Slot::Wild)
+    }
+
+    /// `02192728` for `mv`: searches targets according to `mv.targeting[1]`, filters to max
+    /// weight, draws `DungeonRandInt`, and returns `(chosen_dir, max_weight)`.
+    fn search_move_target(
+        &mut self,
+        me: Slot,
+        mv: &Move,
+        data: &CombatData<'_>,
+    ) -> Option<(usize, i32)> {
+        let ai = mv.targeting[1];
+        let area = ai & 0xF0;
+        let user = self.ai_monster(me)?;
+        let user_pos = user.pos;
+        let user_dir = usize::from(user.info.direction) & 7;
+        let status_checker = user.info.has_iq_skill(IQ_STATUS_CHECKER);
+        let course_checker = user.info.has_iq_skill(IQ_COURSE_CHECKER);
+
+        let mut seen_dir = [false; 8];
+        let mut dirs = [0usize; 8];
+        let mut weights = [0i32; 8];
+        let mut count = 0usize;
+
+        let mut try_candidate = |this: &mut Self, dir: usize, target: Slot| -> bool {
+            let d = dir & 7;
+            if seen_dir[d] {
+                return false;
+            }
+            if this.is_ai_target_eligible(ai, me, target, mv, status_checker) {
+                seen_dir[d] = true;
+                dirs[count] = d;
+                weights[count] = this.ai_target_weight(me, ai, target, mv.kind, data);
+                count += 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        match area {
+            0x00 | 0x10 | 0x20 => {
+                let check_corner = area == 0x00;
+                for (d, dir) in DIRECTIONS.iter().enumerate() {
+                    let (dx, dy) = dir.delta();
+                    if check_corner
+                        && !self.corner_open(i32::from(user_pos.0), i32::from(user_pos.1), dx, dy)
+                    {
+                        continue;
+                    }
+                    let at = (user_pos.0 + dx as i16, user_pos.1 + dy as i16);
+                    if let Some(target) = self.monster_slot_at(at) {
+                        try_candidate(self, d, target);
+                    }
+                }
+            }
+            0x30 => {
+                let all: Vec<Slot> = self
+                    .all_alive_slots()
+                    .into_iter()
+                    .filter(|&s| {
+                        self.ai_monster(s)
+                            .is_some_and(|m| self.in_view(user_pos, m.pos))
+                    })
+                    .collect();
+                for target in all {
+                    try_candidate(self, user_dir, target);
+                }
+            }
+            0x40 => {
+                for (d, dir) in DIRECTIONS.iter().enumerate() {
+                    let (dx, dy) = dir.delta();
+                    if !self.corner_open(i32::from(user_pos.0), i32::from(user_pos.1), dx, dy) {
+                        continue;
+                    }
+                    let at1 = (user_pos.0 + dx as i16, user_pos.1 + dy as i16);
+                    let hit1 = self
+                        .monster_slot_at(at1)
+                        .is_some_and(|t1| try_candidate(self, d, t1));
+                    if !hit1 {
+                        let at2 = (user_pos.0 + (dx * 2) as i16, user_pos.1 + (dy * 2) as i16);
+                        if let Some(t2) = self.monster_slot_at(at2) {
+                            try_candidate(self, d, t2);
+                        }
+                    }
+                }
+            }
+            0x50 | 0x80 => {
+                let max_range = if area == 0x50 { 10 } else { 1 };
+                for target in self.all_alive_slots() {
+                    if target == me {
+                        continue;
+                    }
+                    let Some(t_pos) = self.ai_monster(target).map(|m| m.pos) else {
+                        continue;
+                    };
+                    let Some(d) = line_direction(user_pos, t_pos, max_range) else {
+                        continue;
+                    };
+                    if seen_dir[d] {
+                        continue;
+                    }
+                    if self.in_view(user_pos, t_pos)
+                        && self.is_ai_target_eligible(ai, me, target, mv, status_checker)
+                        && self.ai_line_clear(user_pos, target, t_pos, d, max_range, course_checker)
+                    {
+                        seen_dir[d] = true;
+                        dirs[count] = d;
+                        weights[count] = self.ai_target_weight(me, ai, target, mv.kind, data);
+                        count += 1;
+                    }
+                }
+            }
+            0x60 => {
+                for target in self.all_alive_slots() {
+                    try_candidate(self, user_dir, target);
+                }
+            }
+            0x70 => {
+                try_candidate(self, user_dir, me);
+            }
+            _ => return None,
+        }
+
+        pick_max_weighted(&mut self.rng, &dirs[..count], &mut weights[..count])
+    }
+
+    /// Alive monster slots on the floor, team then wild.
+    fn all_alive_slots(&self) -> Vec<Slot> {
+        let mut out = Vec::with_capacity(self.team.len() + self.wild.len());
+        for (i, m) in self.team.iter().enumerate() {
+            if m.info.hp > 0 {
+                out.push(Slot::Team(i));
+            }
+        }
+        for (i, m) in self.wild.iter().enumerate() {
+            if m.info.hp > 0 {
+                out.push(Slot::Wild(i));
+            }
+        }
+        out
+    }
+
+    /// `02192728` for the move in `slot` of `me`, returning `(chosen_dir, max_weight)` when the
+    /// move is modelled and finds a target.
+    fn move_target_search(
+        &mut self,
+        me: Slot,
+        slot: usize,
+        data: &CombatData<'_>,
+    ) -> Option<(usize, i32)> {
+        let id = self.ai_info(me)?.moves[slot].id;
+        move_effects::effect_of(id)?;
+        let mv = data.moves.get(usize::from(id))?;
+        self.search_move_target(me, mv, data)
+    }
+
+    /// `02192728` for the move in slot `slot` of monster `me`: the direction of the target it
+    /// would use the move on, with the target pick drawn, or `None` when the move has no target.
     fn move_target_direction(
         &mut self,
         me: Slot,
         slot: usize,
         data: &CombatData<'_>,
     ) -> Option<usize> {
-        let id = self.ai_info(me)?.moves[slot].id;
-        let mv = data.moves.get(usize::from(id))?;
-        let ai = mv.targeting[1];
-        if ai & 0x0F00 != 0 || !ADJACENT_AREAS.contains(&(ai & 0xF0)) {
-            return None;
-        }
-        move_effects::effect_of(id)?;
-        let dirs = self.adjacent_foe_directions(me);
-        self.pick_direction(&dirs)
+        self.move_target_search(me, slot, data).map(|(dir, _)| dir)
     }
 
     /// The regular attack by wild monster `i` towards direction index `dir`: the monster turns to
@@ -1253,6 +1691,170 @@ fn direction_towards(from: (i16, i16), to: (i16, i16)) -> u8 {
         .map_or(0, |p| p as u8)
 }
 
+/// Bide/charge forced move check (`0215A2C0` in `02192D24`): when `+0xAE` matches a row in
+/// `tables.bide_moves` for slot `+0xB0`, returns the linked chain's head slot index.
+fn bide_forced_slot(info: &EntityInfo, tables: &CombatTables) -> Option<usize> {
+    if info.status.enraged == 0 {
+        return None;
+    }
+    let idx = usize::from(info.bide_move_slot);
+    let slot = info.moves.get(idx)?;
+    if slot.flags & MoveSlot::HOLDS_MOVE == 0 {
+        return None;
+    }
+    let matched = tables
+        .bide_moves
+        .iter()
+        .take_while(|&&(id, _)| id != 0)
+        .any(|&(id, st)| id == slot.id && st == info.status.enraged);
+    if !matched {
+        return None;
+    }
+    let mut head = idx;
+    while head > 0 && info.moves[head].flags & MoveSlot::LINKED != 0 {
+        head -= 1;
+    }
+    Some(head)
+}
+
+/// PP Checker (`IQ_PP_CHECKER`, bit 6) linked-move pass (`02192D24`): disables any linked
+/// chain of length >= 2 whose minimum PP is below 2.
+fn can_use_link_flags(info: &EntityInfo) -> [bool; 4] {
+    let mut can_use = [true; 4];
+    if !info.has_iq_skill(IQ_PP_CHECKER) {
+        return can_use;
+    }
+    let slots = &info.moves;
+    let mut head = 0usize;
+    let mut min_pp = 99u8;
+    let mut i = 0usize;
+    while i < slots.len() && slots[i].flags & MoveSlot::HOLDS_MOVE != 0 {
+        if i == 0 || slots[i].flags & MoveSlot::LINKED != 0 {
+            min_pp = min_pp.min(slots[i].pp);
+        } else {
+            if head + 1 < i && min_pp < 2 {
+                can_use[head..i].fill(false);
+            }
+            head = i;
+            min_pp = slots[i].pp;
+        }
+        i += 1;
+    }
+    if head + 1 < i && min_pp < 2 {
+        can_use[head..i].fill(false);
+    }
+    can_use
+}
+
+/// `02159E58` / `02159D8C`: whether move slot `idx` (or a move in its linked chain) is usable.
+fn move_slot_usable(info: &EntityInfo, idx: usize, check_pp: bool, moves: &[Move]) -> bool {
+    let Some(head) = info.moves.get(idx) else {
+        return false;
+    };
+    if head.flags & MoveSlot::HOLDS_MOVE == 0
+        || head.flags & MoveSlot::LINKED != 0
+        || head.flags & MoveSlot::DISABLED != 0
+        || head.flags2 & MoveSlot::SEALED != 0
+    {
+        return false;
+    }
+    for k in idx..info.moves.len() {
+        let slot = &info.moves[k];
+        if k > idx && slot.flags & MoveSlot::LINKED == 0 {
+            break;
+        }
+        if slot.id == MOVE_REGULAR_ID {
+            return true;
+        }
+        if slot.flags & MoveSlot::DISABLED != 0 || slot.flags2 & MoveSlot::SEALED != 0 {
+            continue;
+        }
+        if check_pp && slot.pp == 0 {
+            continue;
+        }
+        if info.status.cringe == 5
+            && !moves
+                .get(usize::from(slot.id))
+                .is_some_and(|mv| mv.ignores_taunted)
+        {
+            continue;
+        }
+        if info.status.cringe == 6 && slot.flags & MoveSlot::LAST_USED == 0 {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// `02181904` (`HasNegativeStatus`, `docs/re/ai.md`): whether `info` has a negative status.
+fn has_negative_status(info: &EntityInfo) -> bool {
+    let s = &info.status;
+    matches!(s.sleep, 1 | 3 | 4)
+        || s.burn_class != 0
+        || (s.frozen != 0 && s.frozen != 5)
+        || s.cringe != 0
+        || s.leech_seed != 0
+        || s.sure_shot == status::WHIFFER
+        || info.speed_down.iter().any(|&c| c != 0)
+        || info
+            .moves
+            .iter()
+            .any(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags2 & MoveSlot::SEALED != 0)
+}
+
+/// `021818D0` (`IsSleeping`): `+0x99` in `{1, 3, 5}`.
+fn is_ai_sleeping(info: &EntityInfo) -> bool {
+    matches!(info.status.sleep, 1 | 3 | 5)
+}
+
+/// Direction index from `from` to `to` if they lie on one of the 8 cardinal/diagonal lines
+/// within `max_range` tiles (`02192618`).
+fn line_direction(from: (i16, i16), to: (i16, i16), max_range: i32) -> Option<usize> {
+    let dx = i32::from(to.0) - i32::from(from.0);
+    let dy = i32::from(to.1) - i32::from(from.1);
+    let dist = dx.abs().max(dy.abs());
+    if dist == 0 || dist >= 11 || dist > max_range {
+        return None;
+    }
+    if dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+        return None;
+    }
+    let step = (dx.signum(), dy.signum());
+    DIRECTIONS.iter().position(|d| d.delta() == step)
+}
+
+/// Filters `dirs` / `weights` to the maximum weight and draws `DungeonRandInt(sum)`.
+fn pick_max_weighted(
+    rng: &mut crate::rng::DungeonRng,
+    dirs: &[usize],
+    weights: &mut [i32],
+) -> Option<(usize, i32)> {
+    let max_w = weights.iter().copied().max()?;
+    let mut sum = 0i32;
+    for w in weights.iter_mut() {
+        if *w != max_w {
+            *w = 0;
+        } else {
+            sum += *w;
+        }
+    }
+    if sum <= 0 {
+        return None;
+    }
+    let mut rem = rng.int(sum);
+    for (&dir, &w) in dirs.iter().zip(weights.iter()) {
+        if w == 0 {
+            continue;
+        }
+        rem -= w;
+        if rem < 0 {
+            return Some((dir, max_w));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,6 +1896,9 @@ mod tests {
             regen_speed: 200,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         };
         let mut floor = Floor::new();
         for x in 0..56 {
@@ -2299,11 +2904,19 @@ mod tests {
     fn the_regular_attack_takes_the_first_adjacent_foe_from_the_facing_byte() {
         // The leader on the left (direction 6) and the partner on the right (direction 2).
         let mut g = with_partner((10, 10), (12, 10), &[(11, 10)]);
+        let tables = crate::combat::tests::tables();
+        let data = CombatData {
+            tables: &tables,
+            moves: &[],
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
         let d = g.dungeon_mut().unwrap();
         for (facing, first) in [(0, 2), (2, 2), (3, 6), (4, 6), (6, 6), (7, 2)] {
             d.wild[0].info.direction = facing;
             assert_eq!(
-                d.regular_attack_direction(Slot::Wild(0)),
+                d.regular_attack_direction(Slot::Wild(0), &data),
                 Some(first),
                 "facing {facing}"
             );
@@ -2312,7 +2925,7 @@ mod tests {
         d.team[1].pos = (12, 11);
         d.floor.tile_mut(11, 11).unwrap().terrain = 0;
         d.wild[0].info.direction = 0;
-        assert_eq!(d.regular_attack_direction(Slot::Wild(0)), Some(6));
+        assert_eq!(d.regular_attack_direction(Slot::Wild(0), &data), Some(6));
     }
 
     #[test]
@@ -2717,5 +3330,377 @@ mod tests {
         }
         let (plan, _) = d.decide_movement((10, 5), (12, 6), team_mover());
         assert!(matches!(plan, Plan::Walk(0)));
+    }
+
+    #[test]
+    fn bide_forced_move_uses_linked_head_without_weighted_pick() {
+        let (mut g, moves) = duel(
+            &[
+                (
+                    move_effects::GROWL,
+                    MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+                    10,
+                ),
+                (
+                    move_effects::EMBER,
+                    MoveSlot::HOLDS_MOVE | MoveSlot::LINKED | SLOT_AI_ENABLED,
+                    10,
+                ),
+            ],
+            &[(move_effects::GROWL, 10), (move_effects::EMBER, 20)],
+        );
+        let mut tables = crate::combat::tests::tables();
+        tables.bide_moves[0] = (move_effects::EMBER, 2);
+        let data = CombatData {
+            tables: &tables,
+            moves: &moves,
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let d = g.dungeon_mut().unwrap();
+        d.wild[0].info.direction = 6; // Left towards (10, 10)
+        d.wild[0].info.status.enraged = 2;
+        d.wild[0].info.bide_move_slot = 1; // Linked to slot 0 (head = Growl)
+        assert!(d.choose_ai_move(Slot::Wild(0), &data));
+        d.flush_moves();
+        assert_eq!(d.wild[0].info.moves[0].pp, 9, "linked head Growl used");
+        assert!(d.team[0].info.offensive_stages[0] < 10);
+    }
+
+    #[test]
+    fn move_usability_checks_disabled_sealed_taunt_and_encore() {
+        let (_, mut moves) = duel(&[], &[(move_effects::GROWL, 10), (move_effects::EMBER, 10)]);
+        moves[usize::from(move_effects::EMBER)].ignores_taunted = true;
+
+        let mut info = wild_monster(7, 4, (11, 10)).info;
+        info.moves[0] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::GROWL,
+            pp: 10,
+            ginseng: 0,
+        };
+        info.moves[1] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::EMBER,
+            pp: 10,
+            ginseng: 0,
+        };
+
+        assert!(move_slot_usable(&info, 0, false, &moves));
+        info.moves[0].flags |= MoveSlot::DISABLED;
+        assert!(!move_slot_usable(&info, 0, false, &moves));
+        info.moves[0].flags &= !MoveSlot::DISABLED;
+
+        info.moves[0].flags2 |= MoveSlot::SEALED;
+        assert!(!move_slot_usable(&info, 0, false, &moves));
+        info.moves[0].flags2 &= !MoveSlot::SEALED;
+
+        // Taunt (`cringe == 5`) blocks Growl (`ignores_taunted == false`) and allows Ember.
+        info.status.cringe = 5;
+        assert!(!move_slot_usable(&info, 0, false, &moves));
+        assert!(move_slot_usable(&info, 1, false, &moves));
+
+        // Encore (`cringe == 6`) allows only the `LAST_USED` slot.
+        info.status.cringe = 6;
+        info.moves[1].flags |= MoveSlot::LAST_USED;
+        assert!(!move_slot_usable(&info, 0, false, &moves));
+        assert!(move_slot_usable(&info, 1, false, &moves));
+    }
+
+    #[test]
+    fn pp_checker_disables_low_pp_linked_chain() {
+        let mut info = wild_monster(7, 4, (11, 10)).info;
+        info.iq_skills = 1 << IQ_PP_CHECKER;
+        info.moves[0] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::GROWL,
+            pp: 5,
+            ginseng: 0,
+        };
+        info.moves[1] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | MoveSlot::LINKED | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::EMBER,
+            pp: 1,
+            ginseng: 0,
+        };
+        assert_eq!(can_use_link_flags(&info), [false, false, true, true]);
+        info.moves[1].pp = 2;
+        assert_eq!(can_use_link_flags(&info), [true, true, true, true]);
+    }
+
+    #[test]
+    fn exclusive_move_user_suppresses_regular_attack_and_fallback() {
+        // Move in slot 0 has no target (`0x40` with no foe in range); Exclusive Move-User must
+        // neither include the regular attack weight nor fall back to the regular attack.
+        let (mut g, mut moves) = duel(
+            &[(
+                move_effects::GROWL,
+                MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+                10,
+            )],
+            &[(move_effects::GROWL, 10)],
+        );
+        // Set Growl targeting to self-only? No, put foe out of range (area 0x00, no adjacent foe).
+        // Better: make an adjacent foe, but give slot 0 targeting `0x40` with condition `0x400`
+        // (asleep) + IQ Status Checker so the move finds no target, while regular attack WOULD
+        // hit the adjacent foe if allowed!
+        moves[usize::from(move_effects::GROWL)].targeting[1] = 0x0400;
+        let tables = crate::combat::tests::tables();
+        let data = CombatData {
+            tables: &tables,
+            moves: &moves,
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let d = g.dungeon_mut().unwrap();
+        d.wild[0].info.iq_skills = (1 << IQ_EXCLUSIVE_MOVE_USER) | (1 << IQ_STATUS_CHECKER);
+        let hp_before = d.team[0].info.hp;
+        assert!(!d.choose_ai_move(Slot::Wild(0), &data));
+        assert_eq!(d.team[0].info.hp, hp_before);
+    }
+
+    #[test]
+    fn weak_type_picker_weights_and_filters_to_max() {
+        // Partner (`Slot::Team(1)`) targeting a wild foe (`not_team_member == true`, as
+        // `021921B0` gates on `target+6 != 0`). Ember (type 2) is super effective (cell 3) vs
+        // Grass (type 4), while Bubble (type 3) is neutral (cell 2). Regular attack gets weight 2,
+        // Bubble gets 4, Ember gets 5, so Weak-Type Picker filters to Ember deterministically.
+        let mut g = with_partner((5, 5), (10, 10), &[(11, 10)]);
+        let (_, mut moves) = duel(&[], &[(move_effects::BUBBLE, 50), (move_effects::EMBER, 1)]);
+        moves[usize::from(move_effects::BUBBLE)].kind = 3;
+        moves[usize::from(move_effects::EMBER)].kind = 2;
+        let mut tables = crate::combat::tests::tables();
+        tables.type_chart[2][4] = 3; // Fire vs Grass = super effective
+        let data = CombatData {
+            tables: &tables,
+            moves: &moves,
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let d = g.dungeon_mut().unwrap();
+        d.team[1].info.iq_skills = 1 << IQ_WEAK_TYPE_PICKER;
+        d.team[1].info.moves[0] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::BUBBLE,
+            pp: 10,
+            ginseng: 0,
+        };
+        d.team[1].info.moves[1] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE | SLOT_AI_ENABLED,
+            flags2: 0,
+            id: move_effects::EMBER,
+            pp: 10,
+            ginseng: 0,
+        };
+        d.wild[0].info.types = [4, 0];
+        assert!(d.choose_ai_move(Slot::Team(1), &data));
+        d.flush_moves();
+        assert_eq!(d.team[1].info.moves[0].pp, 10, "Bubble filtered out");
+        assert_eq!(d.team[1].info.moves[1].pp, 9, "Ember chosen");
+    }
+
+    #[test]
+    fn weak_target_picker_picks_lower_hp_adjacent_foe() {
+        // Partner at (11, 10) between two wild foes at (10, 10) [dir 6] and (12, 10) [dir 2].
+        let mut g = with_partner((5, 5), (11, 10), &[(10, 10), (12, 10)]);
+        let tables = crate::combat::tests::tables();
+        let data = CombatData {
+            tables: &tables,
+            moves: &[],
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let d = g.dungeon_mut().unwrap();
+        d.team[1].info.iq_skills = 1 << IQ_WEAK_TARGET_PICKER;
+        d.wild[0].info.hp = 100;
+        d.wild[1].info.hp = 15;
+        assert_eq!(d.regular_attack_direction(Slot::Team(1), &data), Some(2));
+        d.wild[0].info.hp = 5;
+        assert_eq!(d.regular_attack_direction(Slot::Team(1), &data), Some(6));
+    }
+
+    #[test]
+    fn target_search_handles_two_ahead_line_room_and_self_areas() {
+        let mut g = room_with((10, 10), &[(12, 10)]);
+        let (_, mut moves) = duel(
+            &[],
+            &[(move_effects::EMBER, 10), (move_effects::FOCUS_ENERGY, 10)],
+        );
+        let tables = crate::combat::tests::tables();
+        let data = CombatData {
+            tables: &tables,
+            moves: &[],
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let em_idx = usize::from(move_effects::EMBER);
+
+        // 0x40: 2 tiles ahead (direction 6 = Left, from (12,10) to (10,10)).
+        moves[em_idx].targeting[1] = 0x0040;
+        {
+            let d = g.dungeon_mut().unwrap();
+            let dir = d.search_move_target(Slot::Wild(0), &moves[em_idx], &data);
+            assert_eq!(dir.map(|(dir, _)| dir), Some(6));
+        }
+
+        // 0x50: line up to 10 tiles; blocked by wall with IQ_COURSE_CHECKER.
+        moves[em_idx].targeting[1] = 0x0050;
+        {
+            let d = g.dungeon_mut().unwrap();
+            d.wild[0].pos = (15, 10);
+            assert_eq!(
+                d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                    .map(|(dir, _)| dir),
+                Some(6)
+            );
+            d.floor.tile_mut(13, 10).unwrap().terrain = 0;
+            d.wild[0].info.iq_skills = 1 << IQ_COURSE_CHECKER;
+            assert_eq!(
+                d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+                None
+            );
+        }
+
+        // 0x30: room/in-view even off-line at (10, 10) vs (15, 12).
+        moves[em_idx].targeting[1] = 0x0030;
+        {
+            let d = g.dungeon_mut().unwrap();
+            d.wild[0].pos = (15, 12);
+            d.wild[0].info.direction = 3;
+            assert_eq!(
+                d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                    .map(|(dir, _)| dir),
+                Some(3)
+            );
+        }
+
+        // 0x70: self target class 3.
+        let fe_idx = usize::from(move_effects::FOCUS_ENERGY);
+        moves[fe_idx].targeting[1] = 0x0073;
+        {
+            let d = g.dungeon_mut().unwrap();
+            assert_eq!(
+                d.search_move_target(Slot::Wild(0), &moves[fe_idx], &data)
+                    .map(|(dir, _)| dir),
+                Some(3)
+            );
+        }
+    }
+
+    #[test]
+    fn target_search_enforces_0xf00_conditions() {
+        let mut g = room_with((10, 10), &[(11, 10)]);
+        let (_, mut moves) = duel(&[], &[(move_effects::EMBER, 10)]);
+        let tables = crate::combat::tests::tables();
+        let data = CombatData {
+            tables: &tables,
+            moves: &[],
+            exp_yields: &[],
+            weights: &[],
+            levels: &[],
+        };
+        let em_idx = usize::from(move_effects::EMBER);
+
+        // 0x100: random chance (< accuracy[2]), checked even without Status Checker.
+        moves[em_idx].targeting[1] = 0x0100;
+        moves[em_idx].accuracy[2] = 0;
+        assert_eq!(
+            g.dungeon_mut()
+                .unwrap()
+                .search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        moves[em_idx].accuracy[2] = 100;
+        assert!(
+            g.dungeon_mut()
+                .unwrap()
+                .search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+
+        // Enable IQ_STATUS_CHECKER for 0x200..0x600.
+        let d = g.dungeon_mut().unwrap();
+        d.wild[0].info.iq_skills = 1 << IQ_STATUS_CHECKER;
+        d.team[0].info.max_hp = 100;
+        d.team[0].info.hp = 50;
+
+        // 0x200: HP <= 25%.
+        moves[em_idx].targeting[1] = 0x0200;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        d.team[0].info.hp = 25;
+        assert!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+        d.team[0].info.hp = 50;
+
+        // 0x300: negative status.
+        moves[em_idx].targeting[1] = 0x0300;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        d.team[0].info.status.burn_class = status::BURN;
+        assert!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+        d.team[0].info.status.burn_class = 0;
+
+        // 0x400: asleep (`+0x99` in {1, 3, 5}).
+        moves[em_idx].targeting[1] = 0x0400;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        d.team[0].info.status.sleep = status::SLEEP;
+        assert!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+        d.team[0].info.status.sleep = 0;
+
+        // 0x500: HP <= 25% or negative status.
+        moves[em_idx].targeting[1] = 0x0500;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        d.team[0].info.status.cringe = status::FLINCH;
+        assert!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+        d.team[0].info.status.cringe = 0;
+
+        // 0x600: unexposed Ghost.
+        moves[em_idx].targeting[1] = 0x0600;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
+        d.team[0].info.types = [GHOST_TYPE, 0];
+        assert!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data)
+                .is_some()
+        );
+        d.team[0].info.exposed = true;
+        assert_eq!(
+            d.search_move_target(Slot::Wild(0), &moves[em_idx], &data),
+            None
+        );
     }
 }
