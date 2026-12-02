@@ -27,6 +27,7 @@ use crate::items::{
     Bag, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemState, ItemTables, ItemsSnapshot, SwapSource,
     spawn_floor_items_for_floor,
 };
+use crate::progression::Progression;
 use crate::rng::{DungeonPreseed, DungeonRng, GlobalRng};
 use crate::shop::{ShopSnapshot, ShopState};
 use crate::status::{self, Status};
@@ -1030,6 +1031,8 @@ pub struct GameState {
     /// Optional ROM `fixedmap` and `fixed` table bytes for fixed/boss rooms.
     fixed_map: Vec<u8>,
     fixed_table: Vec<u8>,
+    /// Out-of-dungeon progression state (roster, friend areas, storage, savings, story vars).
+    progression: Progression,
 }
 
 impl GameState {
@@ -1066,6 +1069,7 @@ impl GameState {
             floor_spawns: Vec::new(),
             fixed_map: Vec::new(),
             fixed_table: Vec::new(),
+            progression: Progression::empty(),
         }
     }
 
@@ -1175,6 +1179,24 @@ impl GameState {
     pub fn with_fixed_room_data(mut self, fixed_map: Vec<u8>, fixed_table: Vec<u8>) -> Self {
         self.fixed_map = fixed_map;
         self.fixed_table = fixed_table;
+        self
+    }
+
+    /// Out-of-dungeon progression state.
+    #[must_use]
+    pub const fn progression(&self) -> &Progression {
+        &self.progression
+    }
+
+    /// Mutable access to out-of-dungeon progression state.
+    pub fn progression_mut(&mut self) -> &mut Progression {
+        &mut self.progression
+    }
+
+    /// Attaches out-of-dungeon [`Progression`] state.
+    #[must_use]
+    pub fn with_progression(mut self, progression: Progression) -> Self {
+        self.progression = progression;
         self
     }
 
@@ -1501,9 +1523,10 @@ impl GameState {
         outcome
     }
 
-    /// Unloads the dungeon; the bag goes back to the run.
+    /// Unloads the dungeon; syncs active roster members and returns the bag to the run.
     fn drop_dungeon(&mut self) {
         if let Some(d) = self.dungeon.take() {
+            self.progression.sync_from_dungeon(&d.team, &d.items.held);
             self.bag = d.items.bag;
         }
     }
@@ -1751,6 +1774,7 @@ impl GameState {
                 .collect(),
             fixed_map: self.fixed_map.clone(),
             fixed_table: self.fixed_table.clone(),
+            progression: self.progression.clone(),
         }
     }
 
@@ -1781,6 +1805,7 @@ impl GameState {
             .collect();
         state.fixed_map.clone_from(&resume.fixed_map);
         state.fixed_table.clone_from(&resume.fixed_table);
+        state.progression.clone_from(&resume.progression);
         let mut bag = resume.items.bag;
         bag.money = bag.money.clamp(0, crate::items::MONEY_CAP);
         state.item_tables = resume.items.tables.clone();
@@ -1927,6 +1952,7 @@ impl GameState {
             floor_spawns: Vec::new(),
             fixed_map: Vec::new(),
             fixed_table: Vec::new(),
+            progression: Progression::empty(),
         })
     }
 }
@@ -1954,6 +1980,9 @@ pub struct Resume {
     pub fixed_map: Vec<u8>,
     #[serde(default)]
     pub fixed_table: Vec<u8>,
+    /// Out-of-dungeon progression state.
+    #[serde(default)]
+    pub progression: Progression,
 }
 
 /// The run-wide item state of [`Resume`].
@@ -3724,5 +3753,48 @@ mod tests {
         assert!(!d.wild().is_empty());
         assert_eq!(d.wild()[0].info.hp, 42);
         assert_eq!(d.wild()[0].info.types, [4, 0]);
+    }
+
+    #[test]
+    fn dungeon_clear_syncs_progression_and_resume_round_trips_it() {
+        let mut prog = Progression::new();
+        prog.team_name = String::from("Pokepals");
+        prog.set_friend_area(3, true);
+        prog.deposit_item(0x37, 12);
+        prog.set_story_var_u16(4, 0x0501);
+        prog.recruit(
+            crate::progression::RosterMember {
+                species: 1,
+                level: 1,
+                hp: 15,
+                max_hp: 15,
+                attack: [8, 8],
+                defence: [6, 6],
+                active_slot: Some(0),
+                is_team_leader: true,
+                nickname: String::from("Leader"),
+                ..Default::default()
+            },
+            Some(3),
+        );
+
+        let mut g = run_with_leader(1).with_progression(prog);
+        g.dungeon_mut().unwrap().team[0].info.level = 14;
+        g.dungeon_mut().unwrap().team[0].info.exp = 12_345;
+        g.dungeon_mut().unwrap().team[0].info.iq = 120;
+
+        // Round-trip while in dungeon preserves Progression.
+        let r = g.resume();
+        let mut g2 = GameState::restore_with(&g.snapshot(), &r).unwrap();
+        assert_eq!(g2.progression().team_name, "Pokepals");
+        assert_eq!(g2.progression().storage_count(0x37), 12);
+        assert_eq!(g2.progression().story_var_u16(4), 0x0501);
+
+        // Clearing the dungeon syncs updated leader level/EXP/IQ back to roster.
+        g2.dungeon_mut().unwrap().stairs_pending = true;
+        assert_eq!(g2.step(Command::Wait), Outcome::DungeonCleared);
+        assert_eq!(g2.progression().roster[0].level, 14);
+        assert_eq!(g2.progression().roster[0].exp, 12_345);
+        assert_ne!(g2.progression().roster[0].iq_skills & (1 << 18), 0);
     }
 }

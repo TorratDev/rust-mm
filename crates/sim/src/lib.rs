@@ -15,6 +15,7 @@ pub mod floor_gen;
 pub mod item_use;
 pub mod items;
 mod move_effects;
+pub mod progression;
 pub mod rng;
 pub mod shop;
 pub mod state;

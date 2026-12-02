@@ -547,4 +547,37 @@ mod tests {
         // A file that does not decode keeps its own error.
         assert!(matches!(load(&file[..4]), Err(SaveError::TooShort)));
     }
+
+    #[test]
+    fn progression_round_trips_through_save_file() {
+        use rescue_sim::progression::{Progression, RosterMember};
+
+        let mut prog = Progression::new();
+        prog.team_name = String::from("Rescuers");
+        prog.savings = 42_000;
+        prog.set_friend_area(7, true);
+        prog.deposit_item(0x37, 25);
+        prog.set_story_flag(0x10, 3, true);
+        assert!(prog.recruit(
+            RosterMember {
+                species: 25,
+                level: 10,
+                hp: 40,
+                max_hp: 40,
+                iq: 100,
+                nickname: String::from("Pika"),
+                ..RosterMember::default()
+            },
+            Some(7),
+        ));
+
+        let g = real_run(5, 1).with_progression(prog);
+        let bytes = write_run(&g);
+        let (snapshot, resume) = read_run(&bytes).unwrap();
+        let loaded = GameState::restore_with(&snapshot, &resume).unwrap();
+        assert_eq!(loaded.progression(), g.progression());
+        assert_eq!(loaded.progression().team_name, "Rescuers");
+        assert_eq!(loaded.progression().savings, 42_000);
+        assert!(loaded.progression().story_flag(0x10, 3));
+    }
 }
