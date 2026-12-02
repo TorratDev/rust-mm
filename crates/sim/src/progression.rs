@@ -108,6 +108,18 @@ impl RosterMember {
     }
 }
 
+/// Snapshot header of a suspended dungeon quicksave (`gDungeon+0x63C..0x68C`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendedDungeon {
+    pub dungeon_id: u8,
+    pub floor: u8,
+    pub mapparam_group: u8,
+    pub mapparam_floor: u8,
+    pub run_preseed: u32,
+    pub floor_seed: u32,
+    pub marker: u32,
+}
+
 /// Out-of-dungeon campaign progression state shared across dungeon runs and saves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progression {
@@ -125,6 +137,12 @@ pub struct Progression {
     pub rescue_points: i32,
     #[serde(default)]
     pub team_name: String,
+    #[serde(default)]
+    pub kecleon_shop: [(u8, u8); 8],
+    #[serde(default)]
+    pub kecleon_wares: [(u8, u8); 4],
+    #[serde(default)]
+    pub suspended_dungeon: Option<SuspendedDungeon>,
 }
 
 impl Progression {
@@ -140,6 +158,9 @@ impl Progression {
             story_vars: Vec::new(),
             rescue_points: 0,
             team_name: String::new(),
+            kecleon_shop: [(0, 0); 8],
+            kecleon_wares: [(0, 0); 4],
+            suspended_dungeon: None,
         }
     }
 
@@ -154,6 +175,9 @@ impl Progression {
             story_vars: vec![0; STORY_VARS_LEN],
             rescue_points: 0,
             team_name: String::new(),
+            kecleon_shop: [(0, 0); 8],
+            kecleon_wares: [(0, 0); 4],
+            suspended_dungeon: None,
         }
     }
 
