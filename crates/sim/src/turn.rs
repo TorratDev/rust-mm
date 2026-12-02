@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::combat::CombatData;
 use crate::floor;
 use crate::items;
-use crate::state::{Dungeon, EntityInfo, NO_MONSTER_HOUSE, WILD_SLOTS, wild_monster};
+use crate::state::{Dungeon, EntityInfo, NO_MONSTER_HOUSE, WILD_SLOTS, wild_monster_from_catalog};
 use crate::status;
 use crate::targeting::Slot;
 
@@ -303,7 +303,10 @@ impl Dungeon {
         if let Some(slot) = (0..WILD_SLOTS as u8).find(|s| !self.ai.slots.contains(s)) {
             let at = self.ai.slots.partition_point(|&s| s < slot);
             self.ai.slots.insert(at, slot);
-            self.wild.insert(at, wild_monster(species, level, pos));
+            self.wild.insert(
+                at,
+                wild_monster_from_catalog(species, level, pos, &self.species_catalog),
+            );
             // `02179CFC` after the slot: the first objective, then the asleep roll.
             self.setup_spawned_wild(pos, random_walk);
             return true;
@@ -314,12 +317,8 @@ impl Dungeon {
     /// `021388D4(0)`: one `RandInt(10000)`; the first entry with a nonzero weight at or above
     /// the roll wins, else the first with a nonzero weight, else [`FALLBACK_SPECIES`].
     fn pick_spawn_species(&mut self) -> u16 {
-        let roll = self.rng.int(10_000);
-        let weighted = || self.spawns.iter().filter(|s| s.weights[0] != 0);
-        weighted()
-            .find(|s| roll <= i32::from(s.weights[0]))
-            .or_else(|| weighted().next())
-            .map_or(FALLBACK_SPECIES, |s| s.species)
+        crate::state::pick_weighted_spawn(&self.spawns, &mut self.rng)
+            .map_or(FALLBACK_SPECIES, |(sp, _)| sp)
     }
 
     /// The other monsters' steps of fractional turn `k`: the team loop (`02140AC0`), then the
@@ -453,7 +452,7 @@ mod tests {
     use super::*;
     use crate::command::{Command, Outcome};
     use crate::floor::Floor;
-    use crate::state::{EntityInfo, GameState, Monster, MoveSlot};
+    use crate::state::{EntityInfo, GameState, Monster, MoveSlot, wild_monster};
 
     /// The gated fractional turns, transcribed from `docs/re/turns.md` ("Speed", table).
     const NOTE: [&[u8]; 5] = [

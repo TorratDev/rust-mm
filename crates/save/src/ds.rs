@@ -354,6 +354,7 @@ impl DsSave {
                 },
                 ..ItemsResume::default()
             },
+            ..Resume::default()
         };
         let state = GameState::restore_with(&snapshot, &resume).map_err(SaveError::Restore)?;
 

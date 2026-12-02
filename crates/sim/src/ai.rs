@@ -102,8 +102,8 @@ const HELD_FLAG: u16 = 0x8000;
 const SKIP_ONCE_FLAG: u16 = 0x4000;
 
 /// Whether the wild monster's own speed stage acts in fractional turn `k`.
-fn wild_acts(m: &crate::state::Monster, k: u8) -> bool {
-    acts(status::speed_stage(&m.info, status::WILD_BASE_STAGE), k)
+fn wild_acts(m: &crate::state::Monster, base_stage: i32, k: u8) -> bool {
+    acts(status::speed_stage(&m.info, base_stage), k)
 }
 
 /// AI objectives (`+0x70`; the names are Red's, see `docs/re/structs.md`, "AI target readers").
@@ -288,7 +288,8 @@ impl Dungeon {
             if !self.leader_alive() {
                 break;
             }
-            if !self.pass_wild_flags(i) || !wild_acts(&self.wild[i], k) {
+            let base_stage = self.wild_base_speed(self.wild[i].info.species);
+            if !self.pass_wild_flags(i) || !wild_acts(&self.wild[i], base_stage, k) {
                 i += 1;
                 continue;
             }

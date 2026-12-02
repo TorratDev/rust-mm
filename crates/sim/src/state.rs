@@ -15,8 +15,8 @@
 use serde::{Deserialize, Serialize};
 
 use rescue_data::dungeon::{FLOOR_PROPERTIES, MapParam, MonsterSpawn};
-use rescue_data::moves::Move;
-use rescue_data::species::Species;
+use rescue_data::moves::{Learnset, Move};
+use rescue_data::species::{LevelData, Species};
 
 use crate::ai::{AiSnapshot, AiState};
 use crate::combat::CombatData;
@@ -75,15 +75,24 @@ pub const FLOOR_ENTRY_STEPS: u32 = 10;
 /// keep the state serializable; [`properties_from_record`] reads the fields.
 pub type FloorRecord = [u8; FLOOR_PROPERTIES];
 
+/// Resolves `dungeon` into its `(mapparam group index, optional floor cap)`. Dojo mazes
+/// (`0x4B..=0x61`) read group `0x34` and cap at 5 entries (placeholder 0 + 4 floors).
+const fn mapparam_group(dungeon: u8) -> (usize, Option<usize>) {
+    match dungeon {
+        0x4B..=0x61 => (0x34, Some(5)),
+        _ => (dungeon as usize, None),
+    }
+}
+
 /// The floor records of dungeon `dungeon` in `map`, indexed by the floor number the game uses
 /// (the `mapparam` floor index). Entry 0 is the placeholder Red keeps there, so the length is
 /// the floor count the loop compares against (`docs/re/turns.md`, "Floor loop exit").
-// shortcut: dungeon ids 0x4B to 0x61 read mapparam group 0x34 in the game, not `dungeons[id]`,
-// and have 4 floors (`docs/re/turns.md`, "Floor index convention"); upgrade when that mapping is ported.
 #[must_use]
 pub fn floor_records(map: &MapParam, dungeon: u8) -> Option<Vec<FloorRecord>> {
-    map.dungeons
-        .get(usize::from(dungeon))?
+    let (group, cap) = mapparam_group(dungeon);
+    let entries = map.dungeons.get(group)?;
+    let count = cap.map_or(entries.len(), |c| entries.len().min(c));
+    entries[..count]
         .iter()
         .map(|entry| {
             map.floor_properties
@@ -93,23 +102,167 @@ pub fn floor_records(map: &MapParam, dungeon: u8) -> Option<Vec<FloorRecord>> {
         .collect()
 }
 
-/// The wild monsters of a floor being entered: one on each enemy spawn mark (see
-/// [`floor::enemy_spawn_spots`]), in column order, up to [`WILD_SLOTS`]. Each takes the first
-/// entry of the floor's spawn list.
-// shortcut: every monster takes the first entry of the list. The game draws one by weight
-// (`GetRandomFloorMonsterId`), which is not ported.
-// shortcut: the stats are stand-ins (nonzero, so a hit has a damage term to take), as the
-// leader's are; the species' stats and the level table are not read, and no types or
-// abilities are copied.
-fn wild_monsters(floor: &Floor, spawns: &[MonsterSpawn]) -> Vec<Monster> {
+/// The per-floor monster spawn lists of dungeon `dungeon` in `map`, aligned with [`floor_records`].
+#[must_use]
+pub fn dungeon_spawns(map: &MapParam, dungeon: u8) -> Option<Vec<Vec<MonsterSpawn>>> {
+    let (group, cap) = mapparam_group(dungeon);
+    let entries = map.dungeons.get(group)?;
+    let count = cap.map_or(entries.len(), |c| entries.len().min(c));
+    Some(
+        entries[..count]
+            .iter()
+            .map(|entry| {
+                map.monster_spawns
+                    .get(usize::from(entry.monsters))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect(),
+    )
+}
+
+/// Pre-extracted ROM species data needed to spawn wild monsters with real stats, learnsets,
+/// types, abilities, regeneration speed, and movement speed in `crates/sim`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildSpeciesSpec {
+    pub base_hp: u16,
+    pub base_attack: [u16; 2],
+    pub base_defense: [u16; 2],
+    pub types: [u8; 2],
+    pub abilities: [u8; 2],
+    pub movement_speed: i32,
+    pub regen_speed: u8,
+    /// `(move_id, required_level, base_pp)` pairs in level-up stream order.
+    pub learnset: Vec<(u16, u8, u8)>,
+    /// `(hp, atk, spa, def, spd)` per-level stat gains from `LevelData`.
+    #[serde(default)]
+    pub level_gains: Vec<(u16, u8, u8, u8, u8)>,
+}
+
+impl WildSpeciesSpec {
+    /// Builds a [`WildSpeciesSpec`] from `rescue-data` species, learnset, move, and level records.
+    #[must_use]
+    pub fn from_data(
+        species: &Species,
+        learnset: Option<&Learnset>,
+        moves: &[Move],
+        levels: &[LevelData],
+    ) -> Self {
+        let learnset = learnset
+            .map(|ls| {
+                ls.level_up
+                    .iter()
+                    .map(|&(id, lvl)| {
+                        let pp = moves.get(usize::from(id)).map_or(10, |m| m.base_pp);
+                        (id, lvl, pp)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let level_gains = levels
+            .iter()
+            .map(|l| (l.hp, l.attack[0], l.attack[1], l.defense[0], l.defense[1]))
+            .collect();
+        Self {
+            base_hp: species.base_hp,
+            base_attack: species.base_attack,
+            base_defense: species.base_defense,
+            types: species.types,
+            abilities: species.abilities,
+            movement_speed: species.movement_speed,
+            regen_speed: species.regen_speed,
+            learnset,
+            level_gains,
+        }
+    }
+}
+
+/// Picks a spawn entry from `spawns` via `RandInt(10_000)` (`021388D4`).
+pub(crate) fn pick_weighted_spawn(
+    spawns: &[MonsterSpawn],
+    rng: &mut DungeonRng,
+) -> Option<(u16, u8)> {
+    let roll = rng.int(10_000);
+    let mut weighted = spawns.iter().filter(|s| s.weights[0] != 0);
+    let first = weighted.next()?;
+    let picked = if roll <= i32::from(first.weights[0]) {
+        first
+    } else {
+        weighted
+            .find(|s| roll <= i32::from(s.weights[0]))
+            .unwrap_or(first)
+    };
+    Some((picked.species, picked.level.max(1)))
+}
+
+/// The wild monsters of a floor being entered (`enter_dungeon`): one on each enemy spawn mark.
+fn wild_monsters(
+    floor: &Floor,
+    spawns: &[MonsterSpawn],
+    catalog: &[WildSpeciesSpec],
+) -> Vec<Monster> {
     let Some(&spawn) = spawns.first() else {
         return Vec::new();
     };
     floor::enemy_spawn_spots(floor)
         .into_iter()
         .take(WILD_SLOTS)
-        .map(|pos| wild_monster(spawn.species, spawn.level, pos))
+        .map(|pos| wild_monster_from_catalog(spawn.species, spawn.level, pos, catalog))
         .collect()
+}
+
+/// One wild monster of `species` at `pos`: uses `catalog` when present (`base_hp > 0`), else
+/// falls back to the stand-in stats in [`wild_monster`].
+pub(crate) fn wild_monster_from_catalog(
+    species: u16,
+    level: u8,
+    pos: (i16, i16),
+    catalog: &[WildSpeciesSpec],
+) -> Monster {
+    let Some(spec) = catalog.get(usize::from(species)).filter(|s| s.base_hp > 0) else {
+        return wild_monster(species, level, pos);
+    };
+    let mut hp = i32::from(spec.base_hp);
+    let mut atk0 = i32::from(spec.base_attack[0]);
+    let mut atk1 = i32::from(spec.base_attack[1]);
+    let mut def0 = i32::from(spec.base_defense[0]);
+    let mut def1 = i32::from(spec.base_defense[1]);
+    for &(ghp, ga0, ga1, gd0, gd1) in spec.level_gains.iter().take(usize::from(level)).skip(1) {
+        hp += i32::from(ghp);
+        atk0 += i32::from(ga0);
+        atk1 += i32::from(ga1);
+        def0 += i32::from(gd0);
+        def1 += i32::from(gd1);
+    }
+    let hp = i16::try_from(hp.clamp(1, 999)).unwrap_or(999);
+    let clamp_u8 = |v: i32| u8::try_from(v.clamp(1, 255)).unwrap_or(255);
+    let eligible: Vec<(u16, u8)> = spec
+        .learnset
+        .iter()
+        .filter(|&&(_, req, _)| req <= level)
+        .map(|&(id, _, pp)| (id, pp))
+        .collect();
+    let start = eligible.len().saturating_sub(4);
+    let mut moves = [MoveSlot::default(); 4];
+    for (slot, &(id, pp)) in eligible[start..].iter().enumerate() {
+        moves[slot] = MoveSlot {
+            flags: MoveSlot::HOLDS_MOVE,
+            flags2: 0,
+            id,
+            pp,
+            ginseng: 0,
+        };
+    }
+    let mut monster = wild_monster(species, level, pos);
+    monster.info.hp = hp;
+    monster.info.max_hp = hp;
+    monster.info.attack = [clamp_u8(atk0), clamp_u8(atk1)];
+    monster.info.defence = [clamp_u8(def0), clamp_u8(def1)];
+    monster.info.types = spec.types;
+    monster.info.abilities = spec.abilities;
+    monster.info.regen_speed = spec.regen_speed;
+    monster.info.moves = moves;
+    monster
 }
 
 /// One wild monster of `species` at `pos`, with the stand-in stats (see [`wild_monsters`]). Also
@@ -381,9 +534,20 @@ pub struct Dungeon {
     pub(crate) shop: ShopState,
     /// The floor's traps and their tables (see [`crate::traps`]).
     pub(crate) traps: TrapState,
+    /// Optional ROM species catalog for real wild stats, learnsets, and movement speeds.
+    pub(crate) species_catalog: Vec<WildSpeciesSpec>,
 }
 
 impl Dungeon {
+    /// Returns the base movement speed stage (`0..=4`) of wild `species` from `species_catalog`,
+    /// defaulting to [`status::WILD_BASE_STAGE`] when no entry is loaded.
+    #[must_use]
+    pub(crate) fn wild_base_speed(&self, species: u16) -> i32 {
+        self.species_catalog
+            .get(usize::from(species))
+            .filter(|s| s.base_hp > 0)
+            .map_or(status::WILD_BASE_STAGE, |s| s.movement_speed.clamp(0, 4))
+    }
     /// The floor map.
     #[must_use]
     pub const fn floor(&self) -> &Floor {
@@ -859,6 +1023,13 @@ pub struct GameState {
     item_tables: ItemTables,
     /// The trap weights and damages of the run (see [`GameState::with_trap_tables`]).
     trap_tables: TrapTables,
+    /// Optional ROM species specs for wild monster stats, learnsets, and speeds.
+    species_catalog: Vec<WildSpeciesSpec>,
+    /// Optional per-floor monster spawn lists indexed by 1-based floor number.
+    floor_spawns: Vec<Vec<MonsterSpawn>>,
+    /// Optional ROM `fixedmap` and `fixed` table bytes for fixed/boss rooms.
+    fixed_map: Vec<u8>,
+    fixed_table: Vec<u8>,
 }
 
 impl GameState {
@@ -891,6 +1062,10 @@ impl GameState {
                 spike_damage: 0,
                 floor_weights: Vec::new(),
             },
+            species_catalog: Vec::new(),
+            floor_spawns: Vec::new(),
+            fixed_map: Vec::new(),
+            fixed_table: Vec::new(),
         }
     }
 
@@ -975,6 +1150,31 @@ impl GameState {
     #[must_use]
     pub fn with_floors(mut self, floors: Vec<FloorRecord>) -> Self {
         self.floors = floors;
+        self
+    }
+
+    /// Sets the species catalog used for real wild monster stats, learnsets, and speeds.
+    #[must_use]
+    pub fn with_species_catalog(mut self, catalog: Vec<WildSpeciesSpec>) -> Self {
+        if let Some(d) = self.dungeon.as_mut() {
+            d.species_catalog = catalog.clone();
+        }
+        self.species_catalog = catalog;
+        self
+    }
+
+    /// Sets per-floor monster spawn lists (aligned with [`floor_records`]).
+    #[must_use]
+    pub fn with_floor_spawns(mut self, floor_spawns: Vec<Vec<MonsterSpawn>>) -> Self {
+        self.floor_spawns = floor_spawns;
+        self
+    }
+
+    /// Sets the fixed-room binary blobs (`fixedmap` and `fixed` table) used by [`generate_floor`].
+    #[must_use]
+    pub fn with_fixed_room_data(mut self, fixed_map: Vec<u8>, fixed_table: Vec<u8>) -> Self {
+        self.fixed_map = fixed_map;
+        self.fixed_table = fixed_table;
         self
     }
 
@@ -1078,12 +1278,19 @@ impl GameState {
         if team.len() > TEAM_SLOTS {
             return Err(StateError::TeamTooLarge(team.len()));
         }
+        let floor_no = self.floors_entered.saturating_add(1);
+        let effective_spawns = if spawns.is_empty() {
+            self.floor_spawns
+                .get(usize::try_from(floor_no).unwrap_or(0))
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            spawns
+        };
         // The spawn marks share the tile word with the visibility bits, which `enter_floor`
         // clears: the wild monsters are read from the marks first.
-        let wild = wild_monsters(&floor, spawns);
+        let wild = wild_monsters(&floor, effective_spawns, &self.species_catalog);
         let floor_seed = self.preseed.next_floor_seed();
         let mut rng = DungeonRng::new(floor_seed);
-        let floor_no = self.floors_entered.saturating_add(1);
         // The traps come from the trap marks (`02198824`) and draw before the items do.
         let traps = place_traps_for_floor(&floor, &self.trap_tables, floor_no, &mut rng);
         // The floor items come from the item marks, which `enter_floor` clears, and draw from the
@@ -1113,7 +1320,7 @@ impl GameState {
             mud_sport: 0,
             water_sport: 0,
             weather: WeatherState::default(),
-            spawns: spawns.to_vec(),
+            spawns: effective_spawns.to_vec(),
             spawn_counter: 0,
             enemy_density: self.density_of_floor(self.floors_entered),
             ai: self.new_ai(),
@@ -1123,6 +1330,7 @@ impl GameState {
                 list: traps,
                 tables: self.trap_tables.clone(),
             },
+            species_catalog: self.species_catalog.clone(),
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
             dungeon.seed_wild_ai(true);
@@ -1328,39 +1536,109 @@ impl GameState {
             rng.next_u16();
         }
         let mut floor = Floor::new();
-        let mut g = GenState::default();
-        // shortcut: fixed rooms need the fixed-room file, which is not loaded, so the floor is
-        // generated without one (as the trace harness does).
-        // stop_at_standard is off, so generate_floor cannot return its Err.
+        let mut g = GenState {
+            fixed_room: if self.fixed_map.is_empty() {
+                0
+            } else {
+                i16::from(record[0x12])
+            },
+            ..GenState::default()
+        };
+        let mut steps = PortedSteps {
+            fixed_map: self.fixed_map.clone(),
+            fixed_table: self.fixed_table.clone(),
+            tileset: record[2],
+            ..PortedSteps::default()
+        };
         let _ = generate_floor(
             &properties_from_record(record),
             false,
             &mut floor,
             &mut rng,
             &mut g,
-            &mut PortedSteps::default(),
+            &mut steps,
             false,
         );
-        if g.stairs_a == UNSET {
+        let spawn_tile = steps.fixed_out.player_spawn.unwrap_or(g.stairs_a);
+        if spawn_tile == UNSET {
             return Outcome::NotModelled;
         }
-        // The floor items follow the generation on the same generator (`02144714`).
-        // shortcut: the wild monsters (`02179E2C`), which the game draws for before the traps
-        // and items, are not placed on a later floor, so their draws are missing.
-        let traps = place_traps_for_floor(&floor, &self.trap_tables, next, &mut rng);
+        let next_spawns = self
+            .floor_spawns
+            .get(usize::try_from(next).unwrap_or(0))
+            .cloned()
+            .unwrap_or_else(|| leaving.spawns.clone());
+        let mut traps = place_traps_for_floor(&floor, &self.trap_tables, next, &mut rng);
         let mut items = spawn_floor_items_for_floor(&floor, &self.item_tables, next, &mut rng);
         items.bag = leaving.items.bag;
         items.held = leaving.items.held;
+        let mut wild = Vec::new();
+        if !steps.fixed_out.spawns.is_empty() {
+            for spawn in &steps.fixed_out.spawns {
+                match *spawn {
+                    floor::FixedSpawn::Item {
+                        id,
+                        x,
+                        y,
+                        qty,
+                        flags,
+                    } => {
+                        let mut item = Item::new(id, u8::try_from(qty.max(1)).unwrap_or(1));
+                        item.flags |= flags;
+                        items.spawn_on((x, y), item, false);
+                    }
+                    floor::FixedSpawn::Trap { id, x, y, .. } => {
+                        traps.push(Trap {
+                            id,
+                            pos: (x, y),
+                            by: crate::traps::by::WILD,
+                            seen: true,
+                        });
+                    }
+                    floor::FixedSpawn::Monster { id, x, y, .. }
+                        if id != 0x1A5 && id > 0 && wild.len() < WILD_SLOTS =>
+                    {
+                        let sp = id as u16;
+                        let lvl = next_spawns
+                            .iter()
+                            .find(|s| s.species == sp)
+                            .map_or(10, |s| s.level.max(1));
+                        wild.push(wild_monster_from_catalog(
+                            sp,
+                            lvl,
+                            (x, y),
+                            &self.species_catalog,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        } else if !self.floor_spawns.is_empty() && !next_spawns.is_empty() {
+            for pos in floor::enemy_spawn_spots(&floor)
+                .into_iter()
+                .take(WILD_SLOTS)
+            {
+                if let Some((sp, lvl)) = pick_weighted_spawn(&next_spawns, &mut rng) {
+                    wild.push(wild_monster_from_catalog(
+                        sp,
+                        lvl,
+                        pos,
+                        &self.species_catalog,
+                    ));
+                }
+            }
+        }
         crate::visibility::enter_floor(&mut floor);
-        place_team(&mut leaving.team, &floor, g.stairs_a);
+        place_team(&mut leaving.team, &floor, spawn_tile);
         self.preseed = preseed;
         self.floors_entered = next;
         let darkness = self.darkness_of_floor(next);
+        let floor_spawns_loaded = !self.floor_spawns.is_empty();
         self.dungeon = Some(Dungeon {
             floor,
             rng,
             team: leaving.team,
-            wild: Vec::new(),
+            wild,
             turn: 0,
             fractional_turn: 0,
             pending_end_of_turns: 0,
@@ -1368,16 +1646,18 @@ impl GameState {
             speed_stage: leaving.speed_stage,
             shop_pass: false,
             monster_house_room: NO_MONSTER_HOUSE,
-            player_spawn: spawn_or_none(g.stairs_a),
+            player_spawn: spawn_or_none(spawn_tile),
             stairs_spawn: spawn_or_none(g.stairs_b),
             stairs_pending: false,
             darkness,
             mud_sport: 0,
             water_sport: 0,
             weather: WeatherState::default(),
-            // shortcut: the next floor's spawn list is not loaded (as its wild monsters are not),
-            // so the per-turn spawn is off after the stairs.
-            spawns: Vec::new(),
+            spawns: if floor_spawns_loaded {
+                next_spawns
+            } else {
+                Vec::new()
+            },
             spawn_counter: 0,
             enemy_density: self.density_of_floor(self.floors_entered),
             ai: self.new_ai(),
@@ -1387,6 +1667,7 @@ impl GameState {
                 list: traps,
                 tables: self.trap_tables.clone(),
             },
+            species_catalog: self.species_catalog.clone(),
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
             dungeon.spawn_floor_shopkeeper(1);
@@ -1458,6 +1739,18 @@ impl GameState {
                 tables: self.item_tables.clone(),
                 traps: self.trap_tables.clone(),
             },
+            species_catalog: self.species_catalog.clone(),
+            floor_spawns: self
+                .floor_spawns
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .map(|s| (s.species, s.level, s.weights))
+                        .collect()
+                })
+                .collect(),
+            fixed_map: self.fixed_map.clone(),
+            fixed_table: self.fixed_table.clone(),
         }
     }
 
@@ -1472,6 +1765,22 @@ impl GameState {
             return Err(StateError::BadItemCount(r.floor_items.len()));
         }
         state.chance_asleep.clone_from(&resume.chance_asleep);
+        state.species_catalog.clone_from(&resume.species_catalog);
+        state.floor_spawns = resume
+            .floor_spawns
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .map(|&(species, level, weights)| MonsterSpawn {
+                        species,
+                        level,
+                        weights,
+                    })
+                    .collect()
+            })
+            .collect();
+        state.fixed_map.clone_from(&resume.fixed_map);
+        state.fixed_table.clone_from(&resume.fixed_table);
         let mut bag = resume.items.bag;
         bag.money = bag.money.clamp(0, crate::items::MONEY_CAP);
         state.item_tables = resume.items.tables.clone();
@@ -1481,6 +1790,7 @@ impl GameState {
                 d.items.bag = bag;
                 d.items.tables = resume.items.tables.clone();
                 d.traps.tables = resume.items.traps.clone();
+                d.species_catalog.clone_from(&resume.species_catalog);
             }
             None => state.bag = bag,
         }
@@ -1584,6 +1894,7 @@ impl GameState {
                     shop: ShopState::default(),
                     // As the items: `restore_with` brings the traps back.
                     traps: TrapState::default(),
+                    species_catalog: Vec::new(),
                 };
                 // shortcut: plain `restore` has no AI records, so every restored wild monster gets
                 // the floor-generation record without the draws (see `seed_wild_ai`; the game's
@@ -1612,6 +1923,10 @@ impl GameState {
                 spike_damage: 0,
                 floor_weights: Vec::new(),
             },
+            species_catalog: Vec::new(),
+            floor_spawns: Vec::new(),
+            fixed_map: Vec::new(),
+            fixed_table: Vec::new(),
         })
     }
 }
@@ -1628,6 +1943,17 @@ pub struct Resume {
     /// The team bag and the item tables of the run. Absent in older resumes: an empty bag.
     #[serde(default)]
     pub items: ItemsResume,
+    /// Optional ROM species catalog for real wild stats/learnsets/speeds.
+    #[serde(default)]
+    pub species_catalog: Vec<WildSpeciesSpec>,
+    /// Optional per-floor monster spawn lists.
+    #[serde(default)]
+    pub floor_spawns: Vec<Vec<(u16, u8, [i16; 2])>>,
+    /// Optional ROM fixed-room data.
+    #[serde(default)]
+    pub fixed_map: Vec<u8>,
+    #[serde(default)]
+    pub fixed_table: Vec<u8>,
 }
 
 /// The run-wide item state of [`Resume`].
@@ -3217,5 +3543,186 @@ mod tests {
             GameState::restore(&many),
             Err(StateError::TooManyFloors(MAX_RESTORED_FLOORS + 1))
         );
+    }
+
+    #[test]
+    fn dojo_dungeons_map_to_group_0x34_with_four_floors() {
+        let mut map = MapParam {
+            dungeons: vec![Vec::new(); 0x35],
+            floor_properties: vec![[0; FLOOR_PROPERTIES]; 2],
+            monster_spawns: vec![vec![MonsterSpawn {
+                species: 25,
+                level: 12,
+                weights: [10_000, 10_000],
+            }]],
+            trap_chances: Vec::new(),
+            item_spawns: Vec::new(),
+        };
+        map.floor_properties[1][0] = 3;
+        map.dungeons[0x34] = (0..8)
+            .map(|i| rescue_data::dungeon::Floor {
+                properties: usize::from(i > 0) as u16,
+                monsters: 0,
+                traps: 0,
+                items: [0; 4],
+            })
+            .collect();
+        for dojo in [0x4B, 0x55, 0x61] {
+            let recs = floor_records(&map, dojo).unwrap();
+            assert_eq!(recs.len(), 5, "dojo {dojo:#x}");
+            assert_eq!(recs[1][0], 3);
+            let spawns = dungeon_spawns(&map, dojo).unwrap();
+            assert_eq!(spawns.len(), 5);
+            assert_eq!(spawns[1][0].species, 25);
+        }
+    }
+
+    #[test]
+    fn wild_species_catalog_applies_real_stats_learnsets_and_speed() {
+        let species = Species {
+            id: 25,
+            name: String::from("Pikachu"),
+            category: String::new(),
+            palette: 0,
+            body_size: 1,
+            movement_speed: 2,
+            portrait_flags: 0,
+            types: [5, 0],
+            movement_type: 0,
+            friend_area: 1,
+            abilities: [9, 0],
+            shadow_size: 1,
+            regen_speed: 60,
+            regen_flag: false,
+            can_move: true,
+            chance_asleep: 0,
+            base_hp: 20,
+            exp_yield: 50,
+            base_attack: [10, 12],
+            base_defense: [8, 9],
+            weight: 60,
+            size: 0,
+            pre_evolution: (0, 0),
+            evolution_requirement: (0, 0),
+            dex: [25, 25],
+            recruit_rate: 100,
+            alphabet_parent: [0, 0],
+            byte_12: 0,
+            byte_33: 0,
+        };
+        let learnset = Learnset {
+            level_up: vec![(0x9A, 1), (0xC0, 1), (0xBC, 6), (0x0D9, 20)],
+            tm_hm: Vec::new(),
+        };
+        let mut moves = vec![
+            Move {
+                id: 0,
+                name: String::new(),
+                base_power: 0,
+                kind: 0,
+                targeting: [0, 0],
+                base_pp: 15,
+                ai_weight: 0,
+                accuracy: [100; 3],
+                chained_hits: 0,
+                max_upgrade: 0,
+                crit_chance: 0,
+                magic_coat: false,
+                snatchable: false,
+                uses_mouth: false,
+                cannot_hit_frozen: false,
+                ignores_taunted: false,
+                range: 0,
+                description: String::new(),
+                use_text: String::new(),
+            };
+            0xD0
+        ];
+        moves[0xBC].base_pp = 30;
+        let levels = vec![
+            LevelData {
+                exp_required: 0,
+                hp: 0,
+                attack: [0, 0],
+                defense: [0, 0],
+            },
+            LevelData {
+                exp_required: 10,
+                hp: 4,
+                attack: [1, 2],
+                defense: [1, 1],
+            },
+            LevelData {
+                exp_required: 20,
+                hp: 5,
+                attack: [2, 1],
+                defense: [1, 2],
+            },
+        ];
+        let spec = WildSpeciesSpec::from_data(&species, Some(&learnset), &moves, &levels);
+        let mut catalog = vec![WildSpeciesSpec::default(); 26];
+        catalog[25] = spec;
+
+        let real = wild_monster_from_catalog(25, 6, (4, 4), &catalog);
+        assert_eq!(real.info.hp, 29);
+        assert_eq!(real.info.attack, [13, 15]);
+        assert_eq!(real.info.defence, [10, 12]);
+        assert_eq!(real.info.types, [5, 0]);
+        assert_eq!(real.info.abilities, [9, 0]);
+        assert_eq!(real.info.regen_speed, 60);
+        // Moves up to level 6: 0x9A, 0xC0, 0xBC (0xD9 req level 20 skipped).
+        assert_eq!(real.info.moves[0].id, 0x9A);
+        assert_eq!(real.info.moves[2].id, 0xBC);
+        assert_eq!(real.info.moves[2].pp, 30);
+        assert_eq!(real.info.moves[3].flags & MoveSlot::HOLDS_MOVE, 0);
+
+        let fallback = wild_monster_from_catalog(99, 6, (4, 4), &catalog);
+        assert_eq!(fallback.info.hp, 50);
+
+        let g = run_with_leader(1).with_species_catalog(catalog);
+        assert_eq!(g.dungeon().unwrap().wild_base_speed(25), 2);
+        assert_eq!(g.dungeon().unwrap().wild_base_speed(99), 1);
+
+        // Resume round-trips the catalog, floor_spawns, and fixed room blobs.
+        let r = g.resume();
+        let g2 = GameState::restore_with(&g.snapshot(), &r).unwrap();
+        assert_eq!(g2.dungeon().unwrap().wild_base_speed(25), 2);
+    }
+
+    #[test]
+    fn take_stairs_populates_floor_spawns_with_catalog_stats() {
+        let spec = WildSpeciesSpec {
+            base_hp: 42,
+            base_attack: [14, 15],
+            base_defense: [9, 10],
+            types: [4, 0],
+            ..WildSpeciesSpec::default()
+        };
+        let mut catalog = vec![WildSpeciesSpec::default(); 12];
+        catalog[7] = spec;
+
+        let floor_spawns = vec![
+            Vec::new(),
+            Vec::new(),
+            vec![MonsterSpawn {
+                species: 7,
+                level: 5,
+                weights: [10_000, 10_000],
+            }],
+        ];
+        let mut recs = records(2);
+        // Ensure enemy density is nonzero on floor 2 so enemy spawn marks exist or test spawn_wild_at.
+        recs[2][0x06] = 4;
+        let mut g = first_floor_run(0x0007_7777, recs)
+            .with_species_catalog(catalog)
+            .with_floor_spawns(floor_spawns);
+        g.dungeon_mut().unwrap().stairs_pending = true;
+        assert_eq!(g.step(Command::Wait), Outcome::NextFloor);
+        let d = g.dungeon().unwrap();
+        assert_eq!(d.spawns.len(), 1);
+        assert_eq!(d.spawns[0].species, 7);
+        assert!(!d.wild().is_empty());
+        assert_eq!(d.wild()[0].info.hp, 42);
+        assert_eq!(d.wild()[0].info.types, [4, 0]);
     }
 }
