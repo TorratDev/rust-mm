@@ -124,6 +124,8 @@ pub enum Blocked {
     NoStock,
     /// The bag has no room for the bought item (`docs/re/items.md`, P6).
     BagFull,
+    /// The leader is muzzled (`+0xCB == 1`) and cannot consume food/berries/seeds.
+    Muzzled,
 }
 
 /// What a command did.

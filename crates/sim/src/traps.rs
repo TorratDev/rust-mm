@@ -221,7 +221,17 @@ impl Dungeon {
         if trap.id != id::WONDER {
             let roll = self.rng.int(AVOID_BOUND);
             let scarf = self.held_item_id(slot).is_some_and(|h| h == TRAP_SCARF);
-            if scarf || (roll < AVOID_UNDER && !trap.seen) {
+            let sees_invisible = match slot {
+                Slot::Team(0) => self.leader_sees_invisible(),
+                Slot::Team(i) => {
+                    self.team
+                        .get(i)
+                        .is_some_and(|m| m.info.status.blinker == crate::status::EYEDROPS)
+                        || self.held_item_id(slot) == Some(crate::items::GOGGLE_SPECS)
+                }
+                Slot::Wild(_) => false,
+            };
+            if scarf || (roll < AVOID_UNDER && !trap.seen && !sees_invisible) {
                 return None;
             }
         }

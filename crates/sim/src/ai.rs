@@ -379,6 +379,11 @@ impl Dungeon {
                 return;
             }
             if self.team[i].info.hp != 0 {
+                // `0218FC18`: a petrified ally (`+0xA0 == 6`) wakes on swap before ticking.
+                if self.team[i].info.status.frozen == status::PETRIFIED {
+                    self.team[i].info.status.frozen = 0;
+                    self.team[i].info.status.frozen_turns = 0;
+                }
                 self.team[i].info.tick_status();
                 // Asleep or not, Execute still runs the end of turn.
                 self.ally_end_of_turn(i);
@@ -1163,6 +1168,7 @@ impl Dungeon {
         let user_dir = usize::from(user.info.direction) & 7;
         let status_checker = user.info.has_iq_skill(IQ_STATUS_CHECKER);
         let course_checker = user.info.has_iq_skill(IQ_COURSE_CHECKER);
+        let blinded = user.info.status.blinker == status::BLINKER;
 
         let mut seen_dir = [false; 8];
         let mut dirs = [0usize; 8];
@@ -1187,6 +1193,9 @@ impl Dungeon {
 
         match area {
             0x00 | 0x10 | 0x20 => {
+                if blinded {
+                    return Some((user_dir, 99));
+                }
                 let check_corner = area == 0x00;
                 for (d, dir) in DIRECTIONS.iter().enumerate() {
                     let (dx, dy) = dir.delta();
@@ -1794,8 +1803,11 @@ fn has_negative_status(info: &EntityInfo) -> bool {
         || s.burn_class != 0
         || (s.frozen != 0 && s.frozen != 5)
         || s.cringe != 0
+        || matches!(s.curse, status::CURSED | status::DECOY)
         || s.leech_seed != 0
         || s.sure_shot == status::WHIFFER
+        || matches!(s.blinker, status::BLINKER | status::CROSS_EYED)
+        || s.muzzled == status::MUZZLED
         || info.speed_down.iter().any(|&c| c != 0)
         || info
             .moves

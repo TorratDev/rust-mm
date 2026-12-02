@@ -226,7 +226,16 @@ impl Dungeon {
         if item.sticky() {
             return Outcome::Blocked(Blocked::ItemSticky);
         }
-        match self.items.tables.category(item.id) {
+        let category = self.items.tables.category(item.id);
+        if category == CATEGORY_FOOD
+            && self
+                .team
+                .first()
+                .is_some_and(|l| l.info.status.muzzled == crate::status::MUZZLED)
+        {
+            return Outcome::Blocked(Blocked::Muzzled);
+        }
+        match category {
             CATEGORY_ORB => match data {
                 Some(data) => self.use_orb(slot, item, None, data),
                 None => Outcome::NotModelled,
@@ -1077,5 +1086,13 @@ mod tests {
             d(&mut g).use_item_arm(0, id, None);
             assert_eq!(d(&mut g).rng(), &before, "id {id:#x}");
         }
+    }
+
+    #[test]
+    fn muzzled_leader_refuses_food_items() {
+        let mut g = run();
+        leader(&mut g).status.muzzled = crate::status::MUZZLED;
+        assert_eq!(eat(&mut g, APPLE), Outcome::Blocked(Blocked::Muzzled));
+        assert_eq!(d(&mut g).bag().slots[0], Item::new(APPLE, 1));
     }
 }

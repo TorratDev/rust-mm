@@ -7,9 +7,83 @@
 //! lists it, and the fractional turns it runs through first only run the other monsters' steps.
 //! Integer math only.
 
+use serde::{Deserialize, Serialize};
+
 use crate::combat::CombatData;
 use crate::floor;
 use crate::state::{Dungeon, EntityInfo, NO_MONSTER_HOUSE, WILD_SLOTS, wild_monster};
+use crate::status;
+
+/// Weather ids matching Blue (`docs/re/turns.md`, "Weather").
+pub mod weather {
+    pub const CLEAR: u8 = 0;
+    pub const SUNNY: u8 = 1;
+    pub const SANDSTORM: u8 = 2;
+    pub const CLOUDY: u8 = 3;
+    pub const RAIN: u8 = 4;
+    pub const HAIL: u8 = 5;
+    pub const FOG: u8 = 6;
+    pub const SNOW: u8 = 7;
+}
+
+/// Weather damage amount and period (every 10 weather ticks).
+const WEATHER_DAMAGE: i16 = 5;
+const WEATHER_DAMAGE_PERIOD: u8 = 10;
+
+/// Per-floor weather timers and active weather (`+0xC105..+0xC116`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeatherState {
+    /// Base floor weather (`+0xC105`).
+    pub base: u8,
+    /// Resolved current weather (`+0xC106`).
+    pub current: u8,
+    /// Remaining turns per weather kind (`0..8`); `0x7F` = no end.
+    pub timers: [u8; 8],
+    /// Ticks since the last Sandstorm/Hail damage pulse.
+    pub damage_counter: u8,
+}
+
+impl WeatherState {
+    /// Sets `kind`'s timer to `turns` and resolves the active weather.
+    pub fn set(&mut self, kind: u8, turns: u8) {
+        if let Some(slot) = self.timers.get_mut(usize::from(kind)) {
+            *slot = turns;
+        }
+        self.resolve();
+    }
+
+    /// Resolves [`Self::current`] from [`Self::timers`] or falls back to [`Self::base`].
+    pub fn resolve(&mut self) {
+        self.current = (1..self.timers.len())
+            .rev()
+            .find(|&i| self.timers[i] != 0)
+            .map_or(self.base, |i| i as u8);
+    }
+
+    /// Ticks active finite weather timers, re-resolves `current`, and returns `true` on every
+    /// 10th tick while Sandstorm or Hail is active.
+    pub fn tick(&mut self) -> bool {
+        if self.base == weather::CLEAR && self.timers.iter().all(|&t| t == 0) {
+            return false;
+        }
+        for timer in &mut self.timers[1..] {
+            if *timer != 0 && *timer != status::NO_END {
+                *timer -= 1;
+            }
+        }
+        self.resolve();
+        if matches!(self.current, weather::SANDSTORM | weather::HAIL) {
+            self.damage_counter += 1;
+            if self.damage_counter >= WEATHER_DAMAGE_PERIOD {
+                self.damage_counter = 0;
+                return true;
+            }
+        } else {
+            self.damage_counter = 0;
+        }
+        false
+    }
+}
 
 /// Fractional turns in one dungeon turn (`fractionalTurn` cycles 0 to 23).
 pub const FRACTIONAL_TURNS: u8 = 24;
@@ -263,6 +337,21 @@ impl Dungeon {
         }
         self.flush_moves();
         self.tick_sport_timers();
+        if self.weather.tick() {
+            let current = self.weather.current;
+            let immune = |types: [u8; 2]| -> bool {
+                match current {
+                    weather::SANDSTORM => types.iter().any(|&t| matches!(t, 9 | 13 | 17)),
+                    weather::HAIL => types.contains(&6),
+                    _ => true,
+                }
+            };
+            for m in self.team.iter_mut().chain(self.wild.iter_mut()) {
+                if m.info.hp > 0 && !immune(m.info.types) {
+                    m.info.hp = (m.info.hp - WEATHER_DAMAGE).max(0);
+                }
+            }
+        }
     }
 
     /// The weather resolver's step 4, the mud and water-sport timers (`021953B4`,
@@ -716,5 +805,43 @@ mod tests {
         assert_eq!(d.leader_stage(), 2);
         d.team[0].info.status.burn_class = 4;
         assert_eq!(d.leader_stage(), 1);
+    }
+
+    #[test]
+    fn weather_timers_resolve_and_sandstorm_hail_damage_respects_type_immunity() {
+        let mut g = leader_run(1);
+        let d = g.dungeon_mut().unwrap();
+        d.team[0].info.types = [1, 0]; // Normal: takes Sandstorm and Hail
+        d.wild.push(wild_monster(2, 5, (8, 8)));
+        d.wild[0].info.types = [9, 0]; // Ground: immune to Sandstorm
+        d.wild.push(wild_monster(3, 5, (9, 9)));
+        d.wild[1].info.types = [6, 0]; // Ice: immune to Hail, takes Sandstorm
+
+        d.set_weather(weather::SANDSTORM, 12);
+        assert_eq!(d.weather(), weather::SANDSTORM);
+        let l0 = d.team[0].info.hp;
+        for _ in 0..9 {
+            d.weather_step(2);
+        }
+        assert_eq!(d.team[0].info.hp, l0);
+        d.weather_step(2);
+        assert_eq!(d.team[0].info.hp, l0 - WEATHER_DAMAGE);
+        assert_eq!(d.wild[0].info.hp, 50, "Ground is immune to Sandstorm");
+        assert_eq!(d.wild[1].info.hp, 50 - WEATHER_DAMAGE);
+
+        // Two more ticks expire the 12-turn Sandstorm back to CLEAR.
+        d.weather_step(2);
+        d.weather_step(2);
+        assert_eq!(d.weather(), weather::CLEAR);
+
+        d.set_weather(weather::HAIL, 11);
+        let w1_before = d.wild[1].info.hp;
+        for _ in 0..10 {
+            d.weather_step(2);
+        }
+        assert_eq!(d.wild[1].info.hp, w1_before, "Ice is immune to Hail");
+        assert_eq!(d.wild[0].info.hp, 50 - WEATHER_DAMAGE, "Ground takes Hail");
+        d.weather_step(2);
+        assert_eq!(d.weather(), weather::CLEAR);
     }
 }

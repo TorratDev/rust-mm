@@ -12,7 +12,9 @@
 use rescue_data::dungeon::FLOOR_PROPERTIES;
 
 use crate::floor::{ANCHOR_ROOM, Floor, HEIGHT, NO_ROOM, Room, WIDTH};
+use crate::items::GOGGLE_SPECS;
 use crate::state::Dungeon;
+use crate::status;
 
 /// Tile word `+2`, bit 0: the tile is revealed on the map (`ov_0001::02147DC4`).
 pub const REVEALED_BIT: u16 = 0x1;
@@ -119,15 +121,33 @@ impl Dungeon {
         }
     }
 
+    /// Whether the leader is blinded (`+0xC9 == 1`, `gDungeon+0x15FA2`).
+    #[must_use]
+    pub(crate) fn leader_blinded(&self) -> bool {
+        self.team()
+            .first()
+            .is_some_and(|l| l.info.status.blinker == status::BLINKER)
+    }
+
+    /// Whether the leader sees invisible monsters and traps (`+0xC9 == 3` or Goggle Specs `0x1A`,
+    /// `gDungeon+0x15FA7`).
+    #[must_use]
+    pub(crate) fn leader_sees_invisible(&self) -> bool {
+        self.team()
+            .first()
+            .is_some_and(|l| l.info.status.blinker == status::EYEDROPS)
+            || self.has_held_item(0, GOGGLE_SPECS)
+    }
+
     /// The leader's step reveal: the room rect (with the wall ring on every side) when the
     /// leader stands in a room, once per room; otherwise the square of half-width `R` every
-    /// time. Sets both bits on the set's tiles. Does nothing without a leader.
-    // shortcut: the blindness gate (`+0x15FA2`) is not modelled, as the sim has no statuses, so
-    // the reveal always runs. Blue runs it only after a move; `turn.rs` notes why running it
-    // after a wait too changes nothing.
+    /// time. Sets both bits on the set's tiles. Does nothing without a leader or while blinded.
     // shortcut: the room id is taken as a room only when the table has it; the hallway anchor
     // (0xFE) is treated as a corridor (see `enter_floor`).
     pub(crate) fn reveal_from_leader(&mut self) {
+        if self.leader_blinded() {
+            return;
+        }
         let Some(pos) = self.team().first().map(|leader| leader.pos) else {
             return;
         };
@@ -418,5 +438,26 @@ mod tests {
         let lit = dungeon_with(Floor::new(), (20, 20), 0);
         assert!(lit.in_view((20, 20), (22, 22)));
         assert!(!lit.in_view((20, 20), (23, 20)));
+    }
+
+    #[test]
+    fn blinker_skips_reveal_and_eyedrops_or_goggle_specs_sees_invisible() {
+        let mut d = dungeon_with(Floor::new(), (20, 20), 1);
+        let entry_revealed = revealed_count(&d);
+        d.team[0].pos = (30, 20);
+        d.team[0].info.status.blinker = status::BLINKER;
+        d.reveal_from_leader();
+        assert_eq!(revealed_count(&d), entry_revealed);
+        assert!(!d.leader_sees_invisible());
+
+        d.team[0].info.status.blinker = status::EYEDROPS;
+        assert!(d.leader_sees_invisible());
+        d.reveal_from_leader();
+        assert_eq!(revealed_count(&d), entry_revealed + 9);
+
+        d.team[0].info.status.blinker = 0;
+        assert!(!d.leader_sees_invisible());
+        d.items.held[0] = crate::items::Item::new(GOGGLE_SPECS, 1);
+        assert!(d.leader_sees_invisible());
     }
 }

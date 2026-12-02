@@ -33,7 +33,7 @@ use crate::status::{self, Status};
 use crate::targeting::Slot;
 use crate::throw::{ThrowParams, ThrowResult, ThrowSource};
 use crate::traps::{Trap, TrapState, TrapTables, place_traps};
-use crate::turn::{FRACTIONAL_TURNS, MAX_SPEED_STAGE};
+use crate::turn::{FRACTIONAL_TURNS, MAX_SPEED_STAGE, WeatherState};
 
 /// Team slots: `teamPokemon[4]` (`+0x11314`).
 pub const TEAM_SLOTS: usize = 4;
@@ -363,6 +363,8 @@ pub struct Dungeon {
     pub(crate) mud_sport: u8,
     /// `+0xC118`: the Water Sport turns left, 0 when none is active (as [`Self::mud_sport`]).
     pub(crate) water_sport: u8,
+    /// Per-floor weather timers and active weather (`+0xC105..+0xC116`).
+    pub(crate) weather: WeatherState,
     /// The floor's monster spawn list (the table at `+0x2F9C`, entries of 8 bytes), read by the
     /// per-turn spawn (see [`crate::turn`]). Empty when the caller gave none.
     pub(crate) spawns: Vec<MonsterSpawn>,
@@ -447,6 +449,17 @@ impl Dungeon {
     #[must_use]
     pub const fn stairs_spawn(&self) -> Option<(i16, i16)> {
         self.stairs_spawn
+    }
+
+    /// Current resolved weather (`+0xC106`).
+    #[must_use]
+    pub const fn weather(&self) -> u8 {
+        self.weather.current
+    }
+
+    /// Sets weather `kind` for `turns` turns (`0x7F` = no end).
+    pub fn set_weather(&mut self, kind: u8, turns: u8) {
+        self.weather.set(kind, turns);
     }
 
     /// Whether the leader's next input takes the stairs it stands on (`dungeon+1`).
@@ -694,15 +707,17 @@ impl Dungeon {
                 return None;
             }
         }
-        // Check 8: a visible trap (`trap+0x20` nonzero) in the cross tiles (cardinal heading) or
-        // the full 3 by 3 (diagonal heading). `gDungeon+0x15FA7` is taken as 0.
+        // Check 8: a visible trap (`trap+0x20` nonzero, or `leader_sees_invisible`) in the cross
+        // tiles (cardinal heading) or the full 3 by 3 (diagonal heading).
+        let sees_invisible = self.leader_sees_invisible();
         let trap_steps: &[usize] = if dx == 0 || dy == 0 {
             &[0, 2, 4, 6]
         } else {
             &[0, 1, 2, 3, 4, 5, 6, 7]
         };
         if trap_steps.iter().any(|&steps| {
-            neighbor(steps).is_some_and(|pos| self.trap_at(pos).is_some_and(|t| t.seen))
+            neighbor(steps)
+                .is_some_and(|pos| self.trap_at(pos).is_some_and(|t| t.seen || sees_invisible))
         }) {
             return None;
         }
@@ -1098,6 +1113,7 @@ impl GameState {
             darkness,
             mud_sport: 0,
             water_sport: 0,
+            weather: WeatherState::default(),
             spawns: spawns.to_vec(),
             spawn_counter: 0,
             enemy_density: self.density_of_floor(self.floors_entered),
@@ -1359,6 +1375,7 @@ impl GameState {
             darkness,
             mud_sport: 0,
             water_sport: 0,
+            weather: WeatherState::default(),
             // shortcut: the next floor's spawn list is not loaded (as its wild monsters are not),
             // so the per-turn spawn is off after the stairs.
             spawns: Vec::new(),
@@ -1421,6 +1438,7 @@ impl GameState {
             dungeon: self.dungeon.as_ref().map(|d| DungeonResume {
                 mud_sport: d.mud_sport,
                 water_sport: d.water_sport,
+                weather: d.weather,
                 spawns: d
                     .spawns
                     .iter()
@@ -1470,6 +1488,7 @@ impl GameState {
         if let (Some(d), Some(r)) = (state.dungeon.as_mut(), resume.dungeon.as_ref()) {
             d.mud_sport = r.mud_sport;
             d.water_sport = r.water_sport;
+            d.weather = r.weather;
             d.spawns = r
                 .spawns
                 .iter()
@@ -1555,6 +1574,7 @@ impl GameState {
                     // from a `Resume`. Plain `restore` leaves no sport active (#421).
                     mud_sport: 0,
                     water_sport: 0,
+                    weather: WeatherState::default(),
                     // As the sport timers: plain `restore` has no spawn list, so the floor
                     // spawns nothing (#451); `restore_with` brings it back.
                     spawns: Vec::new(),
@@ -1621,6 +1641,8 @@ pub struct ItemsResume {
 pub struct DungeonResume {
     pub mud_sport: u8,
     pub water_sport: u8,
+    #[serde(default)]
+    pub weather: WeatherState,
     /// The spawn list as (species, level, weights); `MonsterSpawn` has no serde.
     pub spawns: Vec<(u16, u8, [i16; 2])>,
     pub spawn_counter: i16,

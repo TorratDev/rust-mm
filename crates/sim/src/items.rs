@@ -90,6 +90,7 @@ pub const TWIST_BAND: u8 = 0x0B;
 pub const SCOPE_LENS: u8 = 0x0C;
 pub const PATSY_BAND: u8 = 0x0D;
 pub const INSOMNISCOPE: u8 = 0x15;
+pub const GOGGLE_SPECS: u8 = 0x1A;
 pub const POWER_BAND: u8 = 0x13;
 pub const DEF_SCARF: u8 = 0x1E;
 pub const SPECIAL_BAND: u8 = 0x21;
@@ -517,14 +518,17 @@ impl Dungeon {
 
     /// `02180B68(entity, 1)`: whether team member `member` runs away instead of picking up
     /// (`02180BA0`). The leader is exempt. An ally runs with Run Away (ability `0x2B`) below
-    /// half HP, with tactic `0x0A`, or with tactic 6 at or below half HP.
-    // shortcut: the terrified status (`info+0xD7`) is not modelled, so it never refuses.
+    /// half HP, when terrified (`+0xD7 == 1`), with tactic `0x0A`, or with tactic 6 at or below
+    /// half HP.
     pub(crate) fn runs_away(&self, member: usize) -> bool {
         let Some(m) = self.team.get(member) else {
             return false;
         };
         if m.info.is_team_leader {
             return false;
+        }
+        if m.info.status.terrified == crate::status::TERRIFIED {
+            return true;
         }
         let half = m.info.max_hp / 2;
         let tactic = self.ai.tactic(member);
@@ -2072,5 +2076,17 @@ mod tests {
         };
         assert_eq!(d.unset_marker(), Ok(()));
         assert_eq!(d.bag().slots[0], Item::new(0x74, 1));
+    }
+
+    #[test]
+    fn terrified_ally_runs_away_from_pickup() {
+        let mut g = run();
+        let d = dungeon(&mut g);
+        assert!(!d.runs_away(1));
+        d.team[1].info.status.terrified = crate::status::TERRIFIED;
+        assert!(d.runs_away(1));
+        // Leader is exempt.
+        d.team[0].info.status.terrified = crate::status::TERRIFIED;
+        assert!(!d.runs_away(0));
     }
 }
