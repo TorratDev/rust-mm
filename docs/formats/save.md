@@ -269,6 +269,24 @@ These need a run on Blue with `py-desmume` and the scripts in `verification/v7-t
 - **[open]** P6.4 (a valid roster record at level 0; no creator found), P6.3 (team flag values other than 0 and 3), P2c (who writes roster `+1 = 0x02` and who sets the ginseng after a dungeon), P5 (the unlock meanings and the roster-id to species mapping), and P8 (the meanings of the 4B98, friend-area, mail and `unk418` fields).
 - **[open]** Check the whole layout on a real save file (local only, never committed).
 
+## 5. Native import mapping and gaps (#536)
+
+`crates/save/src/ds.rs` implements a panic-free reader (`ds::read`) and native mapper (`DsSave::to_native`) for raw DS flash (`0x40000` bytes), DeSmuME `.dsv` files (ignoring the trailing 122-byte footer), and single `0x57D8` main-save blocks.
+
+- **Slot and corruption rules (`ReadSaveFromPak`):** detects all-`0xFF` blank images (`DsSaveError::Blank`), checks Copy A (`0x0000`) wrapping word sum and falls back to Copy B (`0x6000`) on checksum mismatch, fails immediately without falling back if Copy A's checksum matches but `+0x414 != 0x06061320` (`DsSaveError::BadMagic`), and checks `VERSION == 30` at `+0x004` (`DsSaveError::BadScriptVersion`).
+- **Decoded sections:** raw `0x400`-byte global script variables (`+0x004`), header metadata (`+0x404..+0x44C`), `RecruitedPokemon` (`0x0000`, 413 roster records + 4 team-block entries + team/leader indices), `TeamInventory` (`0x48A8`, 20 bag items, 240 storage counts, 8 shop + 4 wares items, money, savings), and `FriendAreas` (`0x4A90`, 58 flags).
+- **Mapped to native `GameState` (`Snapshot` + `Resume`):**
+  - `global_rng` (`+0x420`) → `Snapshot::global` and `Snapshot::run_seed`
+  - `inventory.bag` (20 `Item` slots) → `Resume::items.bag.slots`
+  - `inventory.money` (clamped to `0..=MONEY_CAP`) → `Resume::items.bag.money`
+- **Returned on `ImportReport` and recorded in `gaps` (no native `GameState` field yet):**
+  - `roster` / `active_team` (`DsPokemon` records — out-of-dungeon roster is not yet in `GameState`)
+  - `story_vars` (`0x400`-byte script variable block)
+  - `savings` (bank gold), `storage` (240 Kangaskhan storage counts), `kecleon_shop` (town shop/wares), `friend_areas` (58 ownership bits)
+  - `quicksave` (`save_kind == 2` suspended dungeon in sectors 16–20)
+  - `unparsed_sections` (`Poke2`, `rescue_team_info`, `adventure_data`, `4B98`, and `mail`)
+- **Tests:** unit tests, `proptest` fuzz-style checks, and `fuzz/fuzz_targets/save_ds.rs`. Set `RESCUE_DS_SAVE=/path/to/save.dsv` to run the env-gated `imports_real_ds_save_when_configured` test against a local save image (skipped when unset).
+
 ## Links
 
 - Symbols: [`symbols.md`](../symbols.md)

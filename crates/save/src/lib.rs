@@ -29,6 +29,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ds;
+
 use rescue_sim::state::{GameState, Resume, Snapshot, StateError};
 
 pub const MAGIC: [u8; 4] = *b"RSAV";
