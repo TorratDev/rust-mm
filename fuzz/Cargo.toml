@@ -83,6 +83,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "formats_script"
+path = "fuzz_targets/formats_script.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "data_tables"
 path = "fuzz_targets/data_tables.rs"
 test = false
