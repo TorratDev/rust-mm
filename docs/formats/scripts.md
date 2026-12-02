@@ -2,7 +2,7 @@
 
 Layout of the ground-mode scripts: where they are stored, the lookup chain, and the command record. Engine behaviour and the opcode table are in [`re/scripts.md`](../re/scripts.md). Issue [#362](https://github.com/TorratDev/rust-mm/issues/362).
 
-Status: **research notes**. No parser exists in `crates/formats`. The layout is read from the ARM9 and overlay code and checked against the retail ROM at runtime. Addresses are ARM9 unless marked `ov_0000::`. Table contents are not recorded.
+Status: **implemented** in [`crates/formats/src/script.rs`](../../crates/formats/src/script.rs) with fuzz target [`fuzz/fuzz_targets/formats_script.rs`](../../fuzz/fuzz_targets/formats_script.rs) and ROM-gated checks in [`tests/tests/scripts.rs`](../../tests/tests/scripts.rs). The layout is read from the ARM9 and overlay code and checked against the retail ROM at runtime. Addresses are ARM9 unless marked `ov_0000::`. Table contents are not recorded.
 
 ## Where the data lives
 

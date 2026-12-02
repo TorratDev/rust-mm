@@ -14,9 +14,11 @@ mod boot;
 mod combat;
 mod draw;
 mod dungeon;
+mod ground;
 mod input;
 mod item_menu;
 mod items;
+mod job_board;
 mod save;
 mod scene;
 mod title;
@@ -221,7 +223,7 @@ impl Game for App {
     }
 
     fn draw(&mut self, screen: Screen, p: &mut Painter<'_>) -> Result<(), PlatformError> {
-        let title = self.title_frame(screen);
+        let title = self.scene_frame(screen);
         let view = draw::View {
             scene: self.scene,
             dungeon: self.dungeon(),

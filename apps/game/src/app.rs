@@ -25,13 +25,16 @@ use rescue_sim::throw::{ThrowResult, ThrowSource};
 use crate::boot::RomCheck;
 use crate::combat::{self, Act, ActKind, LOG_LINES, Tables};
 use crate::dungeon::{self, Dungeon, Figure, FloorData, IDLE_GROUP, MonsterArt, WALK_GROUP};
+use crate::ground::{GroundFlow, GroundScene};
 use crate::input::{self, MenuInput};
 use crate::item_menu::{Action, ItemMenu};
 use crate::items::{self, ItemArt};
+use crate::job_board::JobBoardUi;
 use crate::save;
 use crate::scene::{MenuItem, Scene};
 use crate::title::{self, MenuClock, MenuView, PanelView, TitleArt};
 use crate::walk::Walk;
+use rescue_sim::story::DungeonResult;
 
 /// The leader's attack pose: group 2, the close-range strike (docs/formats/sprites.md).
 // shortcut: Regular Attack's own group is `GetMoveAnimId`'s answer for move `0x163`, which is not
@@ -142,6 +145,10 @@ pub struct App {
     /// The global generator, which draws the backdrop.
     // shortcut: seeded from the run's seed; the game seeds it from the console's MAC address.
     rng: GlobalRng,
+    /// Ground/cutscene scene state when in [`Scene::Cutscene`] or [`Scene::Ground`].
+    ground: Option<GroundScene>,
+    /// Pelipper job board UI state when in [`Scene::JobBoard`].
+    job_board: Option<JobBoardUi>,
 }
 
 impl App {
@@ -187,6 +194,8 @@ impl App {
             leave: None,
             backdrop: 0,
             rng: GlobalRng::from_state(config.seed),
+            ground: None,
+            job_board: None,
         };
         app.title = app.rom.as_deref().and_then(|rom| {
             TitleArt::from_rom(rom)
@@ -283,15 +292,26 @@ impl App {
         }
         self.track_menu();
         self.track_log();
-        if self.scene == Scene::Dungeon {
-            if self.game.is_none() {
-                self.enter_dungeon();
+        match self.scene {
+            Scene::Dungeon => {
+                if self.game.is_none() {
+                    self.enter_dungeon();
+                }
+                if self.scene == Scene::Dungeon {
+                    self.step_dungeon(buttons, pressed);
+                }
             }
-            if self.scene == Scene::Dungeon {
-                self.step_dungeon(buttons, pressed);
+            Scene::Cutscene | Scene::Ground => {
+                self.leave_dungeon();
+                self.step_ground(buttons, pressed);
             }
-        } else {
-            self.leave_dungeon();
+            Scene::JobBoard => {
+                self.leave_dungeon();
+                self.step_job_board(pressed);
+            }
+            _ => {
+                self.leave_dungeon();
+            }
         }
         self.track_menu();
         Flow::Continue
@@ -468,6 +488,121 @@ impl App {
         }
     }
 
+    /// Frame to show for `screen`, covering title/menu scenes as well as cutscene, ground, and
+    /// job board scenes.
+    pub fn scene_frame(&self, screen: Screen) -> Option<Frame> {
+        match self.scene {
+            Scene::Cutscene | Scene::Ground => {
+                let ground = self.ground.as_ref()?;
+                Some(match screen {
+                    Screen::Top => ground.render_top(),
+                    Screen::Bottom => ground.render_bottom(),
+                })
+            }
+            Scene::JobBoard => {
+                let ui = self.job_board.as_ref()?;
+                let ground = self.ground.as_ref()?;
+                Some(match screen {
+                    Screen::Top => ui.render_top(&ground.story),
+                    Screen::Bottom => ui.render_bottom(&ground.story),
+                })
+            }
+            _ => self.title_frame(screen),
+        }
+    }
+
+    /// Enters the opening cutscene + ground story loop (used by Slice 8 tests and callers).
+    #[allow(dead_code)]
+    pub fn start_story_loop(&mut self) {
+        let mut ground = GroundScene::with_opening_slice(self.config.seed);
+        if let Some(rom) = self.rom.as_deref() {
+            let _ = ground.load_rom_map(rom, "t01p01");
+        }
+        self.ground = Some(ground);
+        self.scene = Scene::Cutscene;
+    }
+
+    /// Enters free-movement ground mode directly.
+    #[allow(dead_code)]
+    pub fn enter_ground(&mut self) {
+        if self.ground.is_none() {
+            let mut g = GroundScene::with_opening_slice(self.config.seed);
+            g.in_cutscene = false;
+            self.ground = Some(g);
+        }
+        self.scene = Scene::Ground;
+    }
+
+    /// Opens the Pelipper Job Board UI over the current ground state.
+    #[allow(dead_code)]
+    pub fn open_job_board(&mut self) {
+        if self.ground.is_none() {
+            self.enter_ground();
+        }
+        self.job_board = Some(JobBoardUi::new());
+        self.scene = Scene::JobBoard;
+    }
+
+    fn step_ground(&mut self, held: ButtonState, pressed: ButtonState) {
+        if self.ground.is_none() {
+            self.start_story_loop();
+        }
+        let Some(ground) = self.ground.as_mut() else {
+            return;
+        };
+        match ground.step(held, pressed) {
+            GroundFlow::Continue => {
+                self.scene = if ground.in_cutscene {
+                    Scene::Cutscene
+                } else {
+                    Scene::Ground
+                };
+            }
+            GroundFlow::OpenJobBoard => {
+                self.job_board = Some(JobBoardUi::new());
+                self.scene = Scene::JobBoard;
+            }
+            GroundFlow::EnterDungeon(dungeon_id) => {
+                self.config.dungeon = dungeon_id;
+                self.config.floor = 1;
+                self.scene = Scene::Dungeon;
+            }
+        }
+    }
+
+    fn step_job_board(&mut self, pressed: ButtonState) {
+        let (Some(ui), Some(ground)) = (self.job_board.as_mut(), self.ground.as_mut()) else {
+            self.scene = Scene::Ground;
+            return;
+        };
+        if !ui.step(pressed, &mut ground.story, &mut ground.rng) {
+            self.job_board = None;
+            self.scene = Scene::Ground;
+        }
+    }
+
+    fn finish_dungeon(&mut self, cleared: bool) {
+        if let Some(ground) = self.ground.as_mut() {
+            let mut bag = self.game.as_ref().map(|g| *g.bag()).unwrap_or_default();
+            let result = if cleared {
+                DungeonResult::Clear
+            } else {
+                DungeonResult::Defeat
+            };
+            let _ = ground.story.apply_dungeon_result(
+                self.config.dungeon,
+                result,
+                &mut bag,
+                &mut ground.rng,
+            );
+            ground.in_cutscene = false;
+            self.leave_dungeon();
+            self.scene = Scene::Ground;
+        } else {
+            self.back_to_menu();
+        }
+    }
+
     /// Whether this tick confirms Continue on the menu.
     fn continue_pressed(&self, pressed: ButtonState) -> bool {
         let confirm = pressed.is_held(rescue_platform::DsButton::A)
@@ -597,6 +732,11 @@ impl App {
         // Poke); the tables apply to the pick-ups, uses and throws and to the later floors.
         if let Some(d) = self.data.as_ref() {
             game = game.with_item_tables(d.item_tables().clone());
+        }
+        if let Some(ground) = self.ground.as_ref() {
+            game = game.with_story(ground.story.clone());
+            game.story_mut().begin_dungeon_entry(self.config.dungeon);
+            game.spawn_taken_mission_targets(self.config.dungeon, floor);
         }
         self.game = Some(game);
         if !self.show_floor() {
@@ -755,7 +895,8 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared | Outcome::LeaderDefeated => self.back_to_menu(),
+            Outcome::DungeonCleared => self.finish_dungeon(true),
+            Outcome::LeaderDefeated => self.finish_dungeon(false),
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
     }
@@ -870,7 +1011,8 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared | Outcome::LeaderDefeated => self.back_to_menu(),
+            Outcome::DungeonCleared => self.finish_dungeon(true),
+            Outcome::LeaderDefeated => self.finish_dungeon(false),
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
         Some(result)

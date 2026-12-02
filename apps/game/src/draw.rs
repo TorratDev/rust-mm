@@ -114,7 +114,10 @@ fn top(
         Scene::AdventureLog
         | Scene::ConfirmDelete { .. }
         | Scene::Unavailable { .. }
-        | Scene::Dungeon => p.fill_rect(48, 80, 160, 32, ROW)?,
+        | Scene::Dungeon
+        | Scene::Cutscene
+        | Scene::Ground
+        | Scene::JobBoard => p.fill_rect(48, 80, 160, 32, ROW)?,
     }
     Ok(())
 }
