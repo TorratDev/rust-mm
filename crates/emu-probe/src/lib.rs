@@ -61,6 +61,20 @@ pub const TEAM: u32 = 0x11314;
 pub const WILD: u32 = 0x11324;
 /// Entity +0x70 is the info pointer.
 pub const ENTITY_INFO: u32 = 0x70;
+/// Pointer to the team inventory struct (`gTeamInventoryRef`).
+pub const INV_PTR: u32 = 0x020D_ECF8;
+/// Money offset inside the team inventory (`s32`).
+pub const INV_MONEY: u32 = 0x234;
+/// Bag slot count (20 × 3 bytes).
+pub const BAG_SLOTS: usize = 20;
+/// Held item offset inside entity info (`3` bytes).
+pub const INFO_HELD: u32 = 0x5A;
+/// Floor item high-water mark (`s16`), item byte array (`3 * 64`), and entity pointer array (`4 * 64`).
+pub const NUM_ITEMS: u32 = 0x3424;
+pub const FLOOR_ITEMS: u32 = 0x3364;
+pub const ITEM_ENTS: u32 = 0x113B4;
+pub const FLOOR_ITEM_SLOTS: usize = 64;
+const ENTITY_TYPE_ITEM: u32 = 3;
 
 /// The global LCG multiplier: `s = s * LCG_MUL + 1` (docs/re/rng.md).
 pub const LCG_MUL: u32 = 0x5D58_8B65;
@@ -350,6 +364,65 @@ pub fn entity(ram: &Ram, ptr: u32) -> Result<Option<Value>> {
     })))
 }
 
+fn item_json(bytes: &[u8]) -> Option<Value> {
+    (bytes[0] & 1 != 0).then(|| json!({ "flags": bytes[0], "qty": bytes[1], "id": bytes[2] }))
+}
+
+/// The `items` group of a trace row (`docs/golden-traces.md`, `docs/re/items.md` P1/P7).
+pub fn items_snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
+    let inv = ram.u32(INV_PTR)?;
+    let (money, bag) = if inv != 0 {
+        let money = ram.u32(inv + INV_MONEY)? as i32;
+        let raw = ram.bytes(inv, (BAG_SLOTS * 3) as u32)?;
+        let bag = raw.chunks_exact(3).map(item_json).collect::<Vec<_>>();
+        (money, bag)
+    } else {
+        (0, vec![None; BAG_SLOTS])
+    };
+
+    let mut held = Vec::with_capacity(4);
+    for i in 0..4 {
+        let ptr = ram.u32(dungeon + TEAM + 4 * i)?;
+        let slot = if ptr != 0 && ram.u32(ptr)? != 0 {
+            let info = ram.u32(ptr + ENTITY_INFO)?;
+            let raw = ram.bytes(info + INFO_HELD, 3)?;
+            item_json(&raw)
+        } else {
+            None
+        };
+        held.push(slot);
+    }
+
+    let num_items = u16::try_from(ram.s16(dungeon + NUM_ITEMS)?).unwrap_or(0);
+    let active = usize::from(num_items).min(FLOOR_ITEM_SLOTS);
+    let mut floor = vec![None; FLOOR_ITEM_SLOTS];
+    if active > 0 {
+        let raw = ram.bytes(dungeon + FLOOR_ITEMS, (active * 3) as u32)?;
+        for (i, slot_bytes) in raw.chunks_exact(3).enumerate() {
+            let p = ram.u32(dungeon + ITEM_ENTS + 4 * i as u32)?;
+            if p != 0 && ram.u32(p)? == ENTITY_TYPE_ITEM {
+                floor[i] = Some(json!({
+                    "x": ram.s16(p + 0x4)?,
+                    "y": ram.s16(p + 0x6)?,
+                    "item": {
+                        "flags": slot_bytes[0],
+                        "qty": slot_bytes[1],
+                        "id": slot_bytes[2],
+                    },
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "money": money,
+        "bag": bag,
+        "held": held,
+        "floor": floor,
+        "numItems": num_items,
+    }))
+}
+
 /// The golden-trace row fields read at [`TRIGGER`] (without `tilesSha256`, `frame` and
 /// `actions`, which the caller adds).
 pub fn snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
@@ -370,6 +443,7 @@ pub fn snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
         "dungeonPreseed": ram.u32(G_DUNGEON_PRESEED)?,
         "team": team,
         "wild": wild,
+        "items": items_snapshot(ram, dungeon)?,
     }))
 }
 

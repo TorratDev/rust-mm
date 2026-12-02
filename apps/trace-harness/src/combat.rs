@@ -4,10 +4,12 @@
 //! are not run (#73). So the target and the leader are set from the trace before each row, and
 //! a row's HP change that a monster caused is not compared.
 
-use rescue_data::combat::CombatTables;
+use rescue_data::combat::{ARM9_RAM, CombatTables, OVERLAY1_RAM};
+use rescue_data::item::parse_items;
 use rescue_data::moves::{Move, parse_moves};
 use rescue_data::species::{LevelData, Species, parse_level_data, parse_species};
 use rescue_formats::archive::Archive;
+use rescue_formats::read as bytes;
 use rescue_nds::binary::{binary_bytes, overlay_data, read_overlay_tables};
 use rescue_nds::blz;
 use rescue_nds::fs::Filesystem;
@@ -15,7 +17,10 @@ use rescue_nds::header::Header;
 use rescue_sim::combat::CombatData;
 use rescue_sim::command::{Command, Direction, Outcome};
 use rescue_sim::floor_gen::FloorProperties;
+use rescue_sim::item_use::{HealAmount, UseParams};
+use rescue_sim::items::ItemTables;
 use rescue_sim::state::{GameState, MoveSlot, Snapshot};
+use rescue_sim::throw::ThrowParams;
 use rescue_trace::{Entity, TurnRow};
 
 use crate::actions::command_for;
@@ -47,6 +52,62 @@ pub struct CombatSetup {
     weights: Vec<u16>,
     levels: Vec<Vec<LevelData>>,
     species: Vec<Species>,
+    item_tables: ItemTables,
+    throw_params: ThrowParams,
+}
+
+/// ARM9 address of the 100-entry `u32` Poké money table (`docs/re/items.md`).
+const MONEY_VALUES_ADDR: u32 = 0x0209_1FA8;
+const MONEY_VALUE_COUNT: usize = 100;
+/// Overlay 1 item-handler literals (`docs/re/items.md`, P2 and P3).
+const ORAN_HEAL_ADDR: u32 = 0x021A_A248;
+const ORAN_MAX_RISE_ADDR: u32 = 0x021A_A240;
+const SITRUS_HEAL_ADDR: u32 = 0x021A_A238;
+const SITRUS_MAX_RISE_ADDR: u32 = 0x021A_A230;
+const LIFE_MAX_RISE_ADDR: u32 = 0x021A_A22C;
+const GINSENG_PERCENT_ADDR: u32 = 0x021A_A200;
+const THROW_HIT_CHANCE_ADDR: u32 = 0x021A_A268;
+
+fn ov1_s16(ov1: &[u8], addr: u32, what: &'static str) -> Result<i16, String> {
+    let at = addr
+        .checked_sub(OVERLAY1_RAM)
+        .ok_or_else(|| format!("{what}: address {addr:#x} below overlay 1"))? as usize;
+    bytes::i16_at(ov1, at, what).map_err(|e| e.to_string())
+}
+
+fn load_item_tables(
+    arm9: &[u8],
+    ov1: &[u8],
+    items: &[rescue_data::item::Item],
+) -> Result<ItemTables, String> {
+    let mut tables = ItemTables::new();
+    tables.categories = items.iter().map(|i| i.category).collect();
+    tables.stack_amount = items.iter().map(|i| i.spawn_amount[0]).collect();
+    let base = (MONEY_VALUES_ADDR - ARM9_RAM) as usize;
+    tables.money_values = (0..MONEY_VALUE_COUNT)
+        .map(|i| bytes::u32_at(arm9, base + i * 4, "money values").map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    tables.use_params = UseParams {
+        oran: HealAmount {
+            heal: ov1_s16(ov1, ORAN_HEAL_ADDR, "oran heal")?,
+            max_rise: ov1_s16(ov1, ORAN_MAX_RISE_ADDR, "oran max rise")?,
+        },
+        sitrus: HealAmount {
+            heal: ov1_s16(ov1, SITRUS_HEAL_ADDR, "sitrus heal")?,
+            max_rise: ov1_s16(ov1, SITRUS_MAX_RISE_ADDR, "sitrus max rise")?,
+        },
+        life: HealAmount {
+            heal: 0,
+            max_rise: ov1_s16(ov1, LIFE_MAX_RISE_ADDR, "life max rise")?,
+        },
+        ginseng_percent: i32::from(ov1_s16(ov1, GINSENG_PERCENT_ADDR, "ginseng percent")?),
+        orb_moves: items
+            .iter()
+            .map(|i| if i.category == 9 { i.move_id } else { 0 })
+            .collect(),
+        ..UseParams::new()
+    };
+    Ok(tables)
 }
 
 impl CombatSetup {
@@ -73,6 +134,14 @@ impl CombatSetup {
             .map_err(|e| e.to_string())?
             .moves;
         let species = parse_species(file("monspara")?).map_err(|e| e.to_string())?;
+        let items = parse_items(file("itempara")?).map_err(|e| e.to_string())?;
+        let item_tables = load_item_tables(&arm9, &ov1, &items)?;
+        let throw_params = ThrowParams {
+            hit_chance: i32::from(ov1_s16(&ov1, THROW_HIT_CHANCE_ADDR, "throw hit chance")?),
+            can_throw: species.iter().map(|s| s.byte_33 != 0).collect(),
+            landing_ring: ThrowParams::neighbour_ring(),
+            ..ThrowParams::new()
+        };
         let exp_yields = species.iter().map(|s| s.exp_yield).collect();
         let weights = species.iter().map(|s| s.weight).collect();
         let mut levels = vec![Vec::new(); species.len()];
@@ -88,6 +157,8 @@ impl CombatSetup {
             weights,
             levels,
             species,
+            item_tables,
+            throw_params,
         })
     }
 
@@ -203,6 +274,29 @@ pub fn replay_enemies(
     prepare(&mut state, &setup.species)?;
     pin_wild(&mut state)?;
     crate::replay_from(state, rows, crate::Scope::All, Some(&setup.data()))
+}
+
+/// Replays an item-scenario trace (#556) with wild monsters pinned ([`WILD_PINS`]), ROM item and
+/// use/throw tables loaded, and [`crate::Scope::All`] comparison.
+pub fn replay_items(
+    rows: &[TurnRow],
+    properties: Option<&FloorProperties>,
+    setup: &CombatSetup,
+) -> Result<Replay, HarnessError> {
+    let Some(first) = rows.first() else {
+        return Ok(Replay::Match { rows: 0 });
+    };
+    let mut state = state_from_row(first, properties).map_err(HarnessError::Start)?;
+    prepare(&mut state, &setup.species)?;
+    pin_wild(&mut state)?;
+    let state = state.with_item_tables(setup.item_tables.clone());
+    crate::replay_from_with(
+        state,
+        rows,
+        crate::Scope::All,
+        Some(&setup.data()),
+        Some(&setup.throw_params),
+    )
 }
 
 /// The partner's attack and defence at level 5 (species 4), read from the emulator with the wild

@@ -1,0 +1,16 @@
+# Tiny Woods F1 items_berry (--poke-bag 0x38:0): on turn 1, open Items -> slot 0 -> Eat Sitrus
+# Berry at full HP (raises HP and maxHp from 30 to 32 via 021AA230), then step DOWN_LEFT.
+300 A
+304 -
+420 X
+426 -
+460 DOWN
+466 -
+500 A
+506 -
+540 A
+546 -
+580 A
+586 -
+900 DOWN LEFT
+906 -

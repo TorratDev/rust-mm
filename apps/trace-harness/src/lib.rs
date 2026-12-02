@@ -29,9 +29,10 @@ use rescue_sim::command::{Command, Direction, Outcome};
 use rescue_sim::floor_gen::FloorProperties;
 use rescue_sim::items::{BAG_SLOTS, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemsSnapshot};
 use rescue_sim::state::{GameState, Monster, Snapshot, TEAM_SLOTS};
+use rescue_sim::throw::{ThrowParams, ThrowResult};
 use rescue_trace::{Entity, FloorItemRow, Header, ItemRow, ItemsRow, TurnRow};
 
-use crate::actions::{ActionError, command_for, command_name};
+use crate::actions::{ActionError, command_for, command_name, throw_for};
 use crate::start::{RowError, state_from_row, team_index};
 
 /// Row fields the comparison does not check, with the reason. `render_divergence` does not
@@ -377,10 +378,21 @@ pub fn replay_combat(
 
 /// [`replay_combat`] from a start state the caller has prepared (see [`combat::replay_enemies`]).
 pub(crate) fn replay_from(
+    state: GameState,
+    rows: &[TurnRow],
+    scope: Scope,
+    combat: Option<&CombatData<'_>>,
+) -> Result<Replay, HarnessError> {
+    replay_from_with(state, rows, scope, combat, None)
+}
+
+/// [`replay_from`] with optional throw parameters for item-throw actions (`0x0B`, `0x27`, `0x41`).
+pub(crate) fn replay_from_with(
     mut state: GameState,
     rows: &[TurnRow],
     scope: Scope,
     combat: Option<&CombatData<'_>>,
+    throw: Option<&ThrowParams>,
 ) -> Result<Replay, HarnessError> {
     let mut applied = false;
     // The tile the last attack lands on, read before it ran (see `leader_target`).
@@ -399,6 +411,23 @@ pub(crate) fn replay_from(
             }));
         }
         for (position, action) in row.actions.iter().enumerate() {
+            if let (Some(params), Some(data)) = (throw, combat)
+                && let Some(parsed) = throw_for(action)
+            {
+                let (source, dir) = parsed.map_err(|source| HarnessError::Action {
+                    row: number,
+                    index: position + 1,
+                    source,
+                })?;
+                applied = true;
+                if state.throw_item(source, dir, None, params, data) == ThrowResult::Unmodelled {
+                    return Ok(Replay::SimGap {
+                        row: number,
+                        command: "Throw",
+                    });
+                }
+                continue;
+            }
             let command = command_for(action).map_err(|source| HarnessError::Action {
                 row: number,
                 index: position + 1,

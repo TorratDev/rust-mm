@@ -1,0 +1,32 @@
+# Tiny Woods F1 items_throw (--poke-bag 1:2): turn UP_RIGHT toward Nincada (22, 23) and throw
+# Stick 1 (hits/KOs, qty 2 -> 1), then turn DOWN and throw Stick 2 (misses, lands at (20, 29)).
+300 A
+304 -
+360 Y
+365 Y UP RIGHT
+371 Y
+374 -
+420 X
+426 -
+460 DOWN
+466 -
+500 A
+506 -
+540 A
+546 -
+580 A
+586 -
+900 Y
+905 Y DOWN
+911 Y
+914 -
+950 X
+956 -
+990 DOWN
+996 -
+1030 A
+1036 -
+1070 A
+1076 -
+1110 A
+1116 -
