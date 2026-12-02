@@ -9,13 +9,13 @@ use std::fmt;
 
 use rescue_sim::floor::{Floor, HEIGHT, Tile, WIDTH};
 use rescue_sim::floor_gen::FloorProperties;
-use rescue_sim::items::ItemsSnapshot;
+use rescue_sim::items::{Bag, FloorItem, Item, ItemsSnapshot};
 use rescue_sim::rng::DungeonPreseed;
 use rescue_sim::state::{
     DungeonSnapshot, EntityInfo, FloorSnapshot, GameState, MAX_RESTORED_FLOORS, Monster, MoveSlot,
     NO_MONSTER_HOUSE, Snapshot, StateError, TEAM_SLOTS, TileSnapshot,
 };
-use rescue_trace::{Entity, TurnRow};
+use rescue_trace::{Entity, ItemsRow, TurnRow};
 
 use crate::floor::{FloorError, generate};
 
@@ -177,10 +177,60 @@ pub fn state_from_row(
             stairs_spawn: None,
             stairs_pending: false,
             darkness: 0,
-            items: ItemsSnapshot::default(),
+            items: row
+                .items
+                .as_ref()
+                .map_or_else(ItemsSnapshot::default, items_snapshot_from_row),
         }),
     };
     GameState::restore(&snapshot).map_err(RowError::State)
+}
+
+/// Converts a trace row's [`ItemsRow`] into the sim's [`ItemsSnapshot`] without drawing RNG.
+fn items_snapshot_from_row(row: &ItemsRow) -> ItemsSnapshot {
+    let mut bag = Bag {
+        money: row.money,
+        ..Bag::default()
+    };
+    for (dest, src) in bag.slots.iter_mut().zip(&row.bag) {
+        if let Some(item) = src {
+            *dest = Item {
+                flags: item.flags,
+                qty: item.qty,
+                id: item.id,
+            };
+        }
+    }
+    let mut held = [Item::default(); TEAM_SLOTS];
+    for (dest, src) in held.iter_mut().zip(&row.held) {
+        if let Some(item) = src {
+            *dest = Item {
+                flags: item.flags,
+                qty: item.qty,
+                id: item.id,
+            };
+        }
+    }
+    let floor = row
+        .floor
+        .iter()
+        .map(|slot| {
+            slot.map(|f| FloorItem {
+                pos: (f.x, f.y),
+                item: Item {
+                    flags: f.item.flags,
+                    qty: f.item.qty,
+                    id: f.item.id,
+                },
+            })
+        })
+        .collect();
+    ItemsSnapshot {
+        bag,
+        held,
+        floor,
+        num_items: row.num_items,
+    }
 }
 
 /// The floor's tiles row by row, as the snapshot holds them.
@@ -475,5 +525,50 @@ mod tests {
             state_from_row(&row, None),
             Err(RowError::State(StateError::WildTooLarge(17)))
         );
+    }
+
+    #[test]
+    fn row_items_are_seeded_into_start_state() {
+        use rescue_trace::{FloorItemRow, ItemRow};
+        let mut bag = vec![None; 20];
+        bag[0] = Some(ItemRow {
+            flags: 1,
+            qty: 1,
+            id: 0x20,
+        });
+        let mut floor = vec![None; 64];
+        floor[2] = Some(FloorItemRow {
+            x: 7,
+            y: 8,
+            item: ItemRow {
+                flags: 1,
+                qty: 5,
+                id: 0x69,
+            },
+        });
+        let mut row = row_after(
+            0x00FF_80BA,
+            1,
+            [Some(entity(1, 5, 6)), None, None, None],
+            vec![],
+        );
+        row.items = Some(ItemsRow {
+            money: 42,
+            bag,
+            held: vec![
+                Some(ItemRow {
+                    flags: 1,
+                    qty: 1,
+                    id: 0x22,
+                }),
+                None,
+                None,
+                None,
+            ],
+            floor,
+            num_items: 3,
+        });
+        let state = state_from_row(&row, None).expect("start with items");
+        assert_eq!(compare_row(&row, &state.snapshot()), Vec::new());
     }
 }

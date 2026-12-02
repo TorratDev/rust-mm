@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::boot_sync;
 use rescue_emu_probe::{
-    self as rt, Emu, LaunchOptions, Ram, SessionOptions, parse_inputs, snapshot,
+    self as rt, Emu, LaunchOptions, Ram, SessionOptions, parse_inputs, poke::Poke, snapshot,
 };
 use rescue_nds::rom::{Sha1, identify_bytes};
 use serde_json::{Value, json};
@@ -46,8 +46,14 @@ pub const DUST_REV: &str = "b9052c9d37f7c2aff3d16e25e14cac41ae15750a";
 const USAGE: &str = "usage: rescue-trace-harness capture ROM --make-state STATE [--settle-frames N]
        rescue-trace-harness capture ROM OUT [--state STATE] [--scenario NAME]
                                     [--turn-inputs FILE] [--frames N] [--turn-reference TRACE]
+                                    [--poke-bag ID:QTY]...
   common: [--firmware FILE] [--boot-inputs FILE] [--boot-sync FILE|none]
           [--max-boot-frames N]; dust-headless from $DUST_HEADLESS or PATH";
+
+/// `gDungeon + 0x64C`: gates bag access and tutorial dialogs in story dungeons (docs/re/items.md).
+const BAG_GATE: u32 = 0x64C;
+/// Number of bag slots in the team inventory (`0x20` slots max in Red/Blue; Blue floor bag is 20).
+const MAX_BAG_SLOTS: usize = 20;
 
 /// Parsed `capture` arguments.
 #[derive(Debug, PartialEq)]
@@ -70,6 +76,8 @@ pub struct Args {
     /// about 40 frames after it; an RL start state needs the team, #667).
     pub settle_frames: u32,
     pub firmware: Option<PathBuf>,
+    /// Seed bag items `(id, qty)` poked 60 frames after entering the dungeon, opening the bag gate.
+    pub poke_bag: Vec<(u8, u8)>,
 }
 
 /// `verification/v7-trace` in this checkout, for the default input files.
@@ -92,6 +100,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         max_boot_frames: 30000,
         settle_frames: 0,
         firmware: None,
+        poke_bag: Vec::new(),
     };
     let mut positional = Vec::new();
     let mut it = args.iter();
@@ -120,6 +129,14 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--max-boot-frames" => a.max_boot_frames = number()?,
             "--settle-frames" => a.settle_frames = number()?,
             "--firmware" => a.firmware = Some(value.into()),
+            "--poke-bag" => {
+                if a.poke_bag.len() >= MAX_BAG_SLOTS {
+                    return Err(format!(
+                        "--poke-bag: at most {MAX_BAG_SLOTS} items fit in the bag"
+                    ));
+                }
+                a.poke_bag.push(parse_bag_item(value)?);
+            }
             _ => return Err(format!("unknown option {arg}\n{USAGE}")),
         }
     }
@@ -129,7 +146,49 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if positional.next().is_some() || (a.out.is_none() == a.make_state.is_none()) {
         return Err(format!("give exactly one of OUT and --make-state\n{USAGE}"));
     }
+    if a.make_state.is_some() && !a.poke_bag.is_empty() {
+        return Err(format!(
+            "--poke-bag is only used when recording a trace\n{USAGE}"
+        ));
+    }
     Ok(a)
+}
+
+fn parse_bag_item(value: &str) -> Result<(u8, u8), String> {
+    let (id_str, qty_str) = value
+        .split_once(':')
+        .ok_or_else(|| format!("--poke-bag expects ID:QTY, got {value}"))?;
+    let id = match id_str
+        .strip_prefix("0x")
+        .or_else(|| id_str.strip_prefix("0X"))
+    {
+        Some(hex) => u8::from_str_radix(hex, 16),
+        None => id_str.parse(),
+    }
+    .map_err(|_| format!("--poke-bag: invalid item id {id_str}"))?;
+    let qty = qty_str
+        .parse()
+        .map_err(|_| format!("--poke-bag: invalid qty {qty_str}"))?;
+    if id == 0 {
+        return Err("--poke-bag: item id must be non-zero".to_owned());
+    }
+    Ok((id, qty))
+}
+
+fn poke_bag_items(ram: &Ram, items: &[(u8, u8)]) -> Result<(), String> {
+    let dg = ram.u32(rt::G_DUNGEON).map_err(|e| e.to_string())?;
+    let inv = ram.u32(rt::INV_PTR).map_err(|e| e.to_string())?;
+    if dg == 0 || inv == 0 {
+        return Err("poke-bag: dungeon or inventory pointer is null at frame 60".to_owned());
+    }
+    for (slot, &(id, qty)) in items.iter().enumerate() {
+        let base = inv + slot as u32 * 3;
+        ram.poke_u8(base, 1).map_err(|e| e.to_string())?;
+        ram.poke_u8(base + 1, qty).map_err(|e| e.to_string())?;
+        ram.poke_u8(base + 2, id).map_err(|e| e.to_string())?;
+    }
+    ram.poke_u8(dg + BAG_GATE, 1).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Runs `capture`. `Err` on any failure (exit 2 in the CLI).
@@ -471,6 +530,9 @@ fn record(emu: &Emu, a: &Args, sha1: &str) -> Result<(), String> {
     // Anchored inputs: (next input, dust frame of each row so far is in `rec`).
     let mut next = 0;
     for f in 0..a.frames {
+        if f == 60 && !a.poke_bag.is_empty() {
+            poke_bag_items(&emu.ram(), &a.poke_bag)?;
+        }
         lock(&rec).frame = f;
         match &anchored {
             None => {
@@ -696,5 +758,31 @@ mod tests {
     fn default_input_files_exist() {
         let a = parse_args(&args(&["rom.nds", "out"])).unwrap();
         assert!(a.boot_inputs.is_file() && a.turn_inputs.is_file());
+    }
+
+    #[test]
+    fn parses_poke_bag_items() {
+        let a = parse_args(&args(&[
+            "rom.nds",
+            "out",
+            "--poke-bag",
+            "0x37:1",
+            "--poke-bag",
+            "1:5",
+        ]))
+        .unwrap();
+        assert_eq!(a.poke_bag, [(0x37, 1), (1, 5)]);
+        assert!(parse_args(&args(&["rom.nds", "out", "--poke-bag", "bad"])).is_err());
+        assert!(parse_args(&args(&["rom.nds", "out", "--poke-bag", "0:1"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "rom.nds",
+                "--make-state",
+                "s",
+                "--poke-bag",
+                "1:1"
+            ]))
+            .is_err()
+        );
     }
 }

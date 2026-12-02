@@ -1,0 +1,14 @@
+# Tiny Woods F1 items_money: walk DOWN_LEFT twice from (20, 25) to (18, 27) onto Poke (qty 4),
+# dismiss the pickup dialog, then step DOWN once to (18, 28). No --poke-bag.
+300 A
+304 -
+400 DOWN LEFT
+406 -
+450 DOWN LEFT
+456 -
+600 A
+604 -
+750 A
+754 -
+900 DOWN
+906 -
