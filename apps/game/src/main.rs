@@ -17,8 +17,10 @@ mod dungeon;
 mod input;
 mod item_menu;
 mod items;
+mod menus;
 mod save;
 mod scene;
+mod text;
 mod title;
 mod walk;
 
@@ -222,6 +224,7 @@ impl Game for App {
 
     fn draw(&mut self, screen: Screen, p: &mut Painter<'_>) -> Result<(), PlatformError> {
         let title = self.title_frame(screen);
+        let (menu_lines, menu_cursor) = self.menu_display();
         let view = draw::View {
             scene: self.scene,
             dungeon: self.dungeon(),
@@ -229,6 +232,11 @@ impl Game for App {
             menu_items: self.menu_items(),
             notice: self.notice().is_some(),
             title: title.as_ref(),
+            text: Some(self.text()),
+            menu_lines: &menu_lines,
+            menu_cursor,
+            log: self.log_lines_slice(),
+            notice_text: self.notice(),
         };
         draw::screen(&view, screen, p)
     }

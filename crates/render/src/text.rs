@@ -98,7 +98,7 @@ pub fn text_colour(ch: char) -> u8 {
 }
 
 /// The dialogue font: glyphs sorted by character code.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
     glyphs: Vec<Glyph>,
 }

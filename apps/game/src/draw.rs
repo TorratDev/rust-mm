@@ -1,5 +1,5 @@
-//! Placeholder drawing: coloured blocks stand in for the original screens until the ROM's
-//! graphics and text are loaded. Layout only; no text is drawn yet.
+//! Screen rendering for `apps/game`: composes dungeon/title frames, minimap, framed menu
+//! boxes, message log windows, and notice banners using [`GameText`].
 
 use rescue_platform::{Painter, PlatformError, Rgb, Screen};
 use rescue_render::bg::Frame;
@@ -7,6 +7,7 @@ use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 use crate::dungeon::Dungeon;
 use crate::scene::{SPLASH_TICKS, Scene};
+use crate::text::GameText;
 
 const BACKGROUND: Rgb = Rgb(24, 32, 72);
 const REFUSED: Rgb = Rgb(120, 24, 24);
@@ -16,10 +17,12 @@ const ROW_CURSOR: Rgb = Rgb(250, 250, 250);
 /// The notice bar: x, y, width, height.
 const NOTICE: (u32, u32, u32, u32) = (32, 176, 192, 8);
 const BOTTOM: Rgb = Rgb(16, 56, 32);
+const BOTTOM_BG_RGBA: [u8; 4] = [16, 24, 48, 255];
 
 /// What the screens show: the `scene`; `dungeon`, the floor while the dungeon scene is up;
-/// `menu`, the move menu's cursor while it is open (drawn over the lower screen); `menu_items`,
-/// the main menu's entries; and whether a `notice` (a refused save) is up.
+/// `menu`, the move menu's cursor while it is open; `menu_items`, the main menu's entries;
+/// `notice` / `notice_text`, an active refused-save notice; `title`, optional ROM title frame;
+/// and on-screen text/menu/log state (`text`, `menu_lines`, `menu_cursor`, `log`).
 pub struct View<'a> {
     pub scene: Scene,
     pub dungeon: Option<&'a Dungeon>,
@@ -28,6 +31,11 @@ pub struct View<'a> {
     pub notice: bool,
     /// The title screens' frame for the screen being drawn, when the art is loaded.
     pub title: Option<&'a Frame>,
+    pub text: Option<&'a GameText>,
+    pub menu_lines: &'a [String],
+    pub menu_cursor: Option<usize>,
+    pub log: &'a [String],
+    pub notice_text: Option<&'a str>,
 }
 
 /// Draws one screen of the view.
@@ -39,36 +47,78 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
         menu_items,
         notice,
         title,
+        text,
+        menu_lines,
+        menu_cursor,
+        log,
+        notice_text,
     } = *view;
     if let Some(frame) = title {
         if screen == Screen::Top && notice && matches!(scene, Scene::Menu { .. }) {
+            if let Some(t) = text
+                && let Some(msg) = notice_text
+            {
+                let mut out = frame.clone();
+                t.render_box(&mut out, (16, 152, 224, 28), &[msg], None);
+                return blit(&out, p);
+            }
             return blit(&with_notice(frame), p);
         }
         return blit(frame, p);
     }
     match screen {
-        Screen::Top => top(scene, dungeon, (menu_items, notice), p),
-        Screen::Bottom if scene == Scene::Dungeon && menu.is_some() => {
-            p.clear(BOTTOM);
-            // shortcut: no text is drawn yet, so a move's name is not shown: one row per slot, and the last one is Suspend.
-            for i in 0..crate::input::MENU_ROWS {
-                let colour = if menu == Some(i) { ROW_CURSOR } else { ROW };
-                p.fill_rect(64, 40 + 24 * i as i32, 128, 16, colour)?;
+        Screen::Top => top(scene, dungeon, (menu_items, notice), text, notice_text, p),
+        Screen::Bottom if scene == Scene::Dungeon => {
+            if !menu_lines.is_empty()
+                && let Some(t) = text
+            {
+                let mut frame = dungeon
+                    .and_then(|d| d.minimap.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| Frame::filled(BOTTOM_BG_RGBA));
+                let refs: Vec<&str> = menu_lines.iter().map(String::as_str).collect();
+                t.render_box(&mut frame, (16, 16, 224, 160), &refs, menu_cursor);
+                return blit(&frame, p);
             }
+            if menu.is_some() {
+                p.clear(BOTTOM);
+                for i in 0..crate::input::MENU_ROWS {
+                    let colour = if menu == Some(i) { ROW_CURSOR } else { ROW };
+                    p.fill_rect(64, 40 + 24 * i as i32, 128, 16, colour)?;
+                }
+                return Ok(());
+            }
+            let base = dungeon.and_then(|d| d.minimap.as_ref());
+            if !log.is_empty()
+                && let Some(t) = text
+            {
+                let mut frame = base
+                    .cloned()
+                    .unwrap_or_else(|| Frame::filled(BOTTOM_BG_RGBA));
+                let tail: Vec<&str> = log
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(String::as_str)
+                    .collect();
+                t.render_box(&mut frame, (8, 134, 240, 50), &tail, None);
+                return blit(&frame, p);
+            }
+            match base {
+                Some(m) => blit(m, p),
+                None => {
+                    p.clear(BOTTOM);
+                    Ok(())
+                }
+            }
+        }
+        Screen::Bottom => {
+            p.clear(BOTTOM);
             Ok(())
         }
-        Screen::Bottom => match (scene, dungeon) {
-            (
-                Scene::Dungeon,
-                Some(Dungeon {
-                    minimap: Some(m), ..
-                }),
-            ) => blit(m, p),
-            _ => {
-                p.clear(BOTTOM);
-                Ok(())
-            }
-        },
     }
 }
 
@@ -76,9 +126,21 @@ fn top(
     scene: Scene,
     dungeon: Option<&Dungeon>,
     (menu_items, notice): (usize, bool),
+    text: Option<&GameText>,
+    notice_text: Option<&str>,
     p: &mut Painter<'_>,
 ) -> Result<(), PlatformError> {
     if scene == Scene::Refused {
+        if let Some(t) = text {
+            let mut frame = Frame::filled([REFUSED.0, REFUSED.1, REFUSED.2, 255]);
+            t.render_box(
+                &mut frame,
+                (24, 68, 208, 48),
+                &["ROM refused or missing"],
+                None,
+            );
+            return blit(&frame, p);
+        }
         p.clear(REFUSED);
         return Ok(());
     }
@@ -93,14 +155,44 @@ fn top(
             let w = 160 * ticks.min(SPLASH_TICKS) / SPLASH_TICKS;
             p.fill_rect(48, 88, w, 16, BAR)?;
         }
-        Scene::Title => p.fill_rect(48, 80, 160, 32, BAR)?,
+        Scene::Title => {
+            if let Some(t) = text {
+                let mut frame = Frame::filled([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 255]);
+                t.render_box(
+                    &mut frame,
+                    (36, 72, 184, 42),
+                    &["Pokemon Mystery Dungeon"],
+                    None,
+                );
+                return blit(&frame, p);
+            }
+            p.fill_rect(48, 80, 160, 32, BAR)?;
+        }
         Scene::Menu { cursor } => {
+            if let Some(t) = text {
+                let mut frame = Frame::filled([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 255]);
+                let labels: Vec<&str> = if menu_items >= 4 {
+                    vec!["Continue", "New Game", "Adventure Log", "Delete Save"]
+                } else {
+                    vec!["New Game", "Adventure Log", "Delete Save"]
+                };
+                t.render_box(
+                    &mut frame,
+                    (40, 48, 176, 84),
+                    &labels[..menu_items.min(labels.len())],
+                    Some(cursor),
+                );
+                if notice {
+                    let msg = notice_text.unwrap_or("Save could not be loaded.");
+                    t.render_box(&mut frame, (16, 152, 224, 28), &[msg], None);
+                }
+                return blit(&frame, p);
+            }
             p.fill_rect(48, 24, 160, 24, BAR)?;
             for i in 0..menu_items {
                 let colour = if i == cursor { ROW_CURSOR } else { ROW };
                 p.fill_rect(64, 96 + 24 * i as i32, 128, 16, colour)?;
             }
-            // shortcut: no text is drawn yet, so a refused save is a red bar (the reason is printed).
             if notice {
                 p.fill_rect(
                     NOTICE.0 as i32,

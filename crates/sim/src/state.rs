@@ -24,8 +24,8 @@ use crate::command::{Blocked, Command, Direction, Outcome};
 use crate::floor::{self, Floor, HEIGHT, Room, Tile, WIDTH};
 use crate::floor_gen::{GenState, PortedSteps, UNSET, generate_floor, properties_from_record};
 use crate::items::{
-    Bag, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemState, ItemTables, ItemsSnapshot, SwapSource,
-    spawn_floor_items_for_floor,
+    BAG_SLOTS, Bag, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemState, ItemTables, ItemsSnapshot,
+    SwapSource, spawn_floor_items_for_floor,
 };
 use crate::progression::Progression;
 use crate::rng::{DungeonPreseed, DungeonRng, GlobalRng};
@@ -632,6 +632,12 @@ impl Dungeon {
     pub const fn stairs_pending(&self) -> bool {
         self.stairs_pending
     }
+
+    /// Darkness setting `D` (`0..=3`) of the current floor.
+    #[must_use]
+    pub const fn darkness(&self) -> u8 {
+        self.darkness
+    }
 }
 
 impl Dungeon {
@@ -1113,6 +1119,43 @@ impl GameState {
     /// `02173A48`). It takes the leader's turn. Refusals change nothing (see [`Blocked`]).
     pub fn swap_floor_item(&mut self, source: SwapSource) -> Outcome {
         self.apply_input(Input::Swap(source), None)
+    }
+
+    /// Gives bag slot `bag_slot` to `team_slot`, swapping with that member's currently held item.
+    pub fn give_item(&mut self, bag_slot: u8, team_slot: usize) -> Outcome {
+        let Some(d) = self.dungeon.as_mut() else {
+            return Outcome::Blocked(Blocked::NoDungeon);
+        };
+        let slot = usize::from(bag_slot);
+        if slot >= BAG_SLOTS || team_slot >= d.team.len() {
+            return Outcome::Blocked(Blocked::NoItem);
+        }
+        if !d.items.bag.slots[slot].exists() {
+            return Outcome::Blocked(Blocked::NoItem);
+        }
+        std::mem::swap(&mut d.items.bag.slots[slot], &mut d.items.held[team_slot]);
+        Outcome::Applied
+    }
+
+    /// Toggles `MoveSlot::LINKED` on leader move slot `slot` (`1..4`) when both `slot - 1` and
+    /// `slot` hold valid moves; returns the new linked state.
+    pub fn toggle_move_link(&mut self, slot: usize) -> bool {
+        let Some(d) = self.dungeon.as_mut() else {
+            return false;
+        };
+        if !(1..4).contains(&slot) {
+            return false;
+        }
+        let Some(leader) = d.team.first_mut() else {
+            return false;
+        };
+        if (leader.info.moves[slot - 1].flags & MoveSlot::HOLDS_MOVE) == 0
+            || (leader.info.moves[slot].flags & MoveSlot::HOLDS_MOVE) == 0
+        {
+            return false;
+        }
+        leader.info.moves[slot].flags ^= MoveSlot::LINKED;
+        (leader.info.moves[slot].flags & MoveSlot::LINKED) != 0
     }
 
     /// Throws the leader's bag slot `slot`, or a team member's held item (actions `0x0B`, `0x27`,
@@ -3796,5 +3839,42 @@ mod tests {
         assert_eq!(g2.progression().roster[0].level, 14);
         assert_eq!(g2.progression().roster[0].exp, 12_345);
         assert_ne!(g2.progression().roster[0].iq_skills & (1 << 18), 0);
+    }
+
+    #[test]
+    fn give_item_and_toggle_move_link_update_dungeon_state() {
+        let mut g = run_with_leader(25);
+        {
+            let d = g.dungeon_mut().unwrap();
+            d.items.bag.slots[0] = Item::new(0x46, 1);
+            let mut partner = d.team[0].clone();
+            partner.info.is_team_leader = false;
+            partner.info.species = 4;
+            d.team.push(partner);
+            d.team[0].info.moves[0] = MoveSlot {
+                flags: MoveSlot::HOLDS_MOVE,
+                id: 0x09A,
+                pp: 20,
+                ..MoveSlot::default()
+            };
+            d.team[0].info.moves[1] = MoveSlot {
+                flags: MoveSlot::HOLDS_MOVE,
+                id: 0x054,
+                pp: 15,
+                ..MoveSlot::default()
+            };
+        }
+        assert_eq!(g.give_item(0, 1), Outcome::Applied);
+        assert_eq!(g.dungeon().unwrap().items.held[1], Item::new(0x46, 1));
+        assert!(!g.dungeon().unwrap().items.bag.slots[0].exists());
+        assert_eq!(g.give_item(0, 1), Outcome::Blocked(Blocked::NoItem));
+
+        assert!(!g.toggle_move_link(0));
+        assert!(g.toggle_move_link(1));
+        assert_ne!(
+            g.dungeon().unwrap().team[0].info.moves[1].flags & MoveSlot::LINKED,
+            0
+        );
+        assert!(!g.toggle_move_link(1));
     }
 }
