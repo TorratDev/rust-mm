@@ -71,14 +71,16 @@ Each item of `actions` is one leader action. The game chooses it in `ov_0001::02
 
 Item actions reuse these fields with item selectors (see [Item actions](#item-actions-559)).
 
-### Item actions (#559)
+### Item actions (#559, #556)
 
-[`re/items.md`](re/items.md) has the decode. The sim maps the two item actions in `apps/trace-harness/src/actions.rs`:
+[`re/items.md`](re/items.md) has the decode. The harness maps the item actions in [`apps/trace-harness/src/actions.rs`](../apps/trace-harness/src/actions.rs):
 
-| Id | Command | `param` | `slot` |
-|----|---------|---------|--------|
-| `0x08` | `Drop { slot }` (`02173CCC`) | bag selector `1` to `20` (slot `param - 1`) | unused |
-| `0x0A` | `Swap(SwapSource)` (`02173A48`) | must be `0x80`, the item underfoot | source: bag selector `1` to `20`, or `0x81` for the held item |
+| Id | Dispatch | `param` | `slot` |
+|----|----------|---------|--------|
+| `0x08` | `Command::Drop { slot }` (`02173CCC`) | bag selector `1` to `20` (slot `param - 1`) | unused |
+| `0x0A` | `Command::Swap(SwapSource)` (`02173A48`) | must be `0x80`, the item underfoot | source: bag selector `1` to `20`, or `0x81` for the held item |
+| `0x0C`, `0x0D` | `Command::UseItem { slot }` (`0217371C`) | bag selector `1` to `20` (slot `param - 1`) | unused |
+| `0x0B`, `0x27`, `0x41` | `throw_for` -> `GameState::throw_item` (`021732C4`) | bag selector `1` to `20` (slot `param - 1`), or `0x81` held | unused (`direction` gives the throw aim) |
 
 A `param` or source outside those is an `ActionError` with its position, not a skip.
 
@@ -110,7 +112,7 @@ Which row fields a replay compares, and why. The list is `SKIPPED_FIELDS` in [`a
 | entity `type` | skipped | Entity kind; the snapshot does not store it. |
 | entity `speedStage` | skipped | Speed stage; the snapshot's entity info leaves it out. |
 
-**Floor-item restore:** the normal row-to-state replay currently does neither restore nor draw floor items. `state_from_row` ignores `row.items` and starts with `ItemsSnapshot::default()`; `compare_items` only compares. A row containing items therefore diverges instead of seeding the sim. A separately prepared `GameState` can restore an item snapshot, but that is not the public replay path. See [`re/rng.md`](re/rng.md#during-a-floor-351) P4.
+**Floor-item restore (#556):** `rescue-emu-probe` dumps `items` (`money`, `bag`, `held`, `floor`, `numItems`) in every row, and `start::state_from_row` seeds the sim's `ItemsSnapshot` from row 1 when `row.items` is present. `replay_items` additionally loads `itempara`, `money_values` (`02091FA8`), `UseParams`, and `ThrowParams` from the ROM so money, pickup, drop, use, and throw paths match retail. See [`re/rng.md`](re/rng.md#during-a-floor-351) P4.
 
 ## Validation
 
@@ -142,7 +144,7 @@ Byte-for-byte equality of two files needs one writer. The rows are equal as pars
 ## Status
 
 - The format is written and the reader is in `crates/trace`. `rescue-trace-harness capture` (on `dust-headless`, #661) writes the complete trace — header, rows with `actions`, and an in-process read-back check with `rescue_trace::read_trace` (see [`scripts/README.md`](../scripts/README.md)). The historical Python capture script (`scripts/capture_golden.py` / `retail_trace.py`) was removed in #666.
-- `inventory` is out of this version.
+- `items` is captured in `rescue-emu-probe` (`#556`) and validated by `apps/trace-harness/tests/items_trace.rs`. Older traces without `items` remain valid (`items` is optional).
 - `initialSeed` is read from `027FFCF4` in the power-on run, at the first frame where it is set before any input.
 - The field widths for `type` and `speedStage` follow the v1 schema; they are not confirmed against the struct layout.
 
@@ -283,9 +285,43 @@ The test skips (prints `SKIPPED`, passes) unless `RESCUE_TRACE_COMBAT` names the
 
 The item fields are the optional `items` key of each row (`crates/trace`, `ItemsRow`). `compare_row` reports each differing item field as a diff, with paths such as `items.money`, `items.bag[3].qty`, `items.held[0]` and `items.floor[5].x`. The sim's side is `DungeonSnapshot::items` (`ItemsSnapshot`), which a snapshot and restore carry.
 
-**Golden trace for items (#559).** `replay_tests::item_trace_replays_pickup_drop_swap_and_money` (`apps/trace-harness/src/replay_tests.rs`) runs one script: a step onto a Poké (money 7), a step onto an item (pickup into the bag), a drop, a swap with a bag slot and a swap with the held item. The rows are recorded from the sim at each command. The test checks the final item state and replays the rows to a `Match`. The trace is **not a retail capture**: no ROM or emulator is available to the test, so it checks the sim against itself, and the item values are the sim's. A capture from the retail dump (with the item fields in `scripts/capture_golden.py`, not yet written) is what would check the game.
+**Golden trace for items (#559).** `replay_tests::item_trace_replays_pickup_drop_swap_and_money` (`apps/trace-harness/src/replay_tests.rs`) runs one synthetic self-check script, while the retail captures and ROM-backed verification live in [`apps/trace-harness/tests/items_trace.rs`](../apps/trace-harness/tests/items_trace.rs) (#556, below).
 
 **Schema version.** The `items` key is optional and read by the current reader only. A reader that denies unknown keys (the v2 reader does) rejects a row that has it, so a capture that writes `items` needs the reader it was written for.
+
+## Item scenarios (#556)
+
+`rescue_trace_harness::combat::replay_items` checks Tiny Woods F1 item scenarios end-to-end against `dust-headless` retail captures with `Scope::All` (including `dungeonRng`, `team`, `wild`, `items.money`, `items.bag`, `items.held`, `items.floor`, and `items.numItems`). `CombatSetup::from_rom` reads `itempara` from `system.sbin`, the 100-entry `money_values` table (`0x02091FA8` in ARM9), `UseParams` (`0x021AA248` / `0x021AA240` Oran, `0x021AA238` / `0x021AA230` Sitrus, `0x021AA22C` Life Seed, `0x021AA200` Ginseng in `ov_0001`), and `ThrowParams` (`0x021AA268` hit chance, `species.byte_33`).
+
+Tiny Woods F1 starts with `gDungeon+0x64C == 0` (bag locked) and three Poké floor items, so `items_money` uses the untouched `floor1.state` while the other three scenarios pass `--poke-bag ID:QTY` (repeatable) to `rescue-trace-harness capture`, which writes `[1, qty, id]` to bag slots and opens `gDungeon+0x64C = 1` at frame 60. Because standing still for a Drop lets the wild Nincada at `(22, 23)` reach the partner (`(19, 25)`), `items_pickup_drop` seeds a Stick in slot 0 and throws it on turn 1 (`--poke-bag 1:1 --poke-bag 0x52:0`) to clear Nincada before placing and re-picking the Apple cleanly.
+
+| Scenario | Input file | `--poke-bag` | Frames | Rows | Result (`Scope::All`) |
+|----------|------------|--------------|--------|------|-----------------------|
+| `items_money` | [`verification/v7-trace/items_money_inputs.txt`](../verification/v7-trace/items_money_inputs.txt) | none (natural Poké qty 4 -> 22) | `1100` | 16 | Match (0 diffs) |
+| `items_pickup_drop` | [`verification/v7-trace/items_pickup_drop_inputs.txt`](../verification/v7-trace/items_pickup_drop_inputs.txt) | `1:1`, `0x52:0` (Stick, Apple) | `2500` | 28 | Match (0 diffs) |
+| `items_berry` | [`verification/v7-trace/items_berry_inputs.txt`](../verification/v7-trace/items_berry_inputs.txt) | `0x38:0` (Sitrus Berry, 30/30 -> 32/32) | `1000` | 12 | Match (0 diffs) |
+| `items_throw` | [`verification/v7-trace/items_throw_inputs.txt`](../verification/v7-trace/items_throw_inputs.txt) | `1:2` (2 Sticks: hit/KO + miss/land) | `1600` | 12 | Match (0 diffs) |
+
+**Capture commands** (outside the repository, with `$env:DUST_HEADLESS` pointing to `dust-headless` at `DUST_REV`):
+
+```powershell
+cargo run -p rescue-trace-harness -- capture C:\roms\pmdb.nds --make-state C:\work\floor1.state --firmware C:\work\fw.bin
+cargo run -p rescue-trace-harness -- capture C:\roms\pmdb.nds C:\work\items_money.jsonl --state C:\work\floor1.state --firmware C:\work\fw.bin --scenario items_money --turn-inputs verification\v7-trace\items_money_inputs.txt --frames 1100
+cargo run -p rescue-trace-harness -- capture C:\roms\pmdb.nds C:\work\items_pickup_drop.jsonl --state C:\work\floor1.state --firmware C:\work\fw.bin --scenario items_pickup_drop --turn-inputs verification\v7-trace\items_pickup_drop_inputs.txt --poke-bag 1:1 --poke-bag 0x52:0 --frames 2500
+cargo run -p rescue-trace-harness -- capture C:\roms\pmdb.nds C:\work\items_berry.jsonl --state C:\work\floor1.state --firmware C:\work\fw.bin --scenario items_berry --turn-inputs verification\v7-trace\items_berry_inputs.txt --poke-bag 0x38:0 --frames 1000
+cargo run -p rescue-trace-harness -- capture C:\roms\pmdb.nds C:\work\items_throw.jsonl --state C:\work\floor1.state --firmware C:\work\fw.bin --scenario items_throw --turn-inputs verification\v7-trace\items_throw_inputs.txt --poke-bag 1:2 --frames 1600
+```
+
+Each scenario was captured twice and verified byte-for-byte identical by SHA-256 (`7bd6e2bbda269843`, `b3a1a81404d9e03a`, `4b45cf19752d9c6f`, `5b36d8029a45ec37`). Run [`apps/trace-harness/tests/items_trace.rs`](../apps/trace-harness/tests/items_trace.rs) with:
+
+```powershell
+$env:RESCUE_ROM = "C:\roms\pmdb.nds"
+$env:RESCUE_TRACE_ITEMS_MONEY = "C:\work\items_money.jsonl"
+$env:RESCUE_TRACE_ITEMS_PICKUP = "C:\work\items_pickup_drop.jsonl"
+$env:RESCUE_TRACE_ITEMS_BERRY = "C:\work\items_berry.jsonl"
+$env:RESCUE_TRACE_ITEMS_THROW = "C:\work\items_throw.jsonl"
+cargo test -p rescue-trace-harness --test items_trace -- --nocapture
+```
 
 ## Links
 

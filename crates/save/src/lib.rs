@@ -24,15 +24,16 @@
 //!
 //! Version 1: the snapshot alone. Version 2: the snapshot and [`Resume`] (spawn state, sport
 //! timers, AI records, species sleep chances). Version 3: the items ([`Resume`] holds the team
-//! bag and money, the item tables, the held items and the floor item slots). Version 4: story
-//! flags, script variables, rescue rank, job store and floor mission targets in [`Resume`].
+//! bag and money, the item tables, the held items and the floor item slots). Version 4: the shop
+//! state in [`DungeonResume`]. Version 5: story flags, script variables, rescue rank, job store
+//! and floor mission targets in [`Resume`].
 
 #![forbid(unsafe_code)]
 
 use rescue_sim::state::{GameState, Resume, Snapshot, StateError};
 
 pub const MAGIC: [u8; 4] = *b"RSAV";
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const HEADER_LEN: usize = 16;
 /// Largest payload the reader accepts.
 pub const MAX_PAYLOAD: usize = 64 << 20;
@@ -523,7 +524,7 @@ mod tests {
     #[test]
     fn older_versions_are_refused() {
         let mut file = write(&snap(1, 2, 3));
-        for v in [1u32, 2, 3] {
+        for v in [1u32, 2, 3, 4] {
             file[4..8].copy_from_slice(&v.to_le_bytes());
             assert_eq!(read(&file), Err(SaveError::UnsupportedVersion(v)));
         }

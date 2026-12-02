@@ -388,11 +388,17 @@ pub fn boot_with(
     // (step, frames) of each press made off its LCG index to meet a checkpoint.
     let mut moved: Vec<(usize, i32)> = Vec::new();
     let mut applied: Vec<(u32, u32)> = Vec::new();
+    let mut seeded = false;
     while frame < max_frames {
         let value = ram.u32(rt::S_PRNG).map_err(e)?;
-        // Before SeedRng runs the state is 0 or 1 (docs/re/rng.md).
-        let seeded = clock.index > 0 || value == sync.seed || value > 1;
-        if seeded {
+        // Before SeedRng runs the state is 0, 1, or `1` stepped by VBlank; lock onto `sync.seed`'s
+        // LCG sequence once SeedRng has written it.
+        if !seeded {
+            if clock.advance_to(value, MAX_STEPS_PER_FRAME).is_some() {
+                seeded = true;
+                lock(&checks).clock = Some(clock);
+            }
+        } else {
             clock
                 .advance_to(value, MAX_STEPS_PER_FRAME)
                 .ok_or_else(|| {

@@ -9,14 +9,20 @@ use std::fmt;
 
 use rescue_sim::command::{Command, Direction};
 use rescue_sim::items::SwapSource;
+use rescue_sim::throw::ThrowSource;
 use rescue_trace::Action;
 
 /// Id 1: pass a turn in place.
 const ID_WAIT: u16 = 0x01;
 /// Id 2: walk one tile. `param` 1 is a step, 0 a run record (one tile each, see the findings).
 const ID_WALK: u16 = 0x02;
-/// Id 0xB: use the inventory item at slot `param - 1`.
-const ID_USE_ITEM: u16 = 0x0B;
+/// Ids 0xC and 0xD: eat/use the inventory item at slot `param - 1` (`crates/sim/src/command.rs`).
+const ID_USE_ITEM_C: u16 = 0x0C;
+const ID_USE_ITEM_D: u16 = 0x0D;
+/// Ids 0xB, 0x27, 0x41: throw an item (`021732C4`, `docs/re/items.md` P3).
+const ID_THROW_OTHER: u16 = 0x0B;
+const ID_THROW_LINE: u16 = 0x27;
+const ID_THROW_ARC: u16 = 0x41;
 /// Id 8: drop the inventory item at slot `param - 1` (selector `1..=20`, `02173CCC`).
 const ID_DROP: u16 = 0x08;
 /// Id 0x14: use move slot `slot` in `direction`.
@@ -34,6 +40,18 @@ const SWAP_HELD: u8 = 0x81;
 /// Ids the game writes that have no command here, with the reason. Each one is from the
 /// findings in #333 (`ov_0001` decompiles).
 const NO_COMMAND: &[(u16, &str)] = &[
+    (
+        ID_THROW_OTHER,
+        "throw action: handled via throw_for / GameState::throw_item",
+    ),
+    (
+        ID_THROW_LINE,
+        "throw action: handled via throw_for / GameState::throw_item",
+    ),
+    (
+        ID_THROW_ARC,
+        "throw action: handled via throw_for / GameState::throw_item",
+    ),
     (
         0x13,
         "the leader faces a talk or swap target; the sim has no talk or ally swap",
@@ -131,7 +149,7 @@ pub fn command_for(action: &Action) -> Result<Command, ActionError> {
             0 | 1 => Ok(Command::Move(direction(action.direction)?)),
             other => Err(ActionError::BadWalkParam(other)),
         },
-        ID_USE_ITEM => match action.param {
+        ID_USE_ITEM_C | ID_USE_ITEM_D => match action.param {
             1..=INVENTORY_SLOTS => Ok(Command::UseItem {
                 slot: action.param - 1,
             }),
@@ -167,6 +185,23 @@ pub fn command_for(action: &Action) -> Result<Command, ActionError> {
             Some((_, reason)) => Err(ActionError::NoCommand { id, reason }),
             None => Err(ActionError::UnknownId(id)),
         },
+    }
+}
+
+/// Maps a throw action (`0x0B`, `0x27`, `0x41`) to `(ThrowSource, Direction)`, since `Command`
+/// has no `Throw` variant and throws dispatch via `GameState::throw_item`. Returns `None` for
+/// any other action id.
+pub fn throw_for(action: &Action) -> Option<Result<(ThrowSource, Direction), ActionError>> {
+    match action.id {
+        ID_THROW_OTHER | ID_THROW_LINE | ID_THROW_ARC => {
+            let source = match action.param {
+                1..=INVENTORY_SLOTS => ThrowSource::Bag(action.param - 1),
+                SWAP_HELD => ThrowSource::Held(0),
+                other => return Some(Err(ActionError::ItemSlot(other))),
+            };
+            Some(direction(action.direction).map(|dir| (source, dir)))
+        }
+        _ => None,
     }
 }
 
@@ -214,8 +249,12 @@ mod tests {
             Ok(Command::Move(Direction::Right))
         );
         assert_eq!(
-            command_for(&action(0x0B, 0, 3, 0)),
+            command_for(&action(0x0C, 0, 3, 0)),
             Ok(Command::UseItem { slot: 2 })
+        );
+        assert_eq!(
+            command_for(&action(0x0D, 0, 1, 0)),
+            Ok(Command::UseItem { slot: 0 })
         );
         assert_eq!(
             command_for(&action(0x14, 4, 0, 1)),
@@ -243,7 +282,7 @@ mod tests {
 
     #[test]
     fn ids_without_a_command_name_their_reason() {
-        for id in [0x13, 0x17, 0x2B, 0x2D, 0x2E] {
+        for id in [0x0B, 0x13, 0x17, 0x27, 0x2B, 0x2D, 0x2E, 0x41] {
             match command_for(&action(id, 0, 0, 0)) {
                 Err(ActionError::NoCommand { id: got, reason }) => {
                     assert_eq!(got, id);
@@ -273,11 +312,11 @@ mod tests {
             Err(ActionError::BadWalkParam(2))
         );
         assert_eq!(
-            command_for(&action(0x0B, 0, 0, 0)),
+            command_for(&action(0x0D, 0, 0, 0)),
             Err(ActionError::ItemSlot(0))
         );
         assert_eq!(
-            command_for(&action(0x0B, 0, 21, 0)),
+            command_for(&action(0x0C, 0, 21, 0)),
             Err(ActionError::ItemSlot(21))
         );
         assert_eq!(
@@ -334,5 +373,26 @@ mod tests {
         assert_eq!(command_name(&Command::Attack(Direction::Up)), "Attack");
         assert_eq!(command_name(&Command::Drop { slot: 0 }), "Drop");
         assert_eq!(command_name(&Command::Swap(SwapSource::Held)), "Swap");
+    }
+
+    #[test]
+    fn throw_actions_map_to_source_and_direction() {
+        assert_eq!(
+            throw_for(&action(0x27, 3, 1, 0)),
+            Some(Ok((ThrowSource::Bag(0), Direction::UpRight)))
+        );
+        assert_eq!(
+            throw_for(&action(0x41, 0, 2, 0)),
+            Some(Ok((ThrowSource::Bag(1), Direction::Down)))
+        );
+        assert_eq!(
+            throw_for(&action(0x0B, 2, 0x81, 0)),
+            Some(Ok((ThrowSource::Held(0), Direction::Right)))
+        );
+        assert_eq!(
+            throw_for(&action(0x27, 0, 0, 0)),
+            Some(Err(ActionError::ItemSlot(0)))
+        );
+        assert_eq!(throw_for(&action(0x0D, 0, 1, 0)), None);
     }
 }

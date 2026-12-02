@@ -746,7 +746,8 @@ impl FloorSteps for PortedSteps {
     fn stairs_reachable(&mut self, floor: &mut Floor, x: i16, y: i16, stored: (i16, i16)) -> bool {
         floor::stairs_always_reachable(floor, (x, y), stored, false)
     }
-    // shortcut: the 8-entry list of `0x02179060` is not modelled; it touches no tiles and no RNG.
+    // shortcut: the 8-entry list of `0x02179060` is not modelled; `generate_floor` records the
+    // shop centre on `Floor::shop_centre` so dungeon entry spawns the shopkeeper without RNG.
     fn pair_c_marker(&mut self, _pos: (i16, i16)) {}
     fn props_marker(&mut self, _props: &FloorProperties, floor: &mut Floor, rng: &mut DungeonRng) {
         floor::finish_shop(floor, &mut self.shop_rect, &self.shop_chances, rng);
@@ -975,6 +976,9 @@ pub fn generate_floor<S: FloorSteps>(
 
     if g.pair_c.0 >= 0 && g.pair_c.1 >= 0 {
         steps.pair_c_marker(g.pair_c);
+        floor.shop_centre = Some(g.pair_c);
+    } else {
+        floor.shop_centre = None;
     }
     if g.word_45cc < 0 {
         g.field_34aa = 0;

@@ -1,6 +1,6 @@
 //! Slice 8 closing integration check (#533):
 //! opening story -> first dungeon (bag gate off) -> clear -> town ground mode ->
-//! Pelipper job board -> dungeon mission target rescue -> reward & rank -> defeat penalty -> save v4.
+//! Pelipper job board -> dungeon mission target rescue -> reward & rank -> defeat penalty -> save v5.
 
 use std::collections::BTreeMap;
 
@@ -315,7 +315,7 @@ fn opening_story_first_dungeon_and_mission_loop() {
         MailType::TargetDone
     );
 
-    // Save v4 round-trip preserves story, job state, and rank
+    // Save v5 round-trip preserves story, job state, and rank
     let bytes = rescue_save::write_run(&mission_run);
     let mut reloaded = rescue_save::load(&bytes).unwrap();
     assert_eq!(reloaded.story(), mission_run.story());
