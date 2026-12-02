@@ -102,3 +102,10 @@ path = "fuzz_targets/save_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "save_ds"
+path = "fuzz_targets/save_ds.rs"
+test = false
+doc = false
+bench = false

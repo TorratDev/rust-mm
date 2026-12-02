@@ -148,6 +148,9 @@ pub(crate) fn wild_monster(species: u16, level: u8, pos: (i16, i16)) -> Monster 
             regen_speed: 0,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         },
     }
 }
@@ -231,6 +234,15 @@ pub struct EntityInfo {
     /// The statuses of the first dungeon (`+0x99` to `+0xC5`, see [`crate::status`]).
     #[serde(default)]
     pub status: Status,
+    /// `+0x87`: enabled IQ skills bitmask (`021805B0`, `docs/re/ai.md`).
+    #[serde(default)]
+    pub iq_skills: u32,
+    /// `+0xB0`: slot index (0 to 3) used by the bide/charge block (`docs/re/ai.md`).
+    #[serde(default)]
+    pub bide_move_slot: u8,
+    /// `+0xD2`: Ghost exposed flag (`0x600` AI target check, `docs/re/ai.md`).
+    #[serde(default)]
+    pub exposed: bool,
 }
 
 /// One move slot of a monster: the six bytes at `info + 0xF4 + 6 * slot` (`docs/re/combat.md`,
@@ -253,6 +265,14 @@ pub struct MoveSlot {
 impl MoveSlot {
     /// Bit 0 of [`flags`](Self::flags): the slot holds a move.
     pub const HOLDS_MOVE: u8 = 1;
+    /// Bit 1 of [`flags`](Self::flags): the slot is linked to the previous slot.
+    pub const LINKED: u8 = 0x02;
+    /// Bit 4 of [`flags`](Self::flags): the last move used (Encore check).
+    pub const LAST_USED: u8 = 0x10;
+    /// Bit 5 of [`flags`](Self::flags): the move is disabled (`02159D8C`).
+    pub const DISABLED: u8 = 0x20;
+    /// Bit 0 of [`flags2`](Self::flags2): the move is sealed (`02159E58`).
+    pub const SEALED: u8 = 0x01;
     /// Bit 3 of [`flags2`](Self::flags2): the move was used and its PP is still to be taken.
     pub const USE_MARK: u8 = 0x08;
 
@@ -282,6 +302,12 @@ impl EntityInfo {
     #[must_use]
     pub fn has_ability(&self, id: u8) -> bool {
         self.abilities.contains(&id)
+    }
+
+    /// Whether IQ skill bit `bit` is enabled in [`Self::iq_skills`] (`021805B0`).
+    #[must_use]
+    pub(crate) const fn has_iq_skill(&self, bit: u8) -> bool {
+        bit < 32 && (self.iq_skills & (1u32 << bit)) != 0
     }
 }
 
@@ -479,8 +505,13 @@ impl Dungeon {
         }
         // The map is at most 56 by 32, so the tile test above keeps both coordinates small.
         let target = (x as i16, y as i16);
-        // A team ally on the target is swapped with (see `move_leader`); any other monster blocks.
-        if !self.team.iter().skip(1).any(|m| m.pos == target) && self.occupied(target.0, target.1) {
+        // A team ally on the target is swapped with if `02165C80` allows (see `move_leader`);
+        // any other monster (or an unswappable ally) blocks.
+        if let Some(ally) = self.team.iter().skip(1).find(|m| m.pos == target) {
+            if !can_swap_with(leader, ally) {
+                return Err(Blocked::Occupied);
+            }
+        } else if self.occupied(target.0, target.1) {
             return Err(Blocked::Occupied);
         }
         if tile.terrain & floor::TERRAIN_TYPE_MASK != TERRAIN_NORMAL {
@@ -536,6 +567,18 @@ fn turned(dir: Direction, steps: usize) -> Direction {
 /// "Run continuation checks", check 5; the name is the note's).
 const TERRAIN_NATURAL_JUNCTION: u16 = 0x8;
 
+/// Whether the leader and `ally` satisfy the status preconditions of `FUN_ov_0001__02165C80`
+/// (`docs/re/turns.md`, "Swap flags").
+fn can_swap_with(leader: &Monster, ally: &Monster) -> bool {
+    let ok = |m: &Monster| {
+        let s = &m.info.status;
+        !matches!(s.frozen, 1 | 2 | 3 | 4 | 5 | 7)
+            && s.cringe != status::CONFUSED
+            && matches!(s.sleep, 0 | 2 | 4)
+    };
+    ok(leader) && ok(ally) && !matches!(ally.info.status.enraged, 2..=10)
+}
+
 impl Dungeon {
     /// Whether the leader is still up (the team is empty in no running dungeon).
     pub(crate) fn leader_alive(&self) -> bool {
@@ -544,11 +587,9 @@ impl Dungeon {
 
     /// Moves the leader onto `target` in one leader turn. A team ally on `target` swaps places
     /// with the leader and faces back, `(dir + 4) & 7` (`docs/re/turns.md`, "Swap flags").
-    // shortcut: the other preconditions of the swap (`FUN_02165C80`: the statuses, confusion,
-    // `+0x99`, `0215A23C` and the walk check `02181264`) and the `1 << 5` normal-swap flag
-    // (`docs/re/turns.md`, hypothesis) are not checked. The sim has no statuses or those fields,
-    // so any team ally on a plain tile swaps. The Yes/No prompt is not modelled. Upgrade with
-    // #415, once statuses and the flag's writer are in.
+    // shortcut: the status, confusion, sleep and bide preconditions of `FUN_02165C80` are checked
+    // in `leader_target`, while the walk check `02181264`, the Yes/No prompt `021822DC` and the
+    // unconfirmed `1 << 5` normal-swap flag (`docs/re/turns.md`, hypothesis) are not modelled.
     fn move_leader(
         &mut self,
         dir: Direction,
@@ -600,11 +641,8 @@ impl Dungeon {
     /// The run continuation checks (`FUN_ov_0001__02165F78`, `docs/re/turns.md`, "Run
     /// continuation checks (#181 P1)"), in the game's order. Returns the tile ahead when the run
     /// goes on, and `None` when a stop condition holds.
-    // shortcut: check 2 (an object on the leader's tile), check 7 (items in the 3 by 3 scan) and
-    // check 8 (visible traps) need items and traps, which the sim does not model; the trap test
-    // also needs visibility (#407). A run passes those tiles. Upgrade with #415, once items and
-    // traps are in.
-    // shortcut: the other StopRunning events (a monster's attack, a trap, a menu) are not modelled.
+    // shortcut: in check 8, `gDungeon+0x15FA7` is taken as 0 (only `trap.seen` stops); the other
+    // StopRunning events (a monster's attack, a trap, a menu) are not modelled.
     fn run_ahead(&self, dir: Direction) -> Option<(i16, i16)> {
         let leader = self.team.first()?;
         let (lx, ly) = (i32::from(leader.pos.0), i32::from(leader.pos.1));
@@ -623,11 +661,21 @@ impl Dungeon {
                 .zip(i16::try_from(y).ok())
                 .is_some_and(|(x, y)| self.occupied(x, y))
         };
+        let neighbor = |steps: usize| {
+            let (ddx, ddy) = turned(dir, steps).delta();
+            i16::try_from(lx + ddx)
+                .ok()
+                .zip(i16::try_from(ly + ddy).ok())
+        };
         let (ax, ay) = (lx + dx, ly + dy);
         let own = at(lx, ly)?;
         let ahead = at(ax, ay)?;
         // The stairs action waits for the leader's next input, and a belly at 0 stops a run.
         if leader.info.belly_empty || self.stairs_pending {
+            return None;
+        }
+        // Check 2: an object (item or trap) on the leader's own tile.
+        if self.floor_item_at(leader.pos).is_some() || self.trap_at(leader.pos).is_some() {
             return None;
         }
         // Check 3: the leader's own tile is plain ground.
@@ -657,6 +705,25 @@ impl Dungeon {
             {
                 return None;
             }
+        }
+        // Check 7: an item in the 3 by 3 scan, excluding the three behind (dir + 3 ..= dir + 5).
+        // The leader's own tile was already checked in check 2.
+        for steps in [6, 7, 0, 1, 2] {
+            if neighbor(steps).is_some_and(|pos| self.floor_item_at(pos).is_some()) {
+                return None;
+            }
+        }
+        // Check 8: a visible trap (`trap+0x20` nonzero) in the cross tiles (cardinal heading) or
+        // the full 3 by 3 (diagonal heading). `gDungeon+0x15FA7` is taken as 0.
+        let trap_steps: &[usize] = if dx == 0 || dy == 0 {
+            &[0, 2, 4, 6]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        };
+        if trap_steps.iter().any(|&steps| {
+            neighbor(steps).is_some_and(|pos| self.trap_at(pos).is_some_and(|t| t.seen))
+        }) {
+            return None;
         }
         // Check 9: an open cardinal neighbour that is not behind the leader is in another room.
         for side in [
@@ -1914,6 +1981,7 @@ mod tests {
     use super::*;
     use crate::command::MenuAction;
     use crate::floor::TERRAIN_FLOOR;
+    use crate::traps;
     use crate::visibility::{LIT_BIT, REVEALED_BIT};
 
     fn info(level: u8) -> EntityInfo {
@@ -1945,6 +2013,9 @@ mod tests {
             regen_speed: 0,
             exp: 0,
             exp_gained: 0,
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         }
     }
 
@@ -2242,6 +2313,242 @@ mod tests {
             Outcome::Blocked(Blocked::Terrain)
         );
         assert_eq!(g, before);
+    }
+
+    #[test]
+    fn a_run_stops_when_standing_on_an_item_or_trap() {
+        // Check 2: stepping onto an item during a run does not pick it up, and check 2 stops
+        // the run on that tile.
+        let mut g = fed_run(1);
+        g.dungeon
+            .as_mut()
+            .unwrap()
+            .items
+            .spawn((6, 5), Item::new(0x41, 1));
+        assert_eq!(g.step(Command::Run(Direction::Right)), Outcome::Applied);
+        assert_eq!(leader_pos(&g), (6, 5));
+        assert!(g.dungeon().unwrap().floor_item_at((6, 5)).is_some());
+
+        // An unseen trap on the leader's own tile also stops `run_ahead` via check 2.
+        let mut trap_run = fed_run(1);
+        trap_run
+            .dungeon
+            .as_mut()
+            .unwrap()
+            .traps
+            .list
+            .push(traps::Trap {
+                id: traps::id::WONDER,
+                pos: (5, 5),
+                by: traps::by::NATURAL,
+                seen: false,
+            });
+        assert_eq!(
+            trap_run.dungeon().unwrap().run_ahead(Direction::Right),
+            None
+        );
+    }
+
+    #[test]
+    fn a_run_stops_for_items_except_behind_the_leader() {
+        // Check 7: items in the 5 non-behind directions (dir-2..=dir+2) stop `run_ahead`; items
+        // on the 3 tiles behind (dir+3..=dir+5) do not.
+        for steps in [6, 7, 0, 1, 2] {
+            let mut g = fed_run(1);
+            let (ddx, ddy) = turned(Direction::Right, steps).delta();
+            let pos = (5 + ddx as i16, 5 + ddy as i16);
+            g.dungeon
+                .as_mut()
+                .unwrap()
+                .items
+                .spawn(pos, Item::new(0x41, 1));
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::Right),
+                None,
+                "item at {pos:?} (steps={steps}) should stop run"
+            );
+        }
+        for steps in [3, 4, 5] {
+            let mut g = fed_run(1);
+            let (ddx, ddy) = turned(Direction::Right, steps).delta();
+            let pos = (5 + ddx as i16, 5 + ddy as i16);
+            g.dungeon
+                .as_mut()
+                .unwrap()
+                .items
+                .spawn(pos, Item::new(0x41, 1));
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::Right),
+                Some((6, 5)),
+                "item behind at {pos:?} (steps={steps}) should not stop run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_checks_visible_traps_in_cross_or_full_neighborhood() {
+        // Unseen traps never trigger check 8 (cardinal or diagonal).
+        for pos in [(6, 5), (6, 4), (4, 6)] {
+            let mut g = fed_run(1);
+            g.dungeon.as_mut().unwrap().traps.list.push(traps::Trap {
+                id: traps::id::WONDER,
+                pos,
+                by: traps::by::NATURAL,
+                seen: false,
+            });
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::Right),
+                Some((6, 5))
+            );
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::UpRight),
+                Some((6, 4))
+            );
+        }
+
+        // Cardinal heading: seen traps on cross tiles stop the run; corners do not.
+        for pos in [(6, 5), (5, 4), (4, 5), (5, 6)] {
+            let mut g = fed_run(1);
+            g.dungeon.as_mut().unwrap().traps.list.push(traps::Trap {
+                id: traps::id::WONDER,
+                pos,
+                by: traps::by::NATURAL,
+                seen: true,
+            });
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::Right),
+                None,
+                "seen cardinal trap at {pos:?} should stop cardinal run"
+            );
+        }
+        for pos in [(6, 4), (6, 6), (4, 6), (4, 4)] {
+            let mut g = fed_run(1);
+            g.dungeon.as_mut().unwrap().traps.list.push(traps::Trap {
+                id: traps::id::WONDER,
+                pos,
+                by: traps::by::NATURAL,
+                seen: true,
+            });
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::Right),
+                Some((6, 5)),
+                "seen corner trap at {pos:?} should not stop cardinal run"
+            );
+        }
+
+        // Diagonal heading: seen traps on any of the 8 neighbors (including corners) stop the run.
+        for steps in 0..8 {
+            let mut g = fed_run(1);
+            let (ddx, ddy) = turned(Direction::UpRight, steps).delta();
+            let pos = (5 + ddx as i16, 5 + ddy as i16);
+            g.dungeon.as_mut().unwrap().traps.list.push(traps::Trap {
+                id: traps::id::WONDER,
+                pos,
+                by: traps::by::NATURAL,
+                seen: true,
+            });
+            assert_eq!(
+                g.dungeon().unwrap().run_ahead(Direction::UpRight),
+                None,
+                "seen trap at {pos:?} should stop diagonal run"
+            );
+        }
+    }
+
+    #[test]
+    fn ally_swap_enforces_status_preconditions() {
+        let check_blocked = |mutate: fn(&mut Monster, &mut Monster)| {
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            let team = &mut g.dungeon.as_mut().unwrap().team;
+            let (first, rest) = team.split_first_mut().unwrap();
+            mutate(first, &mut rest[0]);
+            let before = g.clone();
+            assert_eq!(
+                g.step(Command::Move(Direction::Right)),
+                Outcome::Blocked(Blocked::Occupied)
+            );
+            assert_eq!(g, before);
+        };
+        let check_allowed = |mutate: fn(&mut Monster, &mut Monster)| {
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            let team = &mut g.dungeon.as_mut().unwrap().team;
+            let (first, rest) = team.split_first_mut().unwrap();
+            mutate(first, &mut rest[0]);
+            assert_eq!(g.step(Command::Move(Direction::Right)), Outcome::Applied);
+            let team = g.dungeon().unwrap().team();
+            assert_eq!((team[0].pos, team[1].pos), ((6, 5), (5, 5)));
+        };
+
+        // Sleep (`+0x99`): 1 blocks; 0, 2, 4 allow. A sleeping leader skips its command in
+        // `apply_input` before `leader_target`, so check `leader_target` directly for the leader
+        // and `step` for the ally.
+        {
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            g.dungeon.as_mut().unwrap().team[0].info.status.sleep = status::SLEEP;
+            assert_eq!(
+                g.dungeon().unwrap().leader_target(Direction::Right),
+                Err(Blocked::Occupied)
+            );
+            for ok_sleep in [0, 2, 4] {
+                g.dungeon.as_mut().unwrap().team[0].info.status.sleep = ok_sleep;
+                assert_eq!(
+                    g.dungeon().unwrap().leader_target(Direction::Right),
+                    Ok((6, 5))
+                );
+            }
+        }
+        check_blocked(|_, a| a.info.status.sleep = status::SLEEP);
+        check_allowed(|_, a| a.info.status.sleep = 2);
+        check_allowed(|_, a| a.info.status.sleep = 4);
+
+        // Confusion (`+0xAC == 2`): 2 blocks; 1 (flinch) allows.
+        check_blocked(|l, _| l.info.status.cringe = status::CONFUSED);
+        check_blocked(|_, a| a.info.status.cringe = status::CONFUSED);
+        check_allowed(|l, a| {
+            l.info.status.cringe = status::FLINCH;
+            a.info.status.cringe = status::FLINCH;
+        });
+
+        // Frozen (`+0xA0`): 1, 2, 3, 4, 5, 7 block; 6 (petrified) allows.
+        for code in [1, 2, 3, 4, 5, 7] {
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            g.dungeon.as_mut().unwrap().team[0].info.status.frozen = code;
+            assert_eq!(
+                g.step(Command::Move(Direction::Right)),
+                Outcome::Blocked(Blocked::Occupied),
+                "leader frozen={code} should block swap"
+            );
+
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            g.dungeon.as_mut().unwrap().team[1].info.status.frozen = code;
+            assert_eq!(
+                g.step(Command::Move(Direction::Right)),
+                Outcome::Blocked(Blocked::Occupied),
+                "ally frozen={code} should block swap"
+            );
+        }
+        check_allowed(|l, a| {
+            l.info.status.frozen = 6;
+            a.info.status.frozen = 6;
+        });
+
+        // Bide / charge (`+0xAE` in `2..=10` on ally): blocks; `status::ENRAGED` (`0xC`) allows.
+        for code in 2..=10 {
+            let mut g = run_with_leader(1);
+            g.dungeon.as_mut().unwrap().team.push(monster(6, 5, 8));
+            g.dungeon.as_mut().unwrap().team[1].info.status.enraged = code;
+            assert_eq!(
+                g.step(Command::Move(Direction::Right)),
+                Outcome::Blocked(Blocked::Occupied),
+                "ally enraged={code} should block swap"
+            );
+        }
+        check_allowed(|_, a| a.info.status.enraged = status::ENRAGED);
     }
 
     #[test]

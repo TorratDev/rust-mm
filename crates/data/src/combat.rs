@@ -32,6 +32,11 @@ const EVASION_STAGES: u32 = 0x021A_A918;
 const REGULAR_ATTACK_WEIGHTS: u32 = 0x021A_A3A8;
 /// Entries of the table the code reaches: the enabled-slot count is 0 to 4 (`docs/re/ai.md`).
 pub const REGULAR_ATTACK_WEIGHT_COUNT: usize = 5;
+/// The 4-byte rows of the bide/charge table (`ov_0001::021AD0B8`, pool word `0x0215A340`,
+/// `docs/re/ai.md`), each `(u16 move_id, u8 status_byte, u8 pad)`. Row 9 is the zero terminator.
+const BIDE_MOVES: u32 = 0x021A_D0B8;
+/// Reachable rows in the bide/charge table before the zero terminator.
+pub const BIDE_MOVE_COUNT: usize = 9;
 /// Physical-type flag per type, one byte each, in the ARM9 binary (`0x02091E78`).
 const PHYSICAL_TYPES: u32 = 0x0209_1E78;
 
@@ -63,6 +68,8 @@ pub struct CombatTables {
     /// The regular attack's weight in an AI monster's move pick, by the number of its enabled
     /// move slots (0 to 4; `ChooseAIMove`, `ov_0001::02192D24`).
     pub regular_attack_weight: [i16; REGULAR_ATTACK_WEIGHT_COUNT],
+    /// `(move_id, bide_status)` rows from `0x021AD0B8` (`0215A2C0`, `docs/re/ai.md`).
+    pub bide_moves: [(u16, u8); BIDE_MOVE_COUNT],
 }
 
 /// The file offset in `overlay1` of an overlay 1 RAM address.
@@ -118,8 +125,24 @@ impl CombatTables {
             accuracy_stage: stage_table(overlay1, ACCURACY_STAGES, "accuracy stage table")?,
             evasion_stage: stage_table(overlay1, EVASION_STAGES, "evasion stage table")?,
             regular_attack_weight: regular_attack_weights(overlay1)?,
+            bide_moves: bide_moves(overlay1)?,
         })
     }
+}
+
+/// Reads the bide/charge table: [`BIDE_MOVE_COUNT`] 4-byte `(u16 move_id, u8 status, pad)` rows.
+fn bide_moves(overlay1: &[u8]) -> Result<[(u16, u8); BIDE_MOVE_COUNT]> {
+    const WHAT: &str = "bide moves";
+    let base = overlay_offset(BIDE_MOVES, WHAT)?;
+    let mut table = [(0u16, 0u8); BIDE_MOVE_COUNT];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let row = base + i * 4;
+        *entry = (
+            bytes::u16_at(overlay1, row, WHAT)?,
+            bytes::u8_at(overlay1, row + 2, WHAT)?,
+        );
+    }
+    Ok(table)
 }
 
 /// Reads the regular-attack weight table: [`REGULAR_ATTACK_WEIGHT_COUNT`] little-endian `s16`.
@@ -192,6 +215,11 @@ mod tests {
             let at = (REGULAR_ATTACK_WEIGHTS - OVERLAY1_RAM) as usize + 2 * i;
             ov[at..at + 2].copy_from_slice(&(0x100 + i as i16).to_le_bytes());
         }
+        for i in 0..BIDE_MOVE_COUNT {
+            let at = (BIDE_MOVES - OVERLAY1_RAM) as usize + 4 * i;
+            ov[at..at + 2].copy_from_slice(&(0x200 + i as u16).to_le_bytes());
+            ov[at + 2] = 2 + i as u8;
+        }
         for t in 0..types::TYPES {
             arm9[(PHYSICAL_TYPES - ARM9_RAM) as usize + t] = (t % 2) as u8;
         }
@@ -213,6 +241,8 @@ mod tests {
         assert_eq!(t.physical[0..4], [0, 1, 0, 1]);
         assert_eq!(t.type_chart[1][2], 0);
         assert_eq!(t.regular_attack_weight, [0x100, 0x101, 0x102, 0x103, 0x104]);
+        assert_eq!(t.bide_moves[0], (0x200, 2));
+        assert_eq!(t.bide_moves[8], (0x208, 10));
     }
 
     #[test]
