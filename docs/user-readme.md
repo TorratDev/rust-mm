@@ -8,13 +8,32 @@ own legally acquired Blue Rescue Team (EUR, NDS) dump (SHA-1
 
 ## Quick start
 
-1. Set `rom_path` in your `config.toml` (or set the `RESCUE_ROM` environment
-   variable) to point to your `.nds` dump:
+1. Extract this archive to any folder.
+2. Create or edit `config.toml` in your user config directory:
    - Windows: `%APPDATA%\rescue\config.toml`
-   - Linux: `~/.config/rescue/config.toml`
-2. Run `rescue` (or `rescue.exe`).
-3. Press `Select` (Right Shift or Backspace) on the title screen or main menu
-   to open the in-game Options menu.
+   - Linux:   `$XDG_CONFIG_HOME/rescue/config.toml` (default `~/.config/rescue/config.toml`)
+   Add a line pointing to your `.nds` dump:
+   ```toml
+   rom_path = 'C:\path\to\your-dump.nds'   # use forward slashes on Linux
+   ```
+   (Alternatively, set the `RESCUE_ROM` environment variable.)
+3. Run `rescue.exe` (Windows) or `./rescue` (Linux).
+   On Windows, the Microsoft Visual C++ Redistributable (x64) is required.
 
-See `docs/setup.md` in the repository for the full user guide, controls, and
-troubleshooting.
+## Controls
+
+- D-Pad: Arrow keys
+- A (Confirm / Attack): X
+- B (Run / Cancel): Z
+- X (Move Menu / Suspend): S
+- Y (Items Menu): A
+- L / R: Q / W
+- Start (Team Menu): Enter
+- Select (Options on Title/Menu, Stairs/Stairs prompt): Right Shift or Backspace
+- Fullscreen: F11 | Next screen layout: F10 | Quit: Esc
+
+## Documentation
+
+Full setup, config reference, save/log/crash locations, and troubleshooting are
+in `docs/setup.md`, `docs/supported-dumps.md`, and `docs/limitations.md` in the
+repository.

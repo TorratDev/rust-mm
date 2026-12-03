@@ -28,3 +28,25 @@ Run locally with your dump:
 python scripts/scan_release.py --self-test
 python scripts/scan_release.py dist/* --rom path/to/dump.nds --cargo-metadata
 ```
+
+## Release checklist
+
+1. Confirm `scripts/verify.sh` passes on `main` (and `cargo fmt --all --check` + `cargo clippy --locked --workspace --all-targets -- -D warnings`).
+2. Bump `[workspace.package].version` in `Cargo.toml`, run `cargo update --workspace --offline`, and commit `Cargo.lock`.
+3. Build locally with `scripts/release-build.sh`, package with `scripts/package_release.py`, and run `python scripts/scan_release.py dist/* --rom path/to/dump.nds --cargo-metadata`.
+4. Tag `vX.Y.Z` on `main` and push the tag to trigger `.github/workflows/release.yml`.
+5. Confirm `build`, `clean-linux`, and `publish` (skipped if no `LICENSE*`) succeed in GitHub Actions, and update the clean-install matrix below.
+
+## Clean-install matrix
+
+| Target / Environment | Build | Result | Date | Notes |
+|----------------------|-------|--------|------|-------|
+| CI `ubuntu:22.04` container (headless) | `v0.1.0` | pending workflow run | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` |
+| CI `fedora:latest` container (headless) | `v0.1.0` | pending workflow run | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` |
+| Windows 11 x86_64 (local) | `0.1.0` | dev machine (not clean) | 2026-12-03 | Packaged zip `--frames 120` + setup-doc check passed; has dev tools |
+| Windows 10 (clean install) | — | not run (owner) | — | Needs clean VM/PC without dev tools + VC++ redist check |
+| Windows 11 (clean install) | — | not run (owner) | — | Needs clean VM/PC without dev tools + VC++ redist check |
+| Ubuntu 24.04 desktop (clean install) | — | not run (owner) | — | Needs real display/audio + `.tar.gz`/`.AppImage` |
+| Fedora desktop (clean install) | — | not run (owner) | — | Needs real display/audio + `.tar.gz`/`.AppImage` |
+| Steam Deck / SteamOS | — | not run (owner) | — | Needs real hardware + gamepad |
+| Controller hot-plugging & GPU variety | — | not run (owner) | — | Needs physical controllers and multiple GPUs |

@@ -281,15 +281,20 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let config_path = match opts.settings {
-        // A headless --frames run must not touch the user's settings.
-        Settings::Default if opts.frames.is_some() => None,
+    let load_config_path = match &opts.settings {
         Settings::Default => rescue_platform::config::default_path(),
+        Settings::Path(p) => Some(p.clone()),
+        Settings::Off => None,
+    };
+    let config_path = match opts.settings {
+        // A headless --frames run must not write the user's settings unless --settings was given.
+        Settings::Default if opts.frames.is_some() => None,
+        Settings::Default => load_config_path.clone(),
         Settings::Path(p) => Some(p),
         Settings::Off => None,
     };
     let mut cfg_warnings = Vec::new();
-    let mut user = if let Some(path) = config_path.as_deref() {
+    let mut user = if let Some(path) = load_config_path.as_deref() {
         cfg_warnings.extend(rescue_platform::config::migrate_legacy(path));
         let (cfg, warnings) = UserConfig::load(path);
         cfg_warnings.extend(warnings);

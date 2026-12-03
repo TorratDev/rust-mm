@@ -22,6 +22,8 @@ Start here. This folder is an [Obsidian](https://obsidian.md) vault: open `docs/
 - [Progress maps](progress/README.md): generated code-size and port-coverage treemaps.
 
 ## Setup and policy
+- [User setup guide](setup.md), [known limitations](limitations.md), [user README](user-readme.md).
+- [Release builds & checklist](release.md), [profiling](profiling.md).
 - [Legal](legal.md), [supported dumps](supported-dumps.md), [ROM tests](rom-tests.md).
 - [Contributing](../CONTRIBUTING.md) and its evidence rules.
 

@@ -13,6 +13,14 @@ The project never ships game data. You supply your own dump of a cartridge you o
 
 > **Status: early.** Formats, data tables, the asset viewer and the reverse-engineering groundwork are in place. The playable game is a placeholder, and the dungeon simulation is still being ported. See [Project status](#project-status).
 
+## For players
+
+If you just want to run a release build with your own Blue Rescue Team (EUR, NDS) dump:
+
+- [User setup guide](docs/setup.md) — installation, `config.toml`, controls, Options menu, saves, logs, and troubleshooting
+- [Supported dumps](docs/supported-dumps.md) — required SHA-1 and how to verify your dump
+- [Known limitations](docs/limitations.md) — what is adapted, placeholder, or not yet implemented
+
 ## Contents
 
 - [Legal](#legal)
