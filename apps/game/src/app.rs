@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rescue_data::dungeon::MonsterSpawn;
-use rescue_platform::{ButtonState, Flow, Screen};
+use rescue_platform::{ButtonState, Flow, Screen, UserConfig};
 use rescue_render::anim::AnimPlayer;
 use rescue_render::bg::Frame;
 use rescue_render::minimap::{MonsterInfo, MonsterMark, classify};
@@ -32,6 +32,7 @@ use crate::item_menu::{Action, ItemMenu};
 use crate::items::{self, ItemArt};
 use crate::job_board::JobBoardUi;
 use crate::menus::{GiveMenu, ShopConfirm, StairsConfirm, TeamMenu, TeamStep};
+use crate::options::{OptionsMenu, OptionsOutcome};
 use crate::save;
 use crate::scene::{MenuItem, Scene};
 use crate::text::GameText;
@@ -104,7 +105,7 @@ enum Leave {
 /// The running game: the current scene, last tick's held buttons, and while the dungeon scene
 /// is up the run (`game`), its floor view (`dungeon`), the floor's ROM data (`data`, `None` for
 /// the placeholder) and the leader's walk and animation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub scene: Scene,
     held: ButtonState,
@@ -165,6 +166,14 @@ pub struct App {
     ground: Option<GroundScene>,
     /// Pelipper job board UI state when in [`Scene::JobBoard`].
     job_board: Option<JobBoardUi>,
+    /// Active user configuration, edited by the in-game options menu.
+    user_config: UserConfig,
+    /// In-game options menu state when in [`Scene::Options`].
+    options_menu: Option<OptionsMenu>,
+    /// Scene to return to when leaving [`Scene::Options`].
+    options_return: Option<Scene>,
+    /// Pending configuration change to be applied and saved by the platform loop.
+    pending_config: Option<UserConfig>,
 }
 
 impl App {
@@ -215,6 +224,10 @@ impl App {
             campaign_dungeon_id: 0,
             ground: None,
             job_board: None,
+            user_config: UserConfig::default(),
+            options_menu: None,
+            options_return: None,
+            pending_config: None,
         };
         app.title = app.rom.as_deref().and_then(|rom| {
             TitleArt::from_rom(rom)
@@ -238,6 +251,18 @@ impl App {
         self.has_save = path.as_deref().is_some_and(|p| p.is_file());
         self.save_path = path;
         self
+    }
+
+    /// Sets the active user configuration for the in-game options menu.
+    #[must_use]
+    pub fn with_config(mut self, config: UserConfig) -> App {
+        self.user_config = config;
+        self
+    }
+
+    /// Returns updated user configuration if the options menu just saved changes.
+    pub fn take_config_change(&mut self) -> Option<UserConfig> {
+        self.pending_config.take()
     }
 
     /// The number of entries on the main menu.
@@ -328,8 +353,14 @@ impl App {
         &self.log
     }
 
-    /// Human-readable rows and cursor index for any active dungeon overlay menu.
+    /// Human-readable rows and cursor index for any active dungeon overlay or options menu.
     pub fn menu_display(&self) -> (Vec<String>, Option<usize>) {
+        if self.scene == Scene::Options {
+            return self
+                .options_menu
+                .as_ref()
+                .map_or((Vec::new(), None), OptionsMenu::display);
+        }
         let Some(overlay) = self.menu.as_ref() else {
             return (Vec::new(), None);
         };
@@ -480,6 +511,34 @@ impl App {
             }
         }
         if self.menu_busy(&mut pressed) {
+            return Flow::Continue;
+        }
+        if pressed.is_held(rescue_platform::DsButton::Select)
+            && matches!(self.scene, Scene::Title | Scene::Menu { .. })
+        {
+            self.options_return = Some(self.scene);
+            self.options_menu = Some(OptionsMenu::open(&self.user_config));
+            self.scene = Scene::Options;
+            self.track_menu();
+            return Flow::Continue;
+        }
+        if self.scene == Scene::Options {
+            let menu = self
+                .options_menu
+                .get_or_insert_with(|| OptionsMenu::open(&self.user_config));
+            match menu.step(pressed, &mut self.user_config) {
+                OptionsOutcome::Stay => {}
+                OptionsOutcome::SaveAndClose => {
+                    self.pending_config = Some(self.user_config.clone());
+                    self.options_menu = None;
+                    self.scene = self.options_return.take().unwrap_or(Scene::Title);
+                }
+                OptionsOutcome::Cancel => {
+                    self.options_menu = None;
+                    self.scene = self.options_return.take().unwrap_or(Scene::Title);
+                }
+            }
+            self.track_menu();
             return Flow::Continue;
         }
         if self.continue_pressed(pressed) {
@@ -695,6 +754,7 @@ impl App {
                     cursor: 0,
                 }))
             }
+            (Scene::Options, Screen::Top) => Some(art.menu_top(title::FADE_FRAMES)),
             _ => None,
         }
     }
@@ -3004,5 +3064,36 @@ mod tests {
         walk_onto_the_stairs(&mut app);
         assert_eq!(app.scene, Scene::Ground);
         assert_eq!(app.campaign.as_ref().unwrap().chapter, 1);
+    }
+
+    #[test]
+    fn select_opens_options_from_menu_cancel_and_save() {
+        let mut app = App::new(&RomCheck::NotConfigured, None, RUN, false);
+        app.scene = Scene::Menu { cursor: 0 };
+
+        tap(&mut app, DsButton::Select);
+        assert_eq!(app.scene, Scene::Options);
+
+        tap(&mut app, DsButton::Right);
+        tap(&mut app, DsButton::B);
+        assert_eq!(app.scene, Scene::Menu { cursor: 0 });
+        assert!(app.take_config_change().is_none());
+
+        for _ in 0..title::FADE_FRAMES {
+            app.tick(ButtonState::default());
+        }
+        tap(&mut app, DsButton::Select);
+        assert_eq!(app.scene, Scene::Options);
+        tap(&mut app, DsButton::Right);
+        for _ in 0..8 {
+            tap(&mut app, DsButton::Down);
+        }
+        tap(&mut app, DsButton::A);
+        assert_eq!(app.scene, Scene::Menu { cursor: 0 });
+        let changed = app.take_config_change().expect("save should emit config");
+        assert_eq!(
+            changed.window.arrangement,
+            Some(rescue_render::screens::Arrangement::SideBySide)
+        );
     }
 }

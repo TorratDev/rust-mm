@@ -9,6 +9,7 @@
 //! that are composited into the window at an integer scale.
 
 pub mod audio;
+pub mod config;
 pub mod input;
 pub mod layout;
 pub mod settings;
@@ -28,6 +29,7 @@ use sdl3::pixels::Color;
 use sdl3::render::{FRect, ScaleMode, WindowCanvas};
 use sdl3::video::FullscreenType;
 
+pub use config::UserConfig;
 pub use input::{ButtonState, DsButton, InputEvent};
 pub use layout::Screen;
 pub use settings::WindowSettings;
@@ -56,20 +58,15 @@ fn ctx<E: fmt::Display>(what: &'static str) -> impl FnOnce(E) -> PlatformError {
 }
 
 /// Window and loop settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Window title.
     pub title: String,
-    /// Initial integer scale of the window (window is `256*scale` wide and
-    /// `(384+gap)*scale` high).
-    pub scale: u32,
-    /// Gap between the two screens, in DS pixels (scaled with the screens).
-    pub gap: u32,
-    /// Screen arrangement. `None` uses the saved one, else [`Arrangement::Vertical`].
-    pub arrangement: Option<Arrangement>,
-    /// Where to load and save the window settings (arrangement, size, position,
-    /// fullscreen). `None` neither reads nor writes any file.
-    pub settings_path: Option<PathBuf>,
+    /// Where to load and save the user configuration (`config.toml`). `None` neither
+    /// reads nor writes any file.
+    pub config_path: Option<PathBuf>,
+    /// Active user configuration (window, audio, input, log, ROM path).
+    pub user: UserConfig,
     /// Stop after this many logic ticks (for headless runs). `None` runs until quit.
     pub tick_limit: Option<u64>,
     /// Tick at the DS frame rate (about 59.8261 Hz) instead of a flat 60 Hz.
@@ -84,10 +81,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             title: String::from("rescue"),
-            scale: 2,
-            gap: 0,
-            arrangement: None,
-            settings_path: None,
+            config_path: None,
+            user: UserConfig::default(),
             tick_limit: None,
             ds_rate: false,
             speed: 1,
@@ -152,6 +147,10 @@ pub trait Game {
     fn tick(&mut self, buttons: ButtonState) -> Flow;
     /// Draws one screen.
     fn draw(&mut self, screen: Screen, painter: &mut Painter<'_>) -> Result<(), PlatformError>;
+    /// Returns updated user configuration if the game changed settings in-game.
+    fn take_config_change(&mut self) -> Option<UserConfig> {
+        None
+    }
 }
 
 /// What happened during [`run`].
@@ -165,13 +164,10 @@ pub struct RunStats {
     pub gamepads_at_start: usize,
 }
 
-/// Initial window size in pixels: both screens and the gap at `config.scale`.
-fn initial_window_size(config: &Config) -> (u32, u32) {
-    let scale = config.scale.max(1);
-    (
-        SCREEN_WIDTH * scale,
-        (2 * SCREEN_HEIGHT + config.gap) * scale,
-    )
+/// Window size in pixels for a given scale and gap.
+fn window_size_for(scale: u32, gap: u32) -> (u32, u32) {
+    let scale = scale.max(1);
+    (SCREEN_WIDTH * scale, (2 * SCREEN_HEIGHT + gap) * scale)
 }
 
 /// Whether a window of `size` at `pos` overlaps any display, given as `(x, y, w, h)` bounds.
@@ -193,21 +189,42 @@ fn position_is_visible(
 /// Opens the window and runs the event/tick/draw loop until the window is closed,
 /// Escape is pressed, the game returns [`Flow::Quit`], or `config.tick_limit` ticks
 /// have run (frames, while paused). Debug keys: F5 pause, F6 step, Tab held fast-forward.
-/// Key and pad bindings are read from `config.settings_path` once, at start-up.
+/// Configuration is read from `config.user` and saved to `config.config_path` on change/exit.
 pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformError> {
+    let mut user = config.user.clone();
+    sdl3::hint::set(
+        "SDL_RENDER_VSYNC",
+        if user.window.vsync { "1" } else { "0" },
+    );
+
     let sdl = sdl3::init().map_err(ctx("SDL init"))?;
     let video = sdl.video().map_err(ctx("video subsystem"))?;
     let gamepads = sdl.gamepad().map_err(ctx("gamepad subsystem"))?;
     let gamepads_at_start = gamepads.gamepads().map_err(ctx("list gamepads"))?.len();
 
-    let saved = config
-        .settings_path
-        .as_deref()
-        .map(WindowSettings::load)
-        .unwrap_or_default();
-    let (width, height) = saved.size.unwrap_or_else(|| initial_window_size(config));
-    let mut arrangement = config.arrangement.or(saved.arrangement).unwrap_or_default();
-    let mut fullscreen = saved.fullscreen;
+    let audio = match audio::AudioOutput::open_with_device(
+        &sdl,
+        audio::Placeholder::Silence,
+        user.audio.device.as_deref(),
+    ) {
+        Ok(a) => {
+            a.set_master_volume(user.audio.master);
+            a.set_bgm_volume(user.audio.bgm);
+            a.set_sfx_volume(user.audio.sfx);
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("warning: audio disabled: {e}");
+            None
+        }
+    };
+
+    let (width, height) = user
+        .window
+        .size
+        .unwrap_or_else(|| window_size_for(user.window.scale, user.window.gap));
+    let mut arrangement = user.window.arrangement.unwrap_or_default();
+    let mut fullscreen = user.window.fullscreen;
     let mut windowed_size = (width, height);
     // A saved position is used only while it still lands on a connected display.
     let bounds: Vec<(i32, i32, u32, u32)> = video
@@ -217,7 +234,8 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         .filter_map(|d| d.get_bounds().ok())
         .map(|r| (r.x(), r.y(), r.width(), r.height()))
         .collect();
-    let start_pos = saved
+    let start_pos = user
+        .window
         .position
         .filter(|&p| position_is_visible(p, (width, height), &bounds));
     let mut windowed_pos = start_pos;
@@ -247,11 +265,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
     // pads already connected at start-up, so this also covers those.
     let mut open_pads: BTreeMap<u32, Gamepad> = BTreeMap::new();
     let mut buttons = ButtonState::default();
-    let bindings = config
-        .settings_path
-        .as_deref()
-        .map(settings::load_bindings)
-        .unwrap_or_default();
+    let mut bindings = user.input.clone();
     let mut timestep = if config.ds_rate {
         FixedTimestep::ds(5)
     } else {
@@ -277,7 +291,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                 ..
             } = event
             {
-                if let Some((tx, ty)) = touch_point(&canvas, arrangement, config.gap, x, y) {
+                if let Some((tx, ty)) = touch_point(&canvas, arrangement, user.window.gap, x, y) {
                     game.on_touch(tx, ty);
                 }
                 continue;
@@ -325,8 +339,10 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                             eprintln!("warning: could not change fullscreen: {e}");
                             fullscreen = !fullscreen;
                         }
+                        user.window.fullscreen = fullscreen;
                     } else {
                         arrangement = arrangement.next();
+                        user.window.arrangement = Some(arrangement);
                     }
                     None
                 }
@@ -388,6 +404,47 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         for _ in 0..steps {
             let flow = game.tick(buttons);
             stats.ticks += 1;
+            if let Some(new_cfg) = game.take_config_change() {
+                arrangement = new_cfg.window.arrangement.unwrap_or_default();
+                if new_cfg.window.fullscreen != fullscreen {
+                    if let Err(e) = canvas
+                        .window_mut()
+                        .set_fullscreen(new_cfg.window.fullscreen)
+                    {
+                        eprintln!("warning: could not change fullscreen: {e}");
+                    } else {
+                        fullscreen = new_cfg.window.fullscreen;
+                    }
+                }
+                if new_cfg.window.scale != user.window.scale && !fullscreen {
+                    let (rw, rh) = window_size_for(new_cfg.window.scale, new_cfg.window.gap);
+                    if let Err(e) = canvas.window_mut().set_size(rw, rh) {
+                        eprintln!("warning: could not resize window: {e}");
+                    } else {
+                        windowed_size = (rw, rh);
+                    }
+                }
+                if new_cfg.window.vsync != user.window.vsync {
+                    let v = if new_cfg.window.vsync { 1 } else { 0 };
+                    sdl3::hint::set("SDL_RENDER_VSYNC", if v == 1 { "1" } else { "0" });
+                    // SAFETY: `canvas.raw()` returns a valid `SDL_Renderer` pointer owned by `canvas`.
+                    unsafe {
+                        sdl3::sys::render::SDL_SetRenderVSync(canvas.raw(), v);
+                    }
+                }
+                if let Some(a) = audio.as_ref() {
+                    a.set_master_volume(new_cfg.audio.master);
+                    a.set_bgm_volume(new_cfg.audio.bgm);
+                    a.set_sfx_volume(new_cfg.audio.sfx);
+                }
+                bindings = new_cfg.input.clone();
+                user = new_cfg;
+                if let Some(path) = &config.config_path
+                    && let Err(e) = user.save(path)
+                {
+                    eprintln!("warning: could not save {}: {e}", path.display());
+                }
+            }
             if flow == Flow::Quit || config.tick_limit.is_some_and(|n| stats.ticks >= n) {
                 break 'main;
             }
@@ -408,7 +465,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
             windowed_size = canvas.window().size();
             windowed_pos = Some(canvas.window().position());
         }
-        let layout = ArrangedLayout::new(arrangement, w, h, config.gap);
+        let layout = ArrangedLayout::new(arrangement, w, h, user.window.gap);
         canvas.set_draw_color(Color::RGB(0, 0, 0));
         canvas.clear();
         for (screen, texture) in [(Screen::Top, &top), (Screen::Bottom, &bottom)] {
@@ -430,14 +487,12 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         std::thread::sleep(timestep.time_until_next());
     }
 
-    if let Some(path) = &config.settings_path {
-        let settings = WindowSettings {
-            arrangement: Some(arrangement),
-            size: Some(windowed_size),
-            position: windowed_pos,
-            fullscreen,
-        };
-        if let Err(e) = settings.save(path) {
+    if let Some(path) = &config.config_path {
+        user.window.arrangement = Some(arrangement);
+        user.window.size = Some(windowed_size);
+        user.window.position = windowed_pos;
+        user.window.fullscreen = fullscreen;
+        if let Err(e) = user.save(path) {
             eprintln!("warning: could not save {}: {e}", path.display());
         }
     }
@@ -582,16 +637,13 @@ mod tests {
 
     #[test]
     fn window_size_includes_the_gap_at_scale() {
-        let mut c = Config::default();
-        assert_eq!(initial_window_size(&c), (512, 768));
-        c.gap = 8;
-        assert_eq!(initial_window_size(&c), (512, 784));
-        c.scale = 0;
-        assert_eq!(initial_window_size(&c), (256, 392));
+        assert_eq!(window_size_for(2, 0), (512, 768));
+        assert_eq!(window_size_for(2, 8), (512, 784));
+        assert_eq!(window_size_for(0, 8), (256, 392));
     }
 
     #[test]
     fn default_gap_is_zero() {
-        assert_eq!(Config::default().gap, 0);
+        assert_eq!(Config::default().user.window.gap, 0);
     }
 }

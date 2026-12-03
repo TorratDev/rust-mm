@@ -73,7 +73,7 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
     }
     match screen {
         Screen::Top => top(scene, dungeon, (menu_items, notice), text, notice_text, p),
-        Screen::Bottom if scene == Scene::Dungeon => {
+        Screen::Bottom if scene == Scene::Dungeon || scene == Scene::Options => {
             if !menu_lines.is_empty()
                 && let Some(t) = text
             {
@@ -209,6 +209,7 @@ fn top(
             }
         }
         Scene::AdventureLog
+        | Scene::Options
         | Scene::ConfirmDelete { .. }
         | Scene::Unavailable { .. }
         | Scene::Quiz

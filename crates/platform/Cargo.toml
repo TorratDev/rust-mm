@@ -13,3 +13,7 @@ workspace = true
 [dependencies]
 rescue-render.workspace = true
 sdl3.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

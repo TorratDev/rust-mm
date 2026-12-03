@@ -21,6 +21,7 @@ mod item_menu;
 mod items;
 mod job_board;
 mod menus;
+mod options;
 mod save;
 mod scene;
 mod text;
@@ -33,6 +34,7 @@ use std::process::ExitCode;
 use rescue_nds::rom::{CONFIG_FILE_NAME, ROM_PATH_ENV, SUPPORTED_DUMPS_DOC};
 use rescue_platform::{
     ButtonState, Config, DsButton, Flow, Game, InputEvent, Painter, PlatformError, Screen,
+    UserConfig,
 };
 use rescue_render::screens::Arrangement;
 
@@ -43,10 +45,10 @@ const USAGE: &str =
     "usage: rescue [--frames N] [--scale N] [--gap N] [--layout NAME] [--ff N] [--pause]
              [--dungeon N] [--floor N] [--seed HEX] [--species N]
   --frames N   stop after N logic ticks (DS rate, ~59.83 per second); also RESCUE_FRAMES=N
-  --scale N    initial window scale (default 2)
-  --gap N      gap between the two screens in DS pixels, 0..=64 (default 0)
+  --scale N    window scale override (default: saved, else 2)
+  --gap N      gap between the two screens in DS pixels, 0..=64 (default: saved, else 0)
   --layout L   vertical, side, top, overlay or large (default: saved, else vertical)
-  --settings P settings file (default: the user config dir); --no-settings uses none;
+  --settings P config file (default: <config dir>/rescue/config.toml); --no-settings uses none;
                --frames implies --no-settings unless --settings is given
   --ff N       fast-forward multiplier 1..=16 (default 1)
   --pause      start paused (with --frames, N counts presented frames)
@@ -58,7 +60,7 @@ const USAGE: &str =
 Window keys: F11 = fullscreen, F10 = next layout.
 Debug keys: F5 = pause, F6 = step one tick, Tab (held) = fast-forward.
 Keys: arrows = D-pad, X = A, Z = B, S = X, A = Y, Q = L, W = R,
-      Enter = Start, Right Shift/Backspace = Select, Esc = quit.
+      Enter = Start, Right Shift/Backspace = Select (title/menu = Options), Esc = quit.
 ROM: set RESCUE_ROM to a supported dump, or rom_path in rescue.toml (see docs/supported-dumps.md).";
 
 /// Where the window settings live.
@@ -73,8 +75,8 @@ enum Settings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Options {
     frames: Option<u64>,
-    scale: u32,
-    gap: u32,
+    scale: Option<u32>,
+    gap: Option<u32>,
     layout: Option<Arrangement>,
     settings: Settings,
     speed: u32,
@@ -98,8 +100,8 @@ where
 {
     let mut opts = Options {
         frames: None,
-        scale: 2,
-        gap: 0,
+        scale: None,
+        gap: None,
         layout: None,
         settings: Settings::Default,
         speed: 1,
@@ -134,11 +136,13 @@ where
             }
             "--gap" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                opts.gap = value
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|g| *g <= 64)
-                    .ok_or_else(|| format!("--gap must be 0..=64, got {value:?}"))?;
+                opts.gap = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|g| *g <= 64)
+                        .ok_or_else(|| format!("--gap must be 0..=64, got {value:?}"))?,
+                );
             }
             "--frames" | "--scale" | "--ff" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -151,10 +155,12 @@ where
                         .filter(|s| *s <= 16)
                         .ok_or_else(|| format!("--ff must be 1..=16, got {n}"))?;
                 } else {
-                    opts.scale = u32::try_from(n)
-                        .ok()
-                        .filter(|s| *s <= 16)
-                        .ok_or_else(|| format!("--scale must be 1..=16, got {n}"))?;
+                    opts.scale = Some(
+                        u32::try_from(n)
+                            .ok()
+                            .filter(|s| *s <= 16)
+                            .ok_or_else(|| format!("--scale must be 1..=16, got {n}"))?,
+                    );
                 }
             }
             "--dungeon" | "--floor" | "--species" | "--seed" => {
@@ -249,6 +255,10 @@ impl Game for App {
         };
         draw::screen(&view, screen, p)
     }
+
+    fn take_config_change(&mut self) -> Option<UserConfig> {
+        self.take_config_change()
+    }
 }
 
 fn main() -> ExitCode {
@@ -265,26 +275,54 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let config_path = match opts.settings {
+        // A headless --frames run must not touch the user's settings.
+        Settings::Default if opts.frames.is_some() => None,
+        Settings::Default => rescue_platform::config::default_path(),
+        Settings::Path(p) => Some(p),
+        Settings::Off => None,
+    };
+    let mut user = if let Some(path) = config_path.as_deref() {
+        for w in rescue_platform::config::migrate_legacy(path) {
+            eprintln!("rescue: {w}");
+        }
+        let (cfg, warnings) = UserConfig::load(path);
+        for w in warnings {
+            eprintln!("rescue: {w}");
+        }
+        cfg
+    } else {
+        UserConfig::default()
+    };
+    if let Some(s) = opts.scale {
+        user.window.scale = s;
+        user.window.size = None;
+    }
+    if let Some(g) = opts.gap {
+        user.window.gap = g;
+        user.window.size = None;
+    }
+    if let Some(l) = opts.layout {
+        user.window.arrangement = Some(l);
+    }
+
+    let rom_override = std::env::var_os(ROM_PATH_ENV)
+        .or_else(|| user.rom_path.as_ref().map(|p| p.as_os_str().to_os_string()));
+
     println!("rescue: SDL {}", rescue_platform::sdl_version());
-    let rom = boot::check(
-        std::env::var_os(ROM_PATH_ENV),
-        Some(Path::new(CONFIG_FILE_NAME)),
-    );
+    let rom = boot::check(rom_override.clone(), Some(Path::new(CONFIG_FILE_NAME)));
     match &rom {
         RomCheck::Ready(id) => println!("rescue: ROM {}", id.dump().title),
         RomCheck::NotConfigured => eprintln!(
-            "rescue: no ROM configured: set {ROM_PATH_ENV} or rom_path in {CONFIG_FILE_NAME} (see {SUPPORTED_DUMPS_DOC})"
+            "rescue: no ROM configured: set {ROM_PATH_ENV}, rom_path in config.toml, or {CONFIG_FILE_NAME} (see {SUPPORTED_DUMPS_DOC})"
         ),
         RomCheck::Refused(why) => eprintln!("rescue: {why}"),
     }
     // The dungeon's floors come from the same dump. Without it the dungeon shows a placeholder.
     let rom_bytes = match rom {
-        RomCheck::Ready(_) => boot::read(
-            std::env::var_os(ROM_PATH_ENV),
-            Some(Path::new(CONFIG_FILE_NAME)),
-        )
-        .map_err(|e| eprintln!("rescue: dungeon placeholder, the ROM did not load: {e}"))
-        .ok(),
+        RomCheck::Ready(_) => boot::read(rom_override, Some(Path::new(CONFIG_FILE_NAME)))
+            .map_err(|e| eprintln!("rescue: dungeon placeholder, the ROM did not load: {e}"))
+            .ok(),
         RomCheck::NotConfigured | RomCheck::Refused(_) => None,
     };
     let run = app::RunConfig {
@@ -295,16 +333,8 @@ fn main() -> ExitCode {
     };
     let config = Config {
         title: String::from("rescue"),
-        scale: opts.scale,
-        gap: opts.gap,
-        arrangement: opts.layout,
-        settings_path: match opts.settings {
-            // A headless --frames run must not touch the user's settings.
-            Settings::Default if opts.frames.is_some() => None,
-            Settings::Default => rescue_platform::settings::default_path(),
-            Settings::Path(p) => Some(p),
-            Settings::Off => None,
-        },
+        config_path,
+        user: user.clone(),
         tick_limit: opts.frames,
         ds_rate: true,
         speed: opts.speed,
@@ -315,7 +345,9 @@ fn main() -> ExitCode {
         _ if opts.frames.is_some() => None,
         _ => save::default_path(),
     };
-    let mut app = App::new(&rom, rom_bytes, run, opts.open_dungeon).with_save_path(save_path);
+    let mut app = App::new(&rom, rom_bytes, run, opts.open_dungeon)
+        .with_save_path(save_path)
+        .with_config(user);
     if opts.campaign {
         app.start_campaign();
     }
@@ -349,8 +381,8 @@ mod tests {
             o,
             Options {
                 frames: None,
-                scale: 2,
-                gap: 0,
+                scale: None,
+                gap: None,
                 layout: None,
                 settings: Settings::Default,
                 speed: 1,
@@ -409,7 +441,7 @@ mod tests {
     fn frames_and_scale() {
         let o = parse_args(args(&["--frames", "120", "--scale", "3"]), None).unwrap();
         assert_eq!(o.frames, Some(120));
-        assert_eq!(o.scale, 3);
+        assert_eq!(o.scale, Some(3));
     }
 
     #[test]
@@ -431,8 +463,14 @@ mod tests {
 
     #[test]
     fn gap() {
-        assert_eq!(parse_args(args(&["--gap", "8"]), None).unwrap().gap, 8);
-        assert_eq!(parse_args(args(&["--gap", "0"]), None).unwrap().gap, 0);
+        assert_eq!(
+            parse_args(args(&["--gap", "8"]), None).unwrap().gap,
+            Some(8)
+        );
+        assert_eq!(
+            parse_args(args(&["--gap", "0"]), None).unwrap().gap,
+            Some(0)
+        );
         assert!(parse_args(args(&["--gap", "65"]), None).is_err());
         assert!(parse_args(args(&["--gap", "-1"]), None).is_err());
         assert!(parse_args(args(&["--gap"]), None).is_err());
