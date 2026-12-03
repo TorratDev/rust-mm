@@ -135,7 +135,7 @@ def extract_and_scan(
             env = os.environ.copy()
             env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
             res = subprocess.run(
-                [str(target), "--appimage-extract"],
+                [str(target.resolve()), "--appimage-extract"],
                 cwd=td,
                 env=env,
                 capture_output=True,
