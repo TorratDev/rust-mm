@@ -627,6 +627,7 @@ impl DsSave {
                 floor_seed: qs.floor_seed,
                 marker: qs.marker,
             }),
+            ..Progression::empty()
         };
 
         let (run_seed, floors_entered) = if let Some(qs) = self.quicksave {

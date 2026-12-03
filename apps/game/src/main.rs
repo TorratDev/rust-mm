@@ -11,6 +11,7 @@
 
 mod app;
 mod boot;
+mod campaign;
 mod combat;
 mod draw;
 mod dungeon;
@@ -83,6 +84,8 @@ struct Options {
     species: u16,
     /// Set by any of the four dungeon options: the game opens on the dungeon scene.
     open_dungeon: bool,
+    /// Starts the full campaign loop (personality quiz -> ground mode -> town facilities).
+    campaign: bool,
 }
 
 /// Parses `args` (without the program name). `env_frames` is the value of
@@ -105,6 +108,7 @@ where
         seed: dungeon::SEED,
         species: dungeon::DEFAULT_SPECIES,
         open_dungeon: false,
+        campaign: false,
     };
     if let Some(v) = env_frames {
         opts.frames = Some(parse_positive("RESCUE_FRAMES", v)?);
@@ -114,6 +118,7 @@ where
         match arg.as_str() {
             "-h" | "--help" => opts.help = true,
             "--pause" => opts.pause = true,
+            "--campaign" => opts.campaign = true,
             "--no-settings" => opts.settings = Settings::Off,
             "--settings" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -224,6 +229,7 @@ impl Game for App {
 
     fn draw(&mut self, screen: Screen, p: &mut Painter<'_>) -> Result<(), PlatformError> {
         let title = self.title_frame(screen);
+        let campaign_frame = self.campaign_frame(screen);
         let (menu_lines, menu_cursor) = self.menu_display();
         let view = draw::View {
             scene: self.scene,
@@ -237,6 +243,7 @@ impl Game for App {
             menu_cursor,
             log: self.log_lines_slice(),
             notice_text: self.notice(),
+            campaign: campaign_frame.as_ref(),
         };
         draw::screen(&view, screen, p)
     }
@@ -307,6 +314,9 @@ fn main() -> ExitCode {
         _ => save::default_path(),
     };
     let mut app = App::new(&rom, rom_bytes, run, opts.open_dungeon).with_save_path(save_path);
+    if opts.campaign {
+        app.start_campaign();
+    }
     match rescue_platform::run(&config, &mut app) {
         Ok(stats) => {
             println!(
@@ -349,6 +359,7 @@ mod tests {
                 seed: dungeon::SEED,
                 species: 25,
                 open_dungeon: false,
+                campaign: false,
             }
         );
     }
@@ -450,8 +461,9 @@ mod tests {
     }
 
     #[test]
-    fn help() {
+    fn help_and_campaign_flag() {
         assert!(parse_args(args(&["--help"]), None).unwrap().help);
+        assert!(parse_args(args(&["--campaign"]), None).unwrap().campaign);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub struct View<'a> {
     pub menu_cursor: Option<usize>,
     pub log: &'a [String],
     pub notice_text: Option<&'a str>,
+    pub campaign: Option<&'a Frame>,
 }
 
 /// Draws one screen of the view.
@@ -52,7 +53,11 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
         menu_cursor,
         log,
         notice_text,
+        campaign,
     } = *view;
+    if let Some(frame) = campaign {
+        return blit(frame, p);
+    }
     if let Some(frame) = title {
         if screen == Screen::Top && notice && matches!(scene, Scene::Menu { .. }) {
             if let Some(t) = text
@@ -206,6 +211,9 @@ fn top(
         Scene::AdventureLog
         | Scene::ConfirmDelete { .. }
         | Scene::Unavailable { .. }
+        | Scene::Quiz
+        | Scene::Ground
+        | Scene::Credits
         | Scene::Dungeon => p.fill_rect(48, 80, 160, 32, ROW)?,
     }
     Ok(())

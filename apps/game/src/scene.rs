@@ -104,6 +104,12 @@ pub enum Scene {
     /// The dungeon: the run, driven by `app` (#70, #347). B is run here, so it does not leave;
     /// the dungeon's clear goes back to the menu.
     Dungeon,
+    /// Campaign personality quiz before entering Ground mode (`#695`).
+    Quiz,
+    /// Ground mode town / rescue base / facilities (`#695`).
+    Ground,
+    /// Main story ending credits (`#695`).
+    Credits,
 }
 
 impl Scene {

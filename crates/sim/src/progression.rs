@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::items::{Bag, Item, MONEY_CAP};
+use crate::missions::JobBoard;
 use crate::state::{EntityInfo, Monster, MoveSlot, TEAM_SLOTS};
 
 /// Maximum recruited Pokemon slots in the roster (`ROSTER_RECORDS` in Blue).
@@ -143,6 +144,8 @@ pub struct Progression {
     pub kecleon_wares: [(u8, u8); 4],
     #[serde(default)]
     pub suspended_dungeon: Option<SuspendedDungeon>,
+    #[serde(default)]
+    pub missions: JobBoard,
 }
 
 impl Progression {
@@ -161,6 +164,7 @@ impl Progression {
             kecleon_shop: [(0, 0); 8],
             kecleon_wares: [(0, 0); 4],
             suspended_dungeon: None,
+            missions: JobBoard::empty(),
         }
     }
 
@@ -178,6 +182,7 @@ impl Progression {
             kecleon_shop: [(0, 0); 8],
             kecleon_wares: [(0, 0); 4],
             suspended_dungeon: None,
+            missions: JobBoard::empty(),
         }
     }
 
@@ -385,6 +390,14 @@ impl Progression {
             cur & !(1u8 << bit)
         };
         self.set_story_var_u8(offset, next);
+    }
+
+    /// Claims rewards from all completed Pelipper / mailbox missions into `bag` and `self`.
+    pub fn claim_mission_rewards(&mut self, bag: &mut Bag) -> Vec<crate::missions::MissionReward> {
+        let mut board = std::mem::take(&mut self.missions);
+        let rewards = board.claim_rewards(bag, self);
+        self.missions = board;
+        rewards
     }
 
     /// Copies updated stats, EXP, IQ, moves, and held items from an active dungeon team back to

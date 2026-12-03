@@ -23,6 +23,7 @@ use rescue_sim::state::{EntityInfo, FloorRecord, GameState, Monster, MoveSlot};
 use rescue_sim::throw::{ThrowResult, ThrowSource};
 
 use crate::boot::RomCheck;
+use crate::campaign::{CampaignOutcome, CampaignState};
 use crate::combat::{self, Act, ActKind, LOG_LINES, Tables};
 use crate::dungeon::{self, Dungeon, Figure, FloorData, IDLE_GROUP, MonsterArt, WALK_GROUP};
 use crate::input::{self, MenuInput};
@@ -154,6 +155,9 @@ pub struct App {
     rng: GlobalRng,
     /// Loaded ROM dialogue font, palette, and `message_<lang>.str` strings (or fallback).
     text: GameText,
+    /// Full campaign state (Quiz, Ground Mode, Story, Town Facilities), active when started.
+    campaign: Option<CampaignState>,
+    campaign_dungeon_id: u8,
 }
 
 impl App {
@@ -200,6 +204,8 @@ impl App {
             backdrop: 0,
             rng: GlobalRng::from_state(config.seed),
             text: GameText::fallback(),
+            campaign: None,
+            campaign_dungeon_id: 0,
         };
         app.title = app.rom.as_deref().and_then(|rom| {
             TitleArt::from_rom(rom)
@@ -266,6 +272,46 @@ impl App {
     /// Loaded ROM dialogue font and `message_<lang>.str` tables (or ASCII fallback).
     pub fn text(&self) -> &GameText {
         &self.text
+    }
+
+    /// Launches the full campaign loop starting from the Personality Quiz.
+    pub fn start_campaign(&mut self) {
+        self.leave_dungeon();
+        self.campaign = Some(CampaignState::new_game(self.config.seed));
+        self.scene = Scene::Quiz;
+    }
+
+    /// Campaign screen frame (Quiz, Ground Mode, Facilities, or Credits) for `screen`.
+    pub fn campaign_frame(&self, screen: Screen) -> Option<Frame> {
+        if self.scene == Scene::Dungeon {
+            return None;
+        }
+        let camp = self.campaign.as_ref()?;
+        match self.scene {
+            Scene::Credits => {
+                let mut frame = Frame::filled([12, 18, 48, 255]);
+                match screen {
+                    Screen::Top => self.text.render_box(
+                        &mut frame,
+                        (16, 44, 224, 96),
+                        &[
+                            "MAIN STORY COMPLETE!",
+                            "Thank you for playing",
+                            "Rescue Team Blue",
+                            "(Press A for Post-Game)",
+                        ],
+                        None,
+                    ),
+                    Screen::Bottom => return Some(camp.render_bottom(&self.text)),
+                }
+                Some(frame)
+            }
+            Scene::Quiz | Scene::Ground => Some(match screen {
+                Screen::Top => camp.render_top(&self.text),
+                Screen::Bottom => camp.render_bottom(&self.text),
+            }),
+            _ => None,
+        }
     }
 
     /// Current dungeon message log lines (oldest first).
@@ -383,6 +429,44 @@ impl App {
             } else {
                 Flow::Continue
             };
+        }
+        if matches!(self.scene, Scene::Quiz | Scene::Ground | Scene::Credits) {
+            if self.scene == Scene::Credits {
+                if pressed.is_held(rescue_platform::DsButton::A)
+                    || pressed.is_held(rescue_platform::DsButton::Start)
+                {
+                    self.scene = Scene::Ground;
+                }
+                return Flow::Continue;
+            }
+            if let Some(mut camp) = self.campaign.take() {
+                match camp.tick(buttons, pressed) {
+                    CampaignOutcome::Stay => {
+                        self.scene = if camp.quiz.is_some() {
+                            Scene::Quiz
+                        } else {
+                            Scene::Ground
+                        };
+                        self.campaign = Some(camp);
+                    }
+                    CampaignOutcome::EnterDungeon { dungeon_id, floor } => {
+                        self.config.dungeon = dungeon_id;
+                        self.config.floor = floor;
+                        self.campaign_dungeon_id = dungeon_id;
+                        if let Some(leader) = camp.prog.active_team().first() {
+                            self.config.species = leader.species;
+                        }
+                        self.campaign = Some(camp);
+                        self.scene = Scene::Dungeon;
+                        self.enter_dungeon();
+                    }
+                    CampaignOutcome::ShowCredits => {
+                        self.campaign = Some(camp);
+                        self.scene = Scene::Credits;
+                    }
+                }
+                return Flow::Continue;
+            }
         }
         if self.menu_busy(&mut pressed) {
             return Flow::Continue;
@@ -723,6 +807,9 @@ impl App {
         if let Some(d) = self.data.as_ref() {
             game = game.with_item_tables(d.item_tables().clone());
         }
+        if let Some(camp) = &self.campaign {
+            game = game.with_progression(camp.prog.clone());
+        }
         self.game = Some(game);
         if !self.show_floor() {
             self.back_to_menu();
@@ -977,7 +1064,8 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared | Outcome::LeaderDefeated => self.back_to_menu(),
+            Outcome::DungeonCleared => self.back_after_clear(),
+            Outcome::LeaderDefeated => self.back_to_menu(),
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
     }
@@ -1094,7 +1182,8 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared | Outcome::LeaderDefeated => self.back_to_menu(),
+            Outcome::DungeonCleared => self.back_after_clear(),
+            Outcome::LeaderDefeated => self.back_to_menu(),
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
         Some(result)
@@ -1480,10 +1569,30 @@ impl App {
         }
     }
 
-    /// Drops the run and goes back to the menu's first entry.
+    /// Syncs campaign progression after clearing a dungeon, or falls back to the main menu.
+    fn back_after_clear(&mut self) {
+        if let Some(mut camp) = self.campaign.take() {
+            if let Some(game) = self.game.as_ref() {
+                camp.prog = game.progression().clone();
+                camp.bag = *game.bag();
+            }
+            camp.on_dungeon_cleared(self.campaign_dungeon_id, self.floor);
+            self.campaign = Some(camp);
+            self.leave_dungeon();
+            self.scene = Scene::Ground;
+        } else {
+            self.back_to_menu();
+        }
+    }
+
+    /// Drops the run and goes back to the menu's first entry (or Ground mode in a campaign).
     fn back_to_menu(&mut self) {
         self.leave_dungeon();
-        self.scene = Scene::Menu { cursor: 0 };
+        self.scene = if self.campaign.is_some() {
+            Scene::Ground
+        } else {
+            Scene::Menu { cursor: 0 }
+        };
     }
 
     /// Drops the run and its view, as leaving the dungeon does.
@@ -2684,5 +2793,50 @@ mod tests {
         assert_eq!(app.scene, Scene::Dungeon);
         assert!(app.game.is_some());
         assert!(app.notice().is_some());
+    }
+
+    #[test]
+    fn campaign_quiz_ground_and_dungeon_clear_loop() {
+        let mut app = App::new(&ready(), None, RUN, false);
+        app.start_campaign();
+        assert_eq!(app.scene, Scene::Quiz);
+        assert!(app.campaign_frame(Screen::Top).is_some());
+        assert!(app.campaign_frame(Screen::Bottom).is_some());
+
+        // Complete 3 quiz questions and 2 opening script dialogues.
+        for _ in 0..5 {
+            tap(&mut app, DsButton::A);
+        }
+        assert_eq!(app.scene, Scene::Ground);
+        assert_eq!(
+            app.campaign.as_ref().unwrap().ground.map,
+            crate::campaign::GroundMap::TeamBase
+        );
+
+        // Exit TeamBase -> BaseOutside, talk to Dungeon Trail, confirm entry -> Scene::Dungeon.
+        {
+            let camp = app.campaign.as_mut().unwrap();
+            camp.ground.player_x = 128;
+            camp.ground.player_y = 160;
+        }
+        app.tick(ButtonState::default());
+        assert_eq!(
+            app.campaign.as_ref().unwrap().ground.map,
+            crate::campaign::GroundMap::BaseOutside
+        );
+        {
+            let camp = app.campaign.as_mut().unwrap();
+            camp.ground.player_x = 204;
+            camp.ground.player_y = 96;
+        }
+        tap(&mut app, DsButton::A); // Talk to AdventureExit -> prompt
+        tap(&mut app, DsButton::A); // Confirm -> enters Chapter 0 dungeon (Tiny Woods)
+        assert_eq!(app.scene, Scene::Dungeon);
+        assert!(app.game.is_some());
+
+        // Clearing the dungeon syncs progression back and advances campaign chapter in Ground mode.
+        walk_onto_the_stairs(&mut app);
+        assert_eq!(app.scene, Scene::Ground);
+        assert_eq!(app.campaign.as_ref().unwrap().chapter, 1);
     }
 }
