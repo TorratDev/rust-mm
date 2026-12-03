@@ -162,6 +162,61 @@ pub struct RunStats {
     pub frames: u64,
     /// Gamepads attached at start-up.
     pub gamepads_at_start: usize,
+    /// Average `tick + draw` time per presented frame, in microseconds.
+    pub avg_frame_us: u64,
+    /// 99th-percentile `tick + draw` time per presented frame (100 us buckets), in microseconds.
+    pub p99_frame_us: u64,
+    /// Maximum `tick + draw` time observed for a single frame, in microseconds.
+    pub max_frame_us: u64,
+}
+
+/// Fixed-bucket microsecond histogram (100 us per bucket up to 50 ms, plus overflow).
+struct FrameHistogram {
+    buckets: [u64; 502],
+    count: u64,
+    sum_us: u128,
+    max_us: u64,
+}
+
+impl FrameHistogram {
+    fn new() -> Self {
+        Self {
+            buckets: [0; 502],
+            count: 0,
+            sum_us: 0,
+            max_us: 0,
+        }
+    }
+
+    fn record(&mut self, us: u64) {
+        let idx = ((us / 100) as usize).min(self.buckets.len() - 1);
+        self.buckets[idx] += 1;
+        self.count += 1;
+        self.sum_us += u128::from(us);
+        self.max_us = self.max_us.max(us);
+    }
+
+    fn summary(&self) -> (u64, u64, u64) {
+        if self.count == 0 {
+            return (0, 0, 0);
+        }
+        let avg = (self.sum_us / u128::from(self.count)) as u64;
+        let target = (self.count * 99).div_ceil(100);
+        let mut seen = 0u64;
+        let mut p99 = self.max_us;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            seen += c;
+            if seen >= target {
+                p99 = if i == self.buckets.len() - 1 {
+                    self.max_us
+                } else {
+                    (i as u64 + 1) * 100
+                };
+                break;
+            }
+        }
+        (avg, p99, self.max_us)
+    }
 }
 
 /// Window size in pixels for a given scale and gap.
@@ -214,7 +269,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
             Some(a)
         }
         Err(e) => {
-            eprintln!("warning: audio disabled: {e}");
+            tracing::warn!("audio disabled: {e}");
             None
         }
     };
@@ -278,7 +333,11 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         ticks: 0,
         frames: 0,
         gamepads_at_start,
+        avg_frame_us: 0,
+        p99_frame_us: 0,
+        max_frame_us: 0,
     };
+    let mut hist = FrameHistogram::new();
     let mut last = Instant::now();
 
     'main: loop {
@@ -336,7 +395,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                     if sc == WINDOW_SCANCODES[0] {
                         fullscreen = !fullscreen;
                         if let Err(e) = canvas.window_mut().set_fullscreen(fullscreen) {
-                            eprintln!("warning: could not change fullscreen: {e}");
+                            tracing::warn!("could not change fullscreen: {e}");
                             fullscreen = !fullscreen;
                         }
                         user.window.fullscreen = fullscreen;
@@ -370,7 +429,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                         })
                     }
                     Err(e) => {
-                        eprintln!("warning: could not open gamepad {which}: {e}");
+                        tracing::warn!("could not open gamepad {which}: {e}");
                         None
                     }
                 },
@@ -401,6 +460,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         let now = Instant::now();
         let steps = timestep.advance(now - last);
         last = now;
+        let work_start = Instant::now();
         for _ in 0..steps {
             let flow = game.tick(buttons);
             stats.ticks += 1;
@@ -411,7 +471,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                         .window_mut()
                         .set_fullscreen(new_cfg.window.fullscreen)
                     {
-                        eprintln!("warning: could not change fullscreen: {e}");
+                        tracing::warn!("could not change fullscreen: {e}");
                     } else {
                         fullscreen = new_cfg.window.fullscreen;
                     }
@@ -419,7 +479,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                 if new_cfg.window.scale != user.window.scale && !fullscreen {
                     let (rw, rh) = window_size_for(new_cfg.window.scale, new_cfg.window.gap);
                     if let Err(e) = canvas.window_mut().set_size(rw, rh) {
-                        eprintln!("warning: could not resize window: {e}");
+                        tracing::warn!("could not resize window: {e}");
                     } else {
                         windowed_size = (rw, rh);
                     }
@@ -442,7 +502,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
                 if let Some(path) = &config.config_path
                     && let Err(e) = user.save(path)
                 {
-                    eprintln!("warning: could not save {}: {e}", path.display());
+                    tracing::warn!("could not save {}: {e}", path.display());
                 }
             }
             if flow == Flow::Quit || config.tick_limit.is_some_and(|n| stats.ticks >= n) {
@@ -479,6 +539,18 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         }
         canvas.present();
         stats.frames += 1;
+        let frame_us = work_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        hist.record(frame_us);
+        if stats.frames.is_multiple_of(600) {
+            let (avg, p99, max) = hist.summary();
+            tracing::debug!(
+                frames = stats.frames,
+                avg_frame_us = avg,
+                p99_frame_us = p99,
+                max_frame_us = max,
+                "frame timing"
+            );
+        }
         // Paused, no ticks run, so a headless limit counts presented frames instead.
         if timestep.is_paused() && config.tick_limit.is_some_and(|n| stats.frames >= n) {
             break 'main;
@@ -487,13 +559,18 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         std::thread::sleep(timestep.time_until_next());
     }
 
+    let (avg, p99, max) = hist.summary();
+    stats.avg_frame_us = avg;
+    stats.p99_frame_us = p99;
+    stats.max_frame_us = max;
+
     if let Some(path) = &config.config_path {
         user.window.arrangement = Some(arrangement);
         user.window.size = Some(windowed_size);
         user.window.position = windowed_pos;
         user.window.fullscreen = fullscreen;
         if let Err(e) = user.save(path) {
-            eprintln!("warning: could not save {}: {e}", path.display());
+            tracing::warn!("could not save {}: {e}", path.display());
         }
     }
     Ok(stats)

@@ -39,6 +39,9 @@ sha2 = { version = "=0.11.0", default-features = false }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 toml = "=1.2.3"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["fmt", "env-filter"] }
+tracing-appender = "=0.2.5"
 
 # Runtime probes (rescue-emu-probe): the dust emulator runs as its own process
 # (dust-headless, GPL); this client crate is MIT and speaks gRPC to it (#660).
@@ -61,3 +64,7 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 undocumented_unsafe_blocks = "warn"
+
+[profile.profiling]
+inherits = "release"
+debug = true
