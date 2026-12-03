@@ -13,6 +13,7 @@ mod app;
 mod boot;
 mod campaign;
 mod combat;
+mod diag;
 mod draw;
 mod dungeon;
 mod ground;
@@ -57,6 +58,7 @@ const USAGE: &str =
   --seed HEX   seed of the floor generator (default B2804D01, the new game's)
   --species N  species of the leader's sprite (default 25; the leader is not chosen yet)
                Any of the four dungeon options opens the dungeon scene at start (needs a ROM).
+  --crash-test panic on purpose to test crash report generation
 Window keys: F11 = fullscreen, F10 = next layout.
 Debug keys: F5 = pause, F6 = step one tick, Tab (held) = fast-forward.
 Keys: arrows = D-pad, X = A, Z = B, S = X, A = Y, Q = L, W = R,
@@ -90,6 +92,8 @@ struct Options {
     open_dungeon: bool,
     /// Starts the full campaign loop (personality quiz -> ground mode -> town facilities).
     campaign: bool,
+    /// Panics immediately after installing the panic hook (diagnostic test).
+    crash_test: bool,
 }
 
 /// Parses `args` (without the program name). `env_frames` is the value of
@@ -113,6 +117,7 @@ where
         species: dungeon::DEFAULT_SPECIES,
         open_dungeon: false,
         campaign: false,
+        crash_test: false,
     };
     if let Some(v) = env_frames {
         opts.frames = Some(parse_positive("RESCUE_FRAMES", v)?);
@@ -123,6 +128,7 @@ where
             "-h" | "--help" => opts.help = true,
             "--pause" => opts.pause = true,
             "--campaign" => opts.campaign = true,
+            "--crash-test" => opts.crash_test = true,
             "--no-settings" => opts.settings = Settings::Off,
             "--settings" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -228,7 +234,7 @@ fn describe(event: &InputEvent) -> String {
 
 impl Game for App {
     fn on_input(&mut self, event: &InputEvent) {
-        println!("input: {}", describe(event));
+        tracing::debug!("input: {}", describe(event));
     }
 
     fn tick(&mut self, buttons: ButtonState) -> Flow {
@@ -282,14 +288,11 @@ fn main() -> ExitCode {
         Settings::Path(p) => Some(p),
         Settings::Off => None,
     };
+    let mut cfg_warnings = Vec::new();
     let mut user = if let Some(path) = config_path.as_deref() {
-        for w in rescue_platform::config::migrate_legacy(path) {
-            eprintln!("rescue: {w}");
-        }
+        cfg_warnings.extend(rescue_platform::config::migrate_legacy(path));
         let (cfg, warnings) = UserConfig::load(path);
-        for w in warnings {
-            eprintln!("rescue: {w}");
-        }
+        cfg_warnings.extend(warnings);
         cfg
     } else {
         UserConfig::default()
@@ -306,22 +309,42 @@ fn main() -> ExitCode {
         user.window.arrangement = Some(l);
     }
 
+    // Headless --frames runs must not write logs or crash reports into user data dirs.
+    let data_dir = if opts.frames.is_some() {
+        None
+    } else {
+        save::data_dir()
+    };
+    let log_dir = data_dir.as_ref().map(|d| d.join("logs"));
+    let crash_dir = data_dir.as_ref().map(|d| d.join("crashes"));
+    let _log_guard = diag::init_logging(&user.log.level, log_dir.as_deref());
+    diag::install_panic_hook(crash_dir);
+    for w in cfg_warnings {
+        tracing::warn!("{w}");
+    }
+    if opts.crash_test {
+        panic!("intentional --crash-test panic");
+    }
+
     let rom_override = std::env::var_os(ROM_PATH_ENV)
         .or_else(|| user.rom_path.as_ref().map(|p| p.as_os_str().to_os_string()));
 
-    println!("rescue: SDL {}", rescue_platform::sdl_version());
+    tracing::info!("SDL {}", rescue_platform::sdl_version());
     let rom = boot::check(rom_override.clone(), Some(Path::new(CONFIG_FILE_NAME)));
     match &rom {
-        RomCheck::Ready(id) => println!("rescue: ROM {}", id.dump().title),
-        RomCheck::NotConfigured => eprintln!(
-            "rescue: no ROM configured: set {ROM_PATH_ENV}, rom_path in config.toml, or {CONFIG_FILE_NAME} (see {SUPPORTED_DUMPS_DOC})"
+        RomCheck::Ready(id) => {
+            diag::set_rom_sha1(id.dump().sha1.to_string());
+            tracing::info!("ROM {}", id.dump().title);
+        }
+        RomCheck::NotConfigured => tracing::warn!(
+            "no ROM configured: set {ROM_PATH_ENV}, rom_path in config.toml, or {CONFIG_FILE_NAME} (see {SUPPORTED_DUMPS_DOC})"
         ),
-        RomCheck::Refused(why) => eprintln!("rescue: {why}"),
+        RomCheck::Refused(why) => tracing::error!("{why}"),
     }
     // The dungeon's floors come from the same dump. Without it the dungeon shows a placeholder.
     let rom_bytes = match rom {
         RomCheck::Ready(_) => boot::read(rom_override, Some(Path::new(CONFIG_FILE_NAME)))
-            .map_err(|e| eprintln!("rescue: dungeon placeholder, the ROM did not load: {e}"))
+            .map_err(|e| tracing::warn!("dungeon placeholder, the ROM did not load: {e}"))
             .ok(),
         RomCheck::NotConfigured | RomCheck::Refused(_) => None,
     };
@@ -353,14 +376,19 @@ fn main() -> ExitCode {
     }
     match rescue_platform::run(&config, &mut app) {
         Ok(stats) => {
-            println!(
-                "rescue: ran {} ticks, presented {} frames, gamepads at start: {}",
-                stats.ticks, stats.frames, stats.gamepads_at_start
+            tracing::info!(
+                ticks = stats.ticks,
+                frames = stats.frames,
+                gamepads_at_start = stats.gamepads_at_start,
+                avg_frame_us = stats.avg_frame_us,
+                p99_frame_us = stats.p99_frame_us,
+                max_frame_us = stats.max_frame_us,
+                "run finished"
             );
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("rescue: {e}");
+            tracing::error!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -394,6 +422,7 @@ mod tests {
                 species: 25,
                 open_dungeon: false,
                 campaign: false,
+                crash_test: false,
             }
         );
     }
@@ -504,6 +533,11 @@ mod tests {
     fn help_and_campaign_flag() {
         assert!(parse_args(args(&["--help"]), None).unwrap().help);
         assert!(parse_args(args(&["--campaign"]), None).unwrap().campaign);
+        assert!(
+            parse_args(args(&["--crash-test"]), None)
+                .unwrap()
+                .crash_test
+        );
     }
 
     #[test]

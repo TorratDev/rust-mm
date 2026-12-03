@@ -278,7 +278,7 @@ impl AudioOutput {
                 .into_iter()
                 .find(|id| id.name().ok().as_deref() == Some(wanted));
             if found.is_none() {
-                eprintln!("warning: audio device {wanted:?} not found; using default");
+                tracing::warn!("audio device {wanted:?} not found; using default");
             }
             found
         });

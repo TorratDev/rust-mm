@@ -231,7 +231,7 @@ impl App {
         };
         app.title = app.rom.as_deref().and_then(|rom| {
             TitleArt::from_rom(rom)
-                .map_err(|e| eprintln!("rescue: no title art, placeholders are drawn: {e}"))
+                .map_err(|e| tracing::warn!("no title art, placeholders are drawn: {e}"))
                 .ok()
         });
         if let Some(rom) = app.rom.as_deref()
@@ -245,10 +245,10 @@ impl App {
         app
     }
 
-    /// Sets the suspend save's file; Continue is offered while it exists.
+    /// Sets the suspend save's file; Continue is offered while it or a backup exists.
     #[must_use]
     pub fn with_save_path(mut self, path: Option<PathBuf>) -> App {
-        self.has_save = path.as_deref().is_some_and(|p| p.is_file());
+        self.has_save = path.as_deref().is_some_and(save::exists_any);
         self.save_path = path;
         self
     }
@@ -890,10 +890,30 @@ impl App {
         let Some(path) = self.save_path.clone() else {
             return;
         };
-        let game = match save::read(&path) {
-            Ok(game) => game,
+        let loaded = match save::read_with_recovery(&path) {
+            Ok(loaded) => loaded,
             Err(e) => return self.refuse(format!("the save was not loaded: {e}")),
         };
+        if let Some(bak) = &loaded.recovered_from {
+            let bak_name = bak.file_name().map_or_else(
+                || bak.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let kept_name = loaded
+                .kept_as
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map_or_else(
+                    || String::from("none"),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+            let msg = format!(
+                "The save was damaged. Loaded backup {bak_name}; the damaged file was kept as {kept_name}."
+            );
+            tracing::warn!("{msg}");
+            self.notice = Some(msg);
+        }
+        let game = loaded.game;
         // The run's floor on the ROM: the start floor, then one per set of stairs taken.
         let climbed = game.floors_entered().saturating_sub(1);
         let floor = u8::try_from(u32::from(self.config.floor) + climbed).unwrap_or(u8::MAX);
@@ -912,7 +932,7 @@ impl App {
         if self.tables.is_none() {
             self.tables = self.rom.as_deref().and_then(|rom| {
                 Tables::from_rom(rom, self.config.species)
-                    .map_err(|e| eprintln!("rescue: attacks are not modelled, no tables: {e}"))
+                    .map_err(|e| tracing::warn!("attacks are not modelled, no tables: {e}"))
                     .ok()
             });
         }
@@ -943,7 +963,7 @@ impl App {
     }
 
     fn refuse(&mut self, why: String) {
-        eprintln!("rescue: {why}");
+        tracing::warn!("{why}");
         self.notice = Some(why);
     }
 
@@ -963,7 +983,7 @@ impl App {
             Ok(data) => Some(data),
             Err(e) => {
                 if self.rom.is_some() {
-                    eprintln!("rescue: dungeon placeholder, the floor did not load: {e}");
+                    tracing::warn!("dungeon placeholder, the floor did not load: {e}");
                 }
                 None
             }
@@ -985,7 +1005,7 @@ impl App {
         if self.tables.is_none() {
             self.tables = self.rom.as_deref().and_then(|rom| {
                 Tables::from_rom(rom, species)
-                    .map_err(|e| eprintln!("rescue: attacks are not modelled, no tables: {e}"))
+                    .map_err(|e| tracing::warn!("attacks are not modelled, no tables: {e}"))
                     .ok()
             });
         }
@@ -1347,7 +1367,7 @@ impl App {
             return;
         };
         let art = self.item_art();
-        println!("rescue: {}", menu.describe(run, &|id| art.name(id)));
+        tracing::info!("{}", menu.describe(run, &|id| art.name(id)));
     }
 
     /// `021803B8`: whether the leader's species may throw (the menu gate of `021693DC`). With no
@@ -1589,7 +1609,7 @@ impl App {
     /// Prints `lines` and keeps the last of them in the message log.
     fn log_lines(&mut self, lines: Vec<String>) {
         for line in &lines {
-            println!("rescue: {line}");
+            tracing::info!("{line}");
         }
         self.log.extend(lines);
         let extra = self.log.len().saturating_sub(LOG_LINES);
@@ -1631,7 +1651,7 @@ impl App {
                     self.art.insert(species, art);
                 }
                 Err(e) => {
-                    eprintln!("rescue: species {species} is not drawn: {e}");
+                    tracing::warn!("species {species} is not drawn: {e}");
                     return None;
                 }
             }
@@ -1740,7 +1760,7 @@ impl App {
             match self.load_floor(floor) {
                 Ok(data) => Some(data),
                 Err(e) => {
-                    eprintln!("rescue: the next floor did not load: {e}");
+                    tracing::warn!("the next floor did not load: {e}");
                     return self.back_to_menu();
                 }
             }
@@ -1897,7 +1917,7 @@ fn sim_floors(records: &[FloorRecord], start: u8) -> Vec<FloorRecord> {
 // shortcut: the leader's level, stats, IQ and regeneration are not read from the ROM yet. Level
 // 1 with 100 HP stands in, and the belly starts at a floor's full 100.000. Upgrade when the
 // species' stats and the save set the leader.
-fn leader_monster(pos: (i16, i16), species: u16) -> Monster {
+pub(crate) fn leader_monster(pos: (i16, i16), species: u16) -> Monster {
     Monster {
         pos,
         visible: true,
