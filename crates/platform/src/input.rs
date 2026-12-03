@@ -138,10 +138,25 @@ fn is_reserved(scancode: Scancode) -> bool {
 }
 
 /// The keyboard and gamepad maps in use: the defaults, with the settings file's overrides.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Bindings {
     keys: Vec<(Scancode, DsButton)>,
     pads: Vec<(PadButton, DsButton)>,
+}
+
+impl PartialEq for Bindings {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys.len() == other.keys.len()
+            && self.pads.len() == other.pads.len()
+            && self
+                .keys
+                .iter()
+                .all(|(k, b)| other.button_for_scancode(*k) == Some(*b))
+            && self
+                .pads
+                .iter()
+                .all(|(p, b)| other.button_for_gamepad(*p) == Some(*b))
+    }
 }
 
 impl Default for Bindings {
@@ -173,23 +188,76 @@ impl Bindings {
             let Some((name, value)) = line.split_once('=') else {
                 continue;
             };
-            let Some(button) = DsButton::from_name(value.trim()) else {
-                continue;
-            };
             let name = name.trim();
+            let value = value.trim();
             if let Some(key) = name.strip_prefix("key.") {
-                if let Some(sc) = Scancode::from_name(key.trim()).filter(|sc| !is_reserved(*sc)) {
-                    out.keys.retain(|(k, _)| *k != sc);
-                    out.keys.push((sc, button));
-                }
-            } else if let Some(pad) = name.strip_prefix("pad.")
-                && let Some(b) = PadButton::from_string(pad.trim())
-            {
-                out.pads.retain(|(p, _)| *p != b);
-                out.pads.push((b, button));
+                let _ = out.set_key_str(key.trim(), value);
+            } else if let Some(pad) = name.strip_prefix("pad.") {
+                let _ = out.set_pad_str(pad.trim(), value);
             }
         }
         out
+    }
+
+    /// Builds bindings starting from [`Bindings::default`] and applying `(scancode, button)` and
+    /// `(gamepad_button, button)` string pairs. Unknown names or reserved keys are skipped with a
+    /// warning message instead of failing.
+    pub fn from_entries<'a>(
+        keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+        pads: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> (Bindings, Vec<String>) {
+        let mut out = Bindings::default();
+        let mut warnings = Vec::new();
+        for (k, v) in keys {
+            if let Err(w) = out.set_key_str(k.trim(), v.trim()) {
+                warnings.push(w);
+            }
+        }
+        for (p, v) in pads {
+            if let Err(w) = out.set_pad_str(p.trim(), v.trim()) {
+                warnings.push(w);
+            }
+        }
+        (out, warnings)
+    }
+
+    /// All keyboard bindings as `(scancode name, DS button name)` pairs.
+    pub fn key_entries(&self) -> Vec<(String, &'static str)> {
+        self.keys
+            .iter()
+            .map(|(sc, b)| (sc.name().to_string(), b.name()))
+            .collect()
+    }
+
+    /// All gamepad bindings as `(gamepad button name, DS button name)` pairs.
+    pub fn pad_entries(&self) -> Vec<(String, &'static str)> {
+        self.pads
+            .iter()
+            .map(|(pb, b)| (pb.string(), b.name()))
+            .collect()
+    }
+
+    fn set_key_str(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let button = DsButton::from_name(value)
+            .ok_or_else(|| format!("input.keys.{key}: unknown DS button {value:?}"))?;
+        let sc = Scancode::from_name(key)
+            .ok_or_else(|| format!("input.keys.{key}: unknown scancode {key:?}"))?;
+        if is_reserved(sc) {
+            return Err(format!("input.keys.{key}: key is reserved by the platform"));
+        }
+        self.keys.retain(|(k, _)| *k != sc);
+        self.keys.push((sc, button));
+        Ok(())
+    }
+
+    fn set_pad_str(&mut self, pad: &str, value: &str) -> Result<(), String> {
+        let button = DsButton::from_name(value)
+            .ok_or_else(|| format!("input.pads.{pad}: unknown DS button {value:?}"))?;
+        let b = PadButton::from_string(pad)
+            .ok_or_else(|| format!("input.pads.{pad}: unknown gamepad button {pad:?}"))?;
+        self.pads.retain(|(p, _)| *p != b);
+        self.pads.push((b, button));
+        Ok(())
     }
 }
 

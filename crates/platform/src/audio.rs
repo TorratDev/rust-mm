@@ -252,6 +252,15 @@ pub struct AudioOutput {
 impl AudioOutput {
     /// Opens the default playback device (or the one `SDL_AUDIO_DRIVER` selects) and starts it.
     pub fn open(sdl: &sdl3::Sdl, placeholder: Placeholder) -> Result<AudioOutput, PlatformError> {
+        Self::open_with_device(sdl, placeholder, None)
+    }
+
+    /// Opens the named playback device if found, falling back to the default playback device.
+    pub fn open_with_device(
+        sdl: &sdl3::Sdl,
+        placeholder: Placeholder,
+        device_name: Option<&str>,
+    ) -> Result<AudioOutput, PlatformError> {
         let audio = sdl.audio().map_err(ctx("audio subsystem"))?;
         let spec = AudioSpec::new(
             Some(SAMPLE_RATE as i32),
@@ -263,9 +272,26 @@ impl AudioOutput {
             mixer: Arc::clone(&mixer),
             buf: Vec::new(),
         };
-        let stream = audio
-            .open_playback_stream(&spec, callback)
-            .map_err(ctx("open audio stream"))?;
+        let target_id = device_name.and_then(|wanted| {
+            let ids = audio.audio_playback_device_ids().ok()?;
+            let found = ids
+                .into_iter()
+                .find(|id| id.name().ok().as_deref() == Some(wanted));
+            if found.is_none() {
+                eprintln!("warning: audio device {wanted:?} not found; using default");
+            }
+            found
+        });
+        let stream = if let Some(dev_id) = target_id {
+            let dev = sdl3::audio::AudioDevice::open_playback(&audio, Some(&dev_id), &spec)
+                .map_err(ctx("open audio device"))?;
+            dev.open_playback_stream_with_callback(&spec, callback)
+                .map_err(ctx("open audio stream"))?
+        } else {
+            audio
+                .open_playback_stream(&spec, callback)
+                .map_err(ctx("open audio stream"))?
+        };
         stream.resume().map_err(ctx("resume audio stream"))?;
         Ok(AudioOutput {
             mixer,

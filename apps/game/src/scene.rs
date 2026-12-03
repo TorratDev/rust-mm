@@ -93,6 +93,8 @@ pub enum Scene {
     },
     /// The adventure log screen; B goes back.
     AdventureLog,
+    /// In-game options menu; driven by `options::OptionsMenu`.
+    Options,
     /// Delete Save Data's confirmation; `yes` is the cursor, which starts on No.
     ConfirmDelete {
         yes: bool,
