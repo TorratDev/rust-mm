@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::campaign_missions::JobBoard;
 use crate::items::{Bag, Item, MONEY_CAP};
-use crate::missions::JobBoard;
 use crate::state::{EntityInfo, Monster, MoveSlot, TEAM_SLOTS};
 
 /// Maximum recruited Pokemon slots in the roster (`ROSTER_RECORDS` in Blue).
@@ -393,7 +393,10 @@ impl Progression {
     }
 
     /// Claims rewards from all completed Pelipper / mailbox missions into `bag` and `self`.
-    pub fn claim_mission_rewards(&mut self, bag: &mut Bag) -> Vec<crate::missions::MissionReward> {
+    pub fn claim_mission_rewards(
+        &mut self,
+        bag: &mut Bag,
+    ) -> Vec<crate::campaign_missions::MissionReward> {
         let mut board = std::mem::take(&mut self.missions);
         let rewards = board.claim_rewards(bag, self);
         self.missions = board;

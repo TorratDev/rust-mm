@@ -25,7 +25,8 @@
 //! Version 1: the snapshot alone. Version 2: the snapshot and [`Resume`] (spawn state, sport
 //! timers, AI records, species sleep chances). Version 3: the items ([`Resume`] holds the team
 //! bag and money, the item tables, the held items and the floor item slots). Version 4: the shop
-//! state in [`DungeonResume`].
+//! state in [`DungeonResume`]. Version 5: story flags, script variables, rescue rank, job store
+//! and floor mission targets in [`Resume`].
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +35,7 @@ pub mod ds;
 use rescue_sim::state::{GameState, Resume, Snapshot, StateError};
 
 pub const MAGIC: [u8; 4] = *b"RSAV";
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const HEADER_LEN: usize = 16;
 /// Largest payload the reader accepts.
 pub const MAX_PAYLOAD: usize = 64 << 20;
@@ -526,10 +527,45 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_file_is_refused() {
+    fn older_versions_are_refused() {
         let mut file = write(&snap(1, 2, 3));
-        file[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(read(&file), Err(SaveError::UnsupportedVersion(1)));
+        for v in [1u32, 2, 3, 4] {
+            file[4..8].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(read(&file), Err(SaveError::UnsupportedVersion(v)));
+        }
+    }
+
+    #[test]
+    fn story_flags_and_jobs_round_trip() {
+        use rescue_sim::missions::{JobRecord, MailType, MissionType};
+        use rescue_sim::script::vars::VAR_SCENARIO_MAIN;
+        use rescue_sim::story::StoryState;
+
+        let mut story = StoryState::new_game();
+        story.vars.set_scenario(VAR_SCENARIO_MAIN, 3, 2);
+        story.rescue_rank_points = 120;
+        story.jobs.accepted[0] = JobRecord {
+            mail_type: MailType::Taken,
+            mission_type: MissionType::RescueClient,
+            story_index: 0,
+            dungeon_id: 1,
+            floor: 3,
+            seed: 0xABCD,
+            client_species: 25,
+            target_species: 25,
+            target_item: 0,
+            reward_kind: 1,
+            reward_item: 70,
+            friend_area_reward: 0,
+        };
+        let mut g = busy_run(11).with_story(story);
+        g.spawn_taken_mission_targets(1, 3);
+        let reloaded = load(&write_run(&g)).unwrap();
+        assert_eq!(reloaded.story(), g.story());
+        assert_eq!(
+            reloaded.dungeon().unwrap().mission_targets(),
+            g.dungeon().unwrap().mission_targets()
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod ground;
 pub mod portrait;
 pub mod px;
 pub mod read;
+pub mod script;
 pub mod sir0;
 pub mod sprite;
 pub mod text;

@@ -106,10 +106,14 @@ pub enum Scene {
     Dungeon,
     /// Campaign personality quiz before entering Ground mode (`#695`).
     Quiz,
-    /// Ground mode town / rescue base / facilities (`#695`).
-    Ground,
     /// Main story ending credits (`#695`).
     Credits,
+    /// Story / event cutscene driven by [`crate::ground::GroundScene`] (#529).
+    Cutscene,
+    /// Free-movement ground mode (town / Team Base) (#530, `#695`).
+    Ground,
+    /// Pelipper Post Office job board / accepted jobs UI (#532).
+    JobBoard,
 }
 
 impl Scene {

@@ -10,11 +10,11 @@
 use rescue_platform::{ButtonState, DsButton};
 use rescue_render::SCREEN_WIDTH;
 use rescue_render::bg::Frame;
+use rescue_sim::campaign_missions::{JobBoard, JobRecord, MailType};
+use rescue_sim::campaign_script::{ScriptOp, ScriptVm, ScriptWait};
 use rescue_sim::items::{BAG_SLOTS, Bag, Item};
-use rescue_sim::missions::{JobBoard, JobRecord, MailType};
 use rescue_sim::progression::{FRIEND_AREA_COUNT, Progression, RosterMember};
 use rescue_sim::rng::GlobalRng;
-use rescue_sim::script::{ScriptOp, ScriptVm, ScriptWait};
 use rescue_sim::state::MoveSlot;
 
 use crate::text::GameText;

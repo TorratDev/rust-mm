@@ -212,8 +212,10 @@ fn top(
         | Scene::ConfirmDelete { .. }
         | Scene::Unavailable { .. }
         | Scene::Quiz
-        | Scene::Ground
         | Scene::Credits
+        | Scene::Cutscene
+        | Scene::Ground
+        | Scene::JobBoard
         | Scene::Dungeon => p.fill_rect(48, 80, 160, 32, ROW)?,
     }
     Ok(())

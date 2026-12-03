@@ -15,9 +15,11 @@ mod campaign;
 mod combat;
 mod draw;
 mod dungeon;
+mod ground;
 mod input;
 mod item_menu;
 mod items;
+mod job_board;
 mod menus;
 mod save;
 mod scene;
@@ -228,7 +230,7 @@ impl Game for App {
     }
 
     fn draw(&mut self, screen: Screen, p: &mut Painter<'_>) -> Result<(), PlatformError> {
-        let title = self.title_frame(screen);
+        let title = self.scene_frame(screen);
         let campaign_frame = self.campaign_frame(screen);
         let (menu_lines, menu_cursor) = self.menu_display();
         let view = draw::View {

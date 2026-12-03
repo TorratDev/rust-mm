@@ -27,10 +27,12 @@ use crate::items::{
     BAG_SLOTS, Bag, FLOOR_ITEM_SLOTS, FloorItem, Item, ItemState, ItemTables, ItemsSnapshot,
     SwapSource, spawn_floor_items_for_floor,
 };
+use crate::missions::{JobRecord, MissionType};
 use crate::progression::Progression;
 use crate::rng::{DungeonPreseed, DungeonRng, GlobalRng};
 use crate::shop::{ShopSnapshot, ShopState};
 use crate::status::{self, Status};
+use crate::story::StoryState;
 use crate::targeting::Slot;
 use crate::throw::{ThrowParams, ThrowResult, ThrowSource};
 use crate::traps::{Trap, TrapState, TrapTables, place_traps_for_floor};
@@ -474,6 +476,15 @@ pub struct Monster {
     pub info: EntityInfo,
 }
 
+/// A mission target placed on the current dungeon floor (`ov_0001::0219D980`, `02179E2C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionFloorTarget {
+    pub species: u16,
+    pub pos: (i16, i16),
+    pub mission_type: MissionType,
+    pub target_item: u8,
+}
+
 /// The dungeon state of one floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dungeon {
@@ -537,6 +548,8 @@ pub struct Dungeon {
     pub(crate) traps: TrapState,
     /// Optional ROM species catalog for real wild stats, learnsets, and movement speeds.
     pub(crate) species_catalog: Vec<WildSpeciesSpec>,
+    /// Active mission targets spawned on this floor.
+    pub(crate) mission_targets: Vec<MissionFloorTarget>,
 }
 
 impl Dungeon {
@@ -637,6 +650,12 @@ impl Dungeon {
     #[must_use]
     pub const fn darkness(&self) -> u8 {
         self.darkness
+    }
+
+    /// Active mission targets spawned on this floor.
+    #[must_use]
+    pub fn mission_targets(&self) -> &[MissionFloorTarget] {
+        &self.mission_targets
     }
 }
 
@@ -1039,6 +1058,8 @@ pub struct GameState {
     fixed_table: Vec<u8>,
     /// Out-of-dungeon progression state (roster, friend areas, storage, savings, story vars).
     progression: Progression,
+    /// Persistent story variables, flags, rescue rank, and job store.
+    story: StoryState,
 }
 
 impl GameState {
@@ -1047,7 +1068,7 @@ impl GameState {
     /// sim choice, not the game's seeding (the game seeds the global generator from the
     /// console's six bytes and the preseed from the run). No dungeon is loaded.
     #[must_use]
-    pub const fn new(seed: u32) -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             global: GlobalRng::from_state(seed),
             run_seed: seed,
@@ -1076,6 +1097,7 @@ impl GameState {
             fixed_map: Vec::new(),
             fixed_table: Vec::new(),
             progression: Progression::empty(),
+            story: StoryState::default(),
         }
     }
 
@@ -1107,6 +1129,102 @@ impl GameState {
     #[must_use]
     pub fn bag(&self) -> &Bag {
         self.dungeon.as_ref().map_or(&self.bag, |d| &d.items.bag)
+    }
+
+    /// Mutable access to the team bag and money.
+    pub fn bag_mut(&mut self) -> &mut Bag {
+        self.dungeon
+            .as_mut()
+            .map_or(&mut self.bag, |d| &mut d.items.bag)
+    }
+
+    /// Persistent story variables, flags, rank, and job store.
+    #[must_use]
+    pub fn story(&self) -> &StoryState {
+        &self.story
+    }
+
+    /// Mutable access to the persistent story state.
+    pub fn story_mut(&mut self) -> &mut StoryState {
+        &mut self.story
+    }
+
+    /// Mutable access to the global RNG (`sPRNGState`).
+    pub fn global_rng_mut(&mut self) -> &mut GlobalRng {
+        &mut self.global
+    }
+
+    /// Attaches a [`StoryState`] to the run.
+    #[must_use]
+    pub fn with_story(mut self, story: StoryState) -> Self {
+        self.story = story;
+        self
+    }
+
+    /// Spawns level-1 mission target monsters for any `Taken` jobs matching `(dungeon_id, floor_num)`
+    /// (`ov_0001::0219D980`, `ov_0001::02179E2C`).
+    pub fn spawn_taken_mission_targets(&mut self, dungeon_id: u8, floor_num: u8) {
+        let jobs = self.story.jobs.taken_jobs_for_floor(dungeon_id, floor_num);
+        let Some(dungeon) = self.dungeon.as_mut() else {
+            return;
+        };
+        for job in jobs {
+            if matches!(job.mission_type, MissionType::FindItem) {
+                continue;
+            }
+            if dungeon
+                .mission_targets
+                .iter()
+                .any(|t| t.species == job.target_species)
+            {
+                continue;
+            }
+            if let Some(pos) = pick_mission_spawn_tile(dungeon) {
+                spawn_target_monster(dungeon, &job, pos);
+            }
+        }
+    }
+
+    /// Completes an adjacent mission target on `(dungeon_id, floor_num)` (`0219D5B4` / `0219D8E8`).
+    /// For `DeliverItem` jobs, requires and removes `target_item` from the bag.
+    pub fn rescue_adjacent_target(&mut self, dungeon_id: u8, floor_num: u8) -> bool {
+        let Some(dungeon) = self.dungeon.as_mut() else {
+            return false;
+        };
+        let Some(leader_pos) = dungeon.team.first().map(|l| l.pos) else {
+            return false;
+        };
+        let Some(idx) = dungeon.mission_targets.iter().position(|t| {
+            (t.pos.0 - leader_pos.0).abs() <= 1 && (t.pos.1 - leader_pos.1).abs() <= 1
+        }) else {
+            return false;
+        };
+        let target = dungeon.mission_targets[idx];
+        if matches!(target.mission_type, MissionType::DeliverItem) {
+            let Some(slot) = dungeon
+                .items
+                .bag
+                .slots
+                .iter()
+                .position(|s| s.exists() && s.id == target.target_item)
+            else {
+                return false;
+            };
+            dungeon.items.bag.slots[slot] = Item::default();
+            dungeon.items.bag.compact();
+        }
+        dungeon.mission_targets.remove(idx);
+        if let Some(w_idx) = dungeon
+            .wild
+            .iter()
+            .position(|w| w.pos == target.pos && w.info.species == target.species)
+        {
+            dungeon.wild.remove(w_idx);
+        }
+        self.story
+            .jobs
+            .mark_target_completed(dungeon_id, floor_num, target.species)
+            > 0
     }
 
     /// Drops bag slot `slot` of the leader on its tile (action 8, `02173CCC`). It takes the
@@ -1396,6 +1514,7 @@ impl GameState {
                 tables: self.trap_tables.clone(),
             },
             species_catalog: self.species_catalog.clone(),
+            mission_targets: Vec::new(),
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
             dungeon.seed_wild_ai(true);
@@ -1734,6 +1853,7 @@ impl GameState {
                 tables: self.trap_tables.clone(),
             },
             species_catalog: self.species_catalog.clone(),
+            mission_targets: Vec::new(),
         });
         if let Some(dungeon) = self.dungeon.as_mut() {
             dungeon.spawn_floor_shopkeeper(1);
@@ -1797,6 +1917,7 @@ impl GameState {
                 floor_items: d.items.floor.clone(),
                 num_items: d.items.num_items,
                 traps: d.traps.list.clone(),
+                mission_targets: d.mission_targets.clone(),
                 shop: ShopSnapshot::capture(d),
                 shop_centre: d.floor.shop_centre,
             }),
@@ -1818,6 +1939,7 @@ impl GameState {
             fixed_map: self.fixed_map.clone(),
             fixed_table: self.fixed_table.clone(),
             progression: self.progression.clone(),
+            story: self.story.clone(),
         }
     }
 
@@ -1853,6 +1975,7 @@ impl GameState {
         bag.money = bag.money.clamp(0, crate::items::MONEY_CAP);
         state.item_tables = resume.items.tables.clone();
         state.trap_tables = resume.items.traps.clone();
+        state.story = resume.story.clone();
         match state.dungeon.as_mut() {
             Some(d) => {
                 d.items.bag = bag;
@@ -1901,6 +2024,7 @@ impl GameState {
                         .is_some()
                 })
                 .collect();
+            d.mission_targets = r.mission_targets.clone();
             r.shop.apply_to(d);
             d.floor.shop_centre = r.shop_centre;
         }
@@ -1963,6 +2087,7 @@ impl GameState {
                     // As the items: `restore_with` brings the traps back.
                     traps: TrapState::default(),
                     species_catalog: Vec::new(),
+                    mission_targets: Vec::new(),
                 };
                 // shortcut: plain `restore` has no AI records, so every restored wild monster gets
                 // the floor-generation record without the draws (see `seed_wild_ai`; the game's
@@ -1996,6 +2121,7 @@ impl GameState {
             fixed_map: Vec::new(),
             fixed_table: Vec::new(),
             progression: Progression::empty(),
+            story: StoryState::default(),
         })
     }
 }
@@ -2026,6 +2152,9 @@ pub struct Resume {
     /// Out-of-dungeon progression state.
     #[serde(default)]
     pub progression: Progression,
+    /// Persistent story state, script variables, rescue rank and job store.
+    #[serde(default)]
+    pub story: StoryState,
 }
 
 /// The run-wide item state of [`Resume`].
@@ -2062,6 +2191,9 @@ pub struct DungeonResume {
     /// The floor's traps.
     #[serde(default)]
     pub traps: Vec<Trap>,
+    /// Active mission targets spawned on this floor.
+    #[serde(default)]
+    pub mission_targets: Vec<MissionFloorTarget>,
     /// The shop state and totals.
     #[serde(default)]
     pub shop: ShopSnapshot,
@@ -2196,6 +2328,79 @@ pub struct Snapshot {
     /// The run's floor records (see [`GameState::with_floors`]). Absent in older snapshots: none.
     #[serde(default)]
     pub floors: Vec<FloorRecord>,
+}
+
+fn pick_mission_spawn_tile(dungeon: &mut Dungeon) -> Option<(i16, i16)> {
+    let start_x = dungeon.rng.int(WIDTH as i32) as usize;
+    let start_y = dungeon.rng.int(HEIGHT as i32) as usize;
+    for dy in 0..HEIGHT {
+        for dx in 0..WIDTH {
+            let x = ((start_x + dx) % WIDTH) as i16;
+            let y = ((start_y + dy) % HEIGHT) as i16;
+            let Some(tile) = dungeon.floor.tile(i32::from(x), i32::from(y)) else {
+                continue;
+            };
+            if (tile.terrain & 3) != 1 || (tile.terrain & 0x10) != 0 {
+                continue;
+            }
+            if dungeon.floor.stairs == Some((x, y)) {
+                continue;
+            }
+            if dungeon.team.iter().any(|m| m.pos == (x, y))
+                || dungeon.wild.iter().any(|m| m.pos == (x, y))
+            {
+                continue;
+            }
+            return Some((x, y));
+        }
+    }
+    None
+}
+
+fn spawn_target_monster(dungeon: &mut Dungeon, job: &JobRecord, pos: (i16, i16)) {
+    let target = Monster {
+        pos,
+        visible: true,
+        info: EntityInfo {
+            species: job.target_species,
+            apparent_species: job.target_species,
+            not_team_member: true,
+            is_team_leader: false,
+            level: 1,
+            iq: 0,
+            hp: 20,
+            max_hp: 20,
+            attack: [5, 5],
+            defence: [5, 5],
+            offensive_stages: [10, 10],
+            defensive_stages: [10, 10],
+            accuracy_stage: 10,
+            evasion_stage: 10,
+            types: [0, 0],
+            abilities: [0, 0],
+            moves: [MoveSlot::default(); 4],
+            speed_up: [0; 5],
+            speed_down: [0; 5],
+            direction: 0,
+            belly: 100_000,
+            belly_empty: false,
+            regen_acc: 0,
+            regen_speed: 0,
+            exp: 0,
+            exp_gained: 0,
+            status: Status::default(),
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
+        },
+    };
+    dungeon.wild.push(target);
+    dungeon.mission_targets.push(MissionFloorTarget {
+        species: job.target_species,
+        pos,
+        mission_type: job.mission_type,
+        target_item: job.target_item,
+    });
 }
 
 #[cfg(test)]
