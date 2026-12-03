@@ -21,6 +21,7 @@ rescue-nds = { path = "../crates/nds" }
 rescue-formats = { path = "../crates/formats" }
 rescue-data = { path = "../crates/data" }
 rescue-save = { path = "../crates/save" }
+rescue-sim = { path = "../crates/sim" }
 
 # Own workspace, so cargo does not treat it as part of the root one.
 [workspace]
@@ -106,6 +107,13 @@ bench = false
 [[bin]]
 name = "save_ds"
 path = "fuzz_targets/save_ds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sim_commands"
+path = "fuzz_targets/sim_commands.rs"
 test = false
 doc = false
 bench = false

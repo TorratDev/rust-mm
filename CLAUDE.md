@@ -25,3 +25,7 @@ labels and assignee are set, not only mentioned in the body.
 Open PRs with `scripts/gh-pr.sh --closes <n>` (solves the issue) or `--refs <n>` (part of it),
 never bare `gh pr create`: it puts the `Closes`/`Refs` line first, assigns `@me`, and rejects
 a Refs body that would close the issue.
+
+## Discrepancy fixes
+
+Never fix a golden-trace or behavior discrepancy by tuning numbers; every fix must cite Blue evidence (`ghidra-cli` / `~/rescue-re/export` or `rescue-emu-probe`), and update the matching `docs/re/` note (and `docs/blue-vs-red.md` when it differs from Red). See [`docs/re/workflow.md`](docs/re/workflow.md#discrepancy-investigation).

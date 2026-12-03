@@ -19,6 +19,9 @@ rescue-save.workspace = true
 
 [dev-dependencies]
 rescue-asset-viewer = { path = "../apps/asset-viewer" }
+rescue-trace-harness = { path = "../apps/trace-harness" }
+rescue-trace = { path = "../crates/trace" }
+serde_json.workspace = true
 proptest.workspace = true
 insta.workspace = true
 rescue-nds = { workspace = true, features = ["test-support"] }

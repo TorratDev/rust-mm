@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"movement","subsystem":"movement","turnInputs":"verification/v7-trace/movement_inputs.txt","expected":"Leader walks Down, Right, Up, Left in Tiny Woods F1 without diverging from Blue."}

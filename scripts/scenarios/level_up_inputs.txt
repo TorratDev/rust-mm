@@ -1,0 +1,26 @@
+# Level-up turn inputs (#79): repeated regular attacks (A) from a Tiny Woods F1
+# save state with an adjacent wild enemy until EXP crosses a level threshold.
+0 A
+4 -
+30 A
+34 -
+60 A
+64 -
+90 A
+94 -
+120 A
+124 -
+150 A
+154 -
+180 A
+184 -
+210 A
+214 -
+240 A
+244 -
+270 A
+274 -
+300 A
+304 -
+330 A
+334 -

@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"status_effects","subsystem":"status","turnInputs":"scripts/scenarios/status_effects_inputs.txt","expected":"Status durations and per-turn ticks advance identically to Blue."}
