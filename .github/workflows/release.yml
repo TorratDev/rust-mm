@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  RUST_TOOLCHAIN: "1.97.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build & package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            appimage: "--appimage"
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            appimage: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install SDL3 build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libjack-dev libsndio-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
+            libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libegl-dev libgl-dev \
+            libgles-dev libdbus-1-dev libudev-dev libwayland-dev libdecor-0-dev
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Scanner self-test
+        run: python scripts/scan_release.py --self-test
+
+      - name: Reproducible release build
+        shell: bash
+        run: bash scripts/release-build.sh "${{ matrix.target }}"
+
+      - name: Smoke-run release binary (headless)
+        shell: bash
+        env:
+          SDL_VIDEO_DRIVER: offscreen
+          SDL_AUDIO_DRIVER: dummy
+          RESCUE_ROM: ""
+        run: |
+          bin="target/${{ matrix.target }}/release/rescue"
+          [ -f "${bin}.exe" ] && bin="${bin}.exe"
+          "$bin" --frames 120
+
+      - name: Package release
+        shell: bash
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])")
+          python scripts/package_release.py \
+            --target "${{ matrix.target }}" \
+            --version "$version" \
+            --out dist \
+            ${{ matrix.appimage }}
+
+      - name: Scan packaged artifacts
+        run: python scripts/scan_release.py dist/* --cargo-metadata
+
+      - name: Inspect binary runtime dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/rescue"
+          {
+            echo "### ${{ matrix.target }} dependencies"
+            echo '```'
+            ldd "$bin" || true
+            echo '```'
+            echo "Highest GLIBC symbol:"
+            echo '```'
+            nm -D -u "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -n 5 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Inspect binary runtime dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          echo ### ${{ matrix.target }} dependencies >> "%GITHUB_STEP_SUMMARY%"
+          echo ``` >> "%GITHUB_STEP_SUMMARY%"
+          dumpbin /dependents "target\${{ matrix.target }}\release\rescue.exe" >> "%GITHUB_STEP_SUMMARY%"
+          echo ``` >> "%GITHUB_STEP_SUMMARY%"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rescue-${{ matrix.target }}
+          if-no-files-found: error
+          path: dist/*
+
+  clean-linux:
+    name: Clean-container smoke (${{ matrix.image }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - fedora:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rescue-x86_64-unknown-linux-gnu
+          path: dist
+
+      - name: Run headless tarball in clean ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" sh -c '
+            set -e
+            mkdir -p /tmp/run
+            tar -xzf /dist/rescue-*.tar.gz -C /tmp/run
+            SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy RESCUE_ROM="" /tmp/run/rescue-*/rescue --frames 120
+          '
+          echo "Clean container \`${{ matrix.image }}\`: PASS" >> "$GITHUB_STEP_SUMMARY"
+
+  reproducibility:
+    name: Reproducibility check (Linux)
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src-a
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src-b
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install SDL3 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libjack-dev libsndio-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
+            libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libegl-dev libgl-dev \
+            libgles-dev libdbus-1-dev libudev-dev libwayland-dev libdecor-0-dev
+
+      - name: Build twice from separate directories and compare SHA-256
+        shell: bash
+        run: |
+          (cd src-a && bash scripts/release-build.sh x86_64-unknown-linux-gnu)
+          (cd src-b && bash scripts/release-build.sh x86_64-unknown-linux-gnu)
+          sha_a=$(sha256sum src-a/target/x86_64-unknown-linux-gnu/release/rescue | awk '{print $1}')
+          sha_b=$(sha256sum src-b/target/x86_64-unknown-linux-gnu/release/rescue | awk '{print $1}')
+          echo "### Reproducibility (x86_64-unknown-linux-gnu)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- build A: \`$sha_a\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- build B: \`$sha_b\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$sha_a" = "$sha_b" ]; then
+            echo "- status: IDENTICAL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- status: DIFFERED" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, clean-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check for LICENSE file
+        id: lic
+        shell: bash
+        run: |
+          if compgen -G "LICENSE*" > /dev/null; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No LICENSE in the repository: release not published (artifacts only)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Download all release artifacts
+        if: steps.lic.outputs.present == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        if: steps.lic.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/*/* --generate-notes

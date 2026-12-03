@@ -441,7 +441,7 @@ pub fn read(bytes: &[u8]) -> Result<DsSave, DsSaveError> {
     let (roster, roster_slot_indices, team, team_indices, leader_index) = read_pokemon_section(
         sections
             .get(SECTION_POKEMON_OFFSET..SECTION_POKEMON_OFFSET + SECTION_POKEMON_LEN)
-            .ok_or(DsSaveError::TruncatedSection("recruited_pokemon"))?,
+            .ok_or(DsSaveError::TruncatedSection("recruited_members"))?,
     )?;
     let poke2 = read_poke2_section(
         sections
@@ -745,7 +745,7 @@ impl<'a> BitReader<'a> {
 }
 
 fn read_poke1(r: &mut BitReader<'_>, active: Option<bool>) -> Result<DsPokemon, DsSaveError> {
-    const SEC: &str = "recruited_pokemon";
+    const SEC: &str = "recruited_members";
     let level = r.read_u8(7, SEC)?;
     let species = r.read_u16(9, SEC)?;
     let dungeon_x = r.read_u8(7, SEC)?;
@@ -800,7 +800,7 @@ type PokemonSection = (
 );
 
 fn read_pokemon_section(data: &[u8]) -> Result<PokemonSection, DsSaveError> {
-    const SEC: &str = "recruited_pokemon";
+    const SEC: &str = "recruited_members";
     let mut r = BitReader::new(data);
     let mut roster = Vec::new();
     let mut roster_slot_indices = Vec::new();

@@ -150,7 +150,7 @@ impl GroundScene {
 
         // Loader(0): opening cutscene (fade in, portrait, narration, partner move, choice, dungeon entry).
         let mut s0_str = BTreeMap::new();
-        s0_str.insert(2, "You awaken in a strange world of Pokemon...".to_string());
+        s0_str.insert(2, "You awaken in a strange world...".to_string());
         s0_str.insert(
             4,
             "Hey! Are you alright? Let's form a rescue team!".to_string(),
@@ -461,13 +461,7 @@ impl GroundScene {
         let map_id = self.story.vars.get(VAR_GROUND_MAP, &[0; 4], &self.computed);
         let (stage, sub) = self.story.vars.get_pair(VAR_SCENARIO_MAIN);
         let rank = rank_name(self.story.rescue_rank());
-        draw_text(
-            &mut frame,
-            18,
-            20,
-            "POKEMON RESCUE TEAM",
-            [250, 216, 96, 255],
-        );
+        draw_text(&mut frame, 18, 20, "RESCUE TEAM", [250, 216, 96, 255]);
         draw_text(
             &mut frame,
             18,
