@@ -95,7 +95,7 @@ pub mod id {
     /// Damage trap (Red's chestnut) [red-hypothesis].
     pub const DAMAGE: u8 = 0x10;
     pub const WONDER: u8 = 0x11;
-    pub const POKEMON: u8 = 0x12;
+    pub const MONSTER: u8 = 0x12;
     /// Spike trap [red-hypothesis].
     pub const SPIKE: u8 = 0x13;
     pub const PITFALL_TRIGGERED: u8 = 0x1B;
@@ -316,7 +316,7 @@ impl Dungeon {
             id::PP => self.pp_trap(slot),
             id::DAMAGE => self.trap_damage(slot, self.traps.tables.damage),
             id::WONDER => self.wonder_trap(slot),
-            id::POKEMON => self.pokemon_trap(index),
+            id::MONSTER => self.monster_trap(index),
             id::SPIKE => self.trap_damage(slot, self.traps.tables.spike_damage),
             _ => {}
         }
@@ -536,7 +536,7 @@ impl Dungeon {
     }
 
     /// `0219706C`: converts non-shop floor items in the room (or radius 2) to wild monsters.
-    fn pokemon_trap(&mut self, index: usize) {
+    fn monster_trap(&mut self, index: usize) {
         let center = self.traps.list[index].pos;
         let room = self
             .floor
@@ -1216,7 +1216,7 @@ mod tests {
         let mut g = setup();
         d(&mut g).wild.clear();
         d(&mut g).items.spawn_on((6, 5), Item::new(0x37, 1), false);
-        lay(&mut g, id::POKEMON, (5, 5), by::WILD, true);
+        lay(&mut g, id::MONSTER, (5, 5), by::WILD, true);
         d(&mut g).step_on_trap(Slot::Team(0));
         assert_eq!(d(&mut g).wild.len(), 1);
         assert_eq!(d(&mut g).wild[0].pos, (6, 5));
