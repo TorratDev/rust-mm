@@ -53,3 +53,12 @@ Several runs edit `docs/re/` in parallel and rebase onto `main` before publishin
 - **Edit only your topic's file.** Do not touch the other topic files or the index for a change that belongs to one topic.
 - **Shared lists** (`progression/addresses.md`, `progression/open-questions.md`) hold one entry per line. Add each new address or open question as a single new line. Never reflow, re-wrap, re-sort or reorder those lists, and do not split an entry over several lines.
 - These lists use git's `merge=union` driver (`.gitattributes`), so two runs that each add lines never conflict. The catch: if two runs edit the **same** line, both versions survive as two lines, with no conflict marker. To change or close an existing entry, edit that one line and check the merged file for a duplicate after rebasing.
+
+## Discrepancy investigation
+
+A **discrepancy** is the first turn where `rescue-sim` differs from a golden trace recorded in Blue.
+
+- **No guessing:** Never fix a discrepancy by tuning numbers or constants until a test passes. Every fix requires **Blue evidence**: an address and routine summary from `~/rescue-re/export` or `ghidra-cli`, or a runtime check via `rescue-emu-probe` on `dust`. `pmd-red` code alone is a hypothesis (`red-hypothesis`), never proof.
+- **File an issue:** Record the scenario, first divergent turn/row, differing field(s), expected vs. actual values, suspected routine, and evidence using [`.github/ISSUE_TEMPLATE/discrepancy.md`](../../.github/ISSUE_TEMPLATE/discrepancy.md).
+- **Link evidence in the PR:** Every PR that fixes a discrepancy must cite the Blue address/routine or probe check that justifies the change.
+- **Update the notes:** Record the resolution in the matching `docs/re/` note, and also in [`blue-vs-red.md`](../blue-vs-red.md) whenever the behavior differs from Red.

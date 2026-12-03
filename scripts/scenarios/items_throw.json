@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"items_throw","subsystem":"items","turnInputs":"verification/v7-trace/items_throw_inputs.txt","expected":"Throwing an item resolves hit/miss, damage, or floor landing identically to Blue."}

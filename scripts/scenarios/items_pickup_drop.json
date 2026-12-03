@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"items_pickup_drop","subsystem":"items","turnInputs":"verification/v7-trace/items_pickup_drop_inputs.txt","expected":"Picking up and dropping items updates bag slots and floor slots identically to Blue."}

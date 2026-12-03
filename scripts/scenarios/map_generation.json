@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"map_generation","subsystem":"floor_gen","turnInputs":"verification/v7-trace/movement_inputs.txt","expected":"Initial floor tilesSha256 and dungeonRng/dungeonPreseed match Blue for the seeded floor."}

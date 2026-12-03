@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"items_berry","subsystem":"items","turnInputs":"verification/v7-trace/items_berry_inputs.txt","expected":"Using a berry restores HP/belly and removes the item from bag identically to Blue."}

@@ -3355,6 +3355,9 @@ dependencies = [
  "rescue-nds",
  "rescue-save",
  "rescue-sim",
+ "rescue-trace",
+ "rescue-trace-harness",
+ "serde_json",
 ]
 
 [[package]]

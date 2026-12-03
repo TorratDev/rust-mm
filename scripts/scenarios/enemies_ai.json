@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"enemies_ai","subsystem":"ai","turnInputs":"verification/v7-trace/turn_inputs.txt","expected":"Wild monster spawning, movement, and AI move selection match Blue per turn."}

@@ -1,0 +1,1 @@
+{"dungeonId":11,"floorId":0,"name":"recruitment","subsystem":"recruitment","turnInputs":"verification/v7-trace/natural_recruit_join_inputs.txt","expected":"Defeating a recruitable wild monster rolls recruitment and joins the team identically to Blue."}

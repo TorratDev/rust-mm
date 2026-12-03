@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"level_up","subsystem":"progression","turnInputs":"scripts/scenarios/level_up_inputs.txt","expected":"Defeating wild enemies grants EXP and triggers level-up stat gains identically to Blue."}

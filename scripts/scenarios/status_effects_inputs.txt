@@ -1,0 +1,26 @@
+# Status-effects turn inputs (#79): repeated Wait/A passes so status timers tick down
+# and expire across turns from the floor-1 save state.
+0 A+B
+4 -
+30 A+B
+34 -
+60 A+B
+64 -
+90 A+B
+94 -
+120 A+B
+124 -
+150 A+B
+154 -
+180 A+B
+184 -
+210 A+B
+214 -
+240 A+B
+244 -
+270 A+B
+274 -
+300 A+B
+304 -
+330 A+B
+334 -

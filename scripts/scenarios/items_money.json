@@ -1,0 +1,1 @@
+{"dungeonId":0,"floorId":0,"name":"items_money","subsystem":"items","turnInputs":"verification/v7-trace/items_money_inputs.txt","expected":"Picking up Poke updates team money and clears floor slot identically to Blue."}
