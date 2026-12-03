@@ -136,7 +136,7 @@ pub const CAMPAIGN_CHAPTERS: &[ChapterSpec] = &[
 pub enum GroundMap {
     TeamBase,
     BaseOutside,
-    PokemonSquare,
+    TownSquare,
     PelipperPostOffice,
     MakuhitaDojo,
     LuminousCave,
@@ -149,7 +149,7 @@ impl GroundMap {
         match self {
             GroundMap::TeamBase => 13,
             GroundMap::BaseOutside => 9,
-            GroundMap::PokemonSquare => 1,
+            GroundMap::TownSquare => 1,
             GroundMap::PelipperPostOffice => 2,
             GroundMap::MakuhitaDojo => 14,
             GroundMap::LuminousCave => 15,
@@ -162,7 +162,7 @@ impl GroundMap {
         match self {
             GroundMap::TeamBase => "Rescue Team Base",
             GroundMap::BaseOutside => "Base Exterior",
-            GroundMap::PokemonSquare => "Town Square",
+            GroundMap::TownSquare => "Town Square",
             GroundMap::PelipperPostOffice => "Pelipper Post Office",
             GroundMap::MakuhitaDojo => "Makuhita Dojo",
             GroundMap::LuminousCave => "Luminous Cave",
@@ -246,7 +246,7 @@ impl GroundWorld {
                     action: NpcAction::AdventureExit,
                 },
             ],
-            GroundMap::PokemonSquare => vec![
+            GroundMap::TownSquare => vec![
                 GroundNpc {
                     x: 56,
                     y: 72,
@@ -332,12 +332,12 @@ impl GroundWorld {
                     y1: 120,
                     x2: 240,
                     y2: 152,
-                    target_map: GroundMap::PokemonSquare,
+                    target_map: GroundMap::TownSquare,
                     spawn_x: 36,
                     spawn_y: 100,
                 },
             ],
-            GroundMap::PokemonSquare => vec![
+            GroundMap::TownSquare => vec![
                 GroundExit {
                     x1: 8,
                     y1: 84,
@@ -380,7 +380,7 @@ impl GroundWorld {
                 y1: 84,
                 x2: 28,
                 y2: 120,
-                target_map: GroundMap::PokemonSquare,
+                target_map: GroundMap::TownSquare,
                 spawn_x: 200,
                 spawn_y: 100,
             }],
@@ -389,7 +389,7 @@ impl GroundWorld {
                 y1: 156,
                 x2: 148,
                 y2: 176,
-                target_map: GroundMap::PokemonSquare,
+                target_map: GroundMap::TownSquare,
                 spawn_x: 128,
                 spawn_y: 140,
             }],
@@ -398,7 +398,7 @@ impl GroundWorld {
                 y1: 156,
                 x2: 148,
                 y2: 176,
-                target_map: GroundMap::PokemonSquare,
+                target_map: GroundMap::TownSquare,
                 spawn_x: 128,
                 spawn_y: 52,
             }],
@@ -407,7 +407,7 @@ impl GroundWorld {
                 y1: 156,
                 x2: 148,
                 y2: 176,
-                target_map: GroundMap::PokemonSquare,
+                target_map: GroundMap::TownSquare,
                 spawn_x: 128,
                 spawn_y: 136,
             }],
@@ -1222,7 +1222,7 @@ mod tests {
         );
         assert!(camp.script.is_none());
 
-        // 2. Ground Mode exit transitions: TeamBase -> BaseOutside -> PokemonSquare.
+        // 2. Ground Mode exit transitions: TeamBase -> BaseOutside -> TownSquare.
         assert_eq!(camp.ground.map, GroundMap::TeamBase);
         camp.ground.player_x = 128;
         camp.ground.player_y = 160;
@@ -1231,7 +1231,7 @@ mod tests {
         camp.ground.player_x = 224;
         camp.ground.player_y = 136;
         camp.tick(ButtonState::default(), ButtonState::default());
-        assert_eq!(camp.ground.map, GroundMap::PokemonSquare);
+        assert_eq!(camp.ground.map, GroundMap::TownSquare);
 
         // 3. Test Town Facilities: Bank deposit & withdraw.
         camp.facility = Some(FacilityMenu {

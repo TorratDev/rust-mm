@@ -101,8 +101,9 @@ def scan_tree(root: Path, hashes: set[int], windows: set[bytes], label: str) -> 
         pat = FORBIDDEN_BIN_RE if is_binary else FORBIDDEN_BYTES_RE
         m = pat.search(data)
         if m:
+            ctx = data[max(0, m.start() - 16) : m.end() + 24]
             errors.append(
-                f"[{label}] forbidden string {m.group(0)!r} in {rel_str} at offset {m.start()}"
+                f"[{label}] forbidden string {m.group(0)!r} in {rel_str} at offset {m.start()} ({ctx!r})"
             )
         hit = scan_rom_bytes(data, hashes, windows)
         if hit is not None:
@@ -159,8 +160,9 @@ def scan_file(path: Path, hashes: set[int], windows: set[bytes], label: str) -> 
     pat = FORBIDDEN_BIN_RE if is_binary else FORBIDDEN_BYTES_RE
     m = pat.search(data)
     if m:
+        ctx = data[max(0, m.start() - 16) : m.end() + 24]
         errors.append(
-            f"[{label}] forbidden string {m.group(0)!r} in {path.name} at offset {m.start()}"
+            f"[{label}] forbidden string {m.group(0)!r} in {path.name} at offset {m.start()} ({ctx!r})"
         )
     hit = scan_rom_bytes(data, hashes, windows)
     if hit is not None:

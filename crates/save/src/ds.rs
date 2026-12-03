@@ -134,7 +134,7 @@ impl fmt::Display for DsSaveError {
 
 impl std::error::Error for DsSaveError {}
 
-/// One 20-bit move entry inside a [`DsPokemon`] record (`020094A0`).
+/// One 20-bit move entry inside a [`DsMonster`] record (`020094A0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DsMove {
     pub flags: u8,
@@ -144,7 +144,7 @@ pub struct DsMove {
 
 /// One bit-packed Pokémon record (`WritePoke1Bits` `02003E1C` / `FUN_02003CD8`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DsPokemon {
+pub struct DsMonster {
     /// For team block entries: the 1-bit active flag; for roster entries: `level != 0`.
     pub active: bool,
     pub level: u8,
@@ -252,7 +252,7 @@ pub struct DsRescueRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DsSection4B98 {
     pub records: Vec<DsRescueRecord>,
-    pub helper_pokemon: DsPokemon,
+    pub helper_monster: DsMonster,
     pub trailing_word: u32,
     pub trailing_words: [u32; 32],
 }
@@ -314,11 +314,11 @@ pub struct DsSave {
     pub language: u32,
     pub section_results: [i32; 9],
     /// Valid recruited Pokémon records (`level != 0`, matching `FUN_02003CD8`).
-    pub roster: Vec<DsPokemon>,
+    pub roster: Vec<DsMonster>,
     /// Original `0..413` slot index parallel to [`roster`](Self::roster).
     pub roster_slot_indices: Vec<u16>,
     /// The 4 team-block records (`SaveRecruitedPokemon` second loop).
-    pub team: [DsPokemon; TEAM_BLOCK_SLOTS],
+    pub team: [DsMonster; TEAM_BLOCK_SLOTS],
     pub team_indices: [u16; 6],
     pub leader_index: u16,
     pub poke2: DsPoke2Section,
@@ -344,8 +344,8 @@ pub struct ImportReport {
     pub state: GameState,
     pub snapshot: Snapshot,
     pub resume: Resume,
-    pub roster: Vec<DsPokemon>,
-    pub active_team: Vec<DsPokemon>,
+    pub roster: Vec<DsMonster>,
+    pub active_team: Vec<DsMonster>,
     pub story_vars: [u8; SCRIPT_VARS_LEN],
     pub gaps: Vec<ImportGap>,
 }
@@ -438,7 +438,7 @@ pub fn read(bytes: &[u8]) -> Result<DsSave, DsSaveError> {
     }
 
     let sections = &block[SECTIONS_OFFSET..];
-    let (roster, roster_slot_indices, team, team_indices, leader_index) = read_pokemon_section(
+    let (roster, roster_slot_indices, team, team_indices, leader_index) = read_roster_section(
         sections
             .get(SECTION_POKEMON_OFFSET..SECTION_POKEMON_OFFSET + SECTION_POKEMON_LEN)
             .ok_or(DsSaveError::TruncatedSection("recruited_members"))?,
@@ -518,8 +518,8 @@ pub fn read(bytes: &[u8]) -> Result<DsSave, DsSaveError> {
     })
 }
 
-fn ds_pokemon_to_roster_member(
-    mon: &DsPokemon,
+fn ds_monster_to_roster_member(
+    mon: &DsMonster,
     active_slot: Option<u8>,
     is_team_leader: bool,
 ) -> RosterMember {
@@ -571,7 +571,7 @@ impl DsSave {
         let mut roster_members: Vec<RosterMember> = self
             .roster
             .iter()
-            .map(|mon| ds_pokemon_to_roster_member(mon, None, false))
+            .map(|mon| ds_monster_to_roster_member(mon, None, false))
             .collect();
 
         for (slot, team_mon) in self.team.iter().enumerate() {
@@ -588,7 +588,7 @@ impl DsSave {
                 roster_members[pos].active_slot = Some(slot as u8);
                 roster_members[pos].is_team_leader = is_leader;
             } else {
-                roster_members.push(ds_pokemon_to_roster_member(
+                roster_members.push(ds_monster_to_roster_member(
                     team_mon,
                     Some(slot as u8),
                     is_leader,
@@ -661,7 +661,7 @@ impl DsSave {
         };
         let state = GameState::restore_with(&snapshot, &resume).map_err(SaveError::Restore)?;
 
-        let active_team: Vec<DsPokemon> = self.team.iter().filter(|p| p.active).cloned().collect();
+        let active_team: Vec<DsMonster> = self.team.iter().filter(|p| p.active).cloned().collect();
         let mut gaps = Vec::new();
         if self.save_kind == 2 && self.quicksave.is_none() {
             gaps.push(ImportGap {
@@ -744,7 +744,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn read_poke1(r: &mut BitReader<'_>, active: Option<bool>) -> Result<DsPokemon, DsSaveError> {
+fn read_poke1(r: &mut BitReader<'_>, active: Option<bool>) -> Result<DsMonster, DsSaveError> {
     const SEC: &str = "recruited_members";
     let level = r.read_u8(7, SEC)?;
     let species = r.read_u16(9, SEC)?;
@@ -770,7 +770,7 @@ fn read_poke1(r: &mut BitReader<'_>, active: Option<bool>) -> Result<DsPokemon, 
     for b in &mut name {
         *b = r.read_u8(8, SEC)?;
     }
-    Ok(DsPokemon {
+    Ok(DsMonster {
         active: active.unwrap_or(level != 0),
         level,
         species,
@@ -791,15 +791,15 @@ fn read_poke1(r: &mut BitReader<'_>, active: Option<bool>) -> Result<DsPokemon, 
     })
 }
 
-type PokemonSection = (
-    Vec<DsPokemon>,
+type RosterSection = (
+    Vec<DsMonster>,
     Vec<u16>,
-    [DsPokemon; TEAM_BLOCK_SLOTS],
+    [DsMonster; TEAM_BLOCK_SLOTS],
     [u16; 6],
     u16,
 );
 
-fn read_pokemon_section(data: &[u8]) -> Result<PokemonSection, DsSaveError> {
+fn read_roster_section(data: &[u8]) -> Result<RosterSection, DsSaveError> {
     const SEC: &str = "recruited_members";
     let mut r = BitReader::new(data);
     let mut roster = Vec::new();
@@ -811,7 +811,7 @@ fn read_pokemon_section(data: &[u8]) -> Result<PokemonSection, DsSaveError> {
             roster_slot_indices.push(slot_idx as u16);
         }
     }
-    let mut team: [DsPokemon; TEAM_BLOCK_SLOTS] = Default::default();
+    let mut team: [DsMonster; TEAM_BLOCK_SLOTS] = Default::default();
     for slot in &mut team {
         let active = r.read_u8(1, SEC)? != 0;
         *slot = read_poke1(&mut r, Some(active))?;
@@ -916,7 +916,7 @@ fn read_4b98_section(data: &[u8]) -> Result<DsSection4B98, DsSaveError> {
     for _ in 0..32 {
         records.push(read_rescue_record(&mut r)?);
     }
-    let helper_pokemon = read_poke1(&mut r, None)?;
+    let helper_monster = read_poke1(&mut r, None)?;
     let trailing_word = r.read_u32(32, SEC)?;
     let mut trailing_words = [0u32; 32];
     for w in &mut trailing_words {
@@ -924,7 +924,7 @@ fn read_4b98_section(data: &[u8]) -> Result<DsSection4B98, DsSaveError> {
     }
     Ok(DsSection4B98 {
         records,
-        helper_pokemon,
+        helper_monster,
         trailing_word,
         trailing_words,
     })
@@ -1093,7 +1093,7 @@ mod tests {
         }
     }
 
-    fn write_poke1(w: &mut BitWriter, mon: &DsPokemon) {
+    fn write_poke1(w: &mut BitWriter, mon: &DsMonster) {
         w.write_u32(u32::from(mon.level), 7);
         w.write_u32(u32::from(mon.species), 9);
         w.write_u32(u32::from(mon.dungeon_x), 7);
@@ -1135,7 +1135,7 @@ mod tests {
 
         // Recruited Pokémon section.
         let mut pw = BitWriter::new(SECTION_POKEMON_LEN);
-        let mut starter = DsPokemon {
+        let mut starter = DsMonster {
             active: true,
             level: 5,
             species: 25,
@@ -1164,7 +1164,7 @@ mod tests {
             name: *b"PIKACHU\0\0\0",
         };
         write_poke1(&mut pw, &starter);
-        let empty = DsPokemon::default();
+        let empty = DsMonster::default();
         for _ in 1..ROSTER_RECORDS {
             write_poke1(&mut pw, &empty);
         }
