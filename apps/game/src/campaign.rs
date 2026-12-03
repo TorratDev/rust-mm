@@ -162,7 +162,7 @@ impl GroundMap {
         match self {
             GroundMap::TeamBase => "Rescue Team Base",
             GroundMap::BaseOutside => "Base Exterior",
-            GroundMap::PokemonSquare => "Pokemon Square",
+            GroundMap::PokemonSquare => "Town Square",
             GroundMap::PelipperPostOffice => "Pelipper Post Office",
             GroundMap::MakuhitaDojo => "Makuhita Dojo",
             GroundMap::LuminousCave => "Luminous Cave",

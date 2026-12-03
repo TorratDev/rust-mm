@@ -163,12 +163,7 @@ fn top(
         Scene::Title => {
             if let Some(t) = text {
                 let mut frame = Frame::filled([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 255]);
-                t.render_box(
-                    &mut frame,
-                    (36, 72, 184, 42),
-                    &["Pokemon Mystery Dungeon"],
-                    None,
-                );
+                t.render_box(&mut frame, (36, 72, 184, 42), &["rescue"], None);
                 return blit(&frame, p);
             }
             p.fill_rect(48, 80, 160, 32, BAR)?;
