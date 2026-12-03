@@ -7,9 +7,85 @@
 //! lists it, and the fractional turns it runs through first only run the other monsters' steps.
 //! Integer math only.
 
+use serde::{Deserialize, Serialize};
+
 use crate::combat::CombatData;
 use crate::floor;
-use crate::state::{Dungeon, EntityInfo, NO_MONSTER_HOUSE, WILD_SLOTS, wild_monster};
+use crate::items;
+use crate::state::{Dungeon, EntityInfo, NO_MONSTER_HOUSE, WILD_SLOTS, wild_monster_from_catalog};
+use crate::status;
+use crate::targeting::Slot;
+
+/// Weather ids matching Blue (`docs/re/turns.md`, "Weather").
+pub mod weather {
+    pub const CLEAR: u8 = 0;
+    pub const SUNNY: u8 = 1;
+    pub const SANDSTORM: u8 = 2;
+    pub const CLOUDY: u8 = 3;
+    pub const RAIN: u8 = 4;
+    pub const HAIL: u8 = 5;
+    pub const FOG: u8 = 6;
+    pub const SNOW: u8 = 7;
+}
+
+/// Weather damage amount and period (every 10 weather ticks).
+const WEATHER_DAMAGE: i16 = 5;
+const WEATHER_DAMAGE_PERIOD: u8 = 10;
+
+/// Per-floor weather timers and active weather (`+0xC105..+0xC116`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeatherState {
+    /// Base floor weather (`+0xC105`).
+    pub base: u8,
+    /// Resolved current weather (`+0xC106`).
+    pub current: u8,
+    /// Remaining turns per weather kind (`0..8`); `0x7F` = no end.
+    pub timers: [u8; 8],
+    /// Ticks since the last Sandstorm/Hail damage pulse.
+    pub damage_counter: u8,
+}
+
+impl WeatherState {
+    /// Sets `kind`'s timer to `turns` and resolves the active weather.
+    pub fn set(&mut self, kind: u8, turns: u8) {
+        if let Some(slot) = self.timers.get_mut(usize::from(kind)) {
+            *slot = turns;
+        }
+        self.resolve();
+    }
+
+    /// Resolves [`Self::current`] from [`Self::timers`] or falls back to [`Self::base`].
+    pub fn resolve(&mut self) {
+        self.current = (1..self.timers.len())
+            .rev()
+            .find(|&i| self.timers[i] != 0)
+            .map_or(self.base, |i| i as u8);
+    }
+
+    /// Ticks active finite weather timers, re-resolves `current`, and returns `true` on every
+    /// 10th tick while Sandstorm or Hail is active.
+    pub fn tick(&mut self) -> bool {
+        if self.base == weather::CLEAR && self.timers.iter().all(|&t| t == 0) {
+            return false;
+        }
+        for timer in &mut self.timers[1..] {
+            if *timer != 0 && *timer != status::NO_END {
+                *timer -= 1;
+            }
+        }
+        self.resolve();
+        if matches!(self.current, weather::SANDSTORM | weather::HAIL) {
+            self.damage_counter += 1;
+            if self.damage_counter >= WEATHER_DAMAGE_PERIOD {
+                self.damage_counter = 0;
+                return true;
+            }
+        } else {
+            self.damage_counter = 0;
+        }
+        false
+    }
+}
 
 /// Fractional turns in one dungeon turn (`fractionalTurn` cycles 0 to 23).
 pub const FRACTIONAL_TURNS: u8 = 24;
@@ -199,16 +275,9 @@ impl Dungeon {
         if cap <= counted {
             return;
         }
-        let species = self.pick_spawn_species();
-        let level = self
-            .spawns
-            .iter()
-            .find(|s| s.species == species)
-            .map_or(1, |s| s.level.max(1));
         let leader = self.team.first().map_or((0, 0), |m| m.pos);
         let (team, wild) = (&self.team, &self.wild);
         let items = &self.items;
-        // The tile's item word: a floor item on the tile rules it out as well.
         let occupied = |x, y| {
             team.iter().chain(wild.iter()).any(|m| m.pos == (x, y))
                 || items.slot_at((x, y)).is_some()
@@ -216,32 +285,40 @@ impl Dungeon {
         let Some(pos) = floor::pick_spawn_tile(&self.floor, leader, occupied, &mut self.rng) else {
             return;
         };
+        self.spawn_wild_at(pos);
+    }
+
+    /// Spawns a wild monster from `self.spawns` at `pos`, taking the lowest free slot in `ai.slots`.
+    pub(crate) fn spawn_wild_at(&mut self, pos: (i16, i16)) -> bool {
+        let species = self.pick_spawn_species();
+        let level = self
+            .spawns
+            .iter()
+            .find(|s| s.species == species)
+            .map_or(1, |s| s.level.max(1));
         // `021826A0`: the movement flag (`+0x4`, copied to `info+0xF0`); the roll is made before
         // the spawn call. Its threshold (`020063DC`) is 0 for dungeon 0, so it never succeeds.
         let random_walk = self.rng.int(100) < WILD_MOVE_THRESHOLD;
-        // shortcut: `02142120` also needs a free run of sprite-size cells in the 16-byte sprite
-        // bitmap (`FUN_020023E0`) and drops the spawn otherwise; that fit is not checked, so only
-        // the 16-slot limit drops a spawn (#73 P1.2).
-        // A spawn takes the lowest free slot, and the list is in slot order (`02142120`).
         self.sync_wild_slots();
         if let Some(slot) = (0..WILD_SLOTS as u8).find(|s| !self.ai.slots.contains(s)) {
             let at = self.ai.slots.partition_point(|&s| s < slot);
             self.ai.slots.insert(at, slot);
-            self.wild.insert(at, wild_monster(species, level, pos));
+            self.wild.insert(
+                at,
+                wild_monster_from_catalog(species, level, pos, &self.species_catalog),
+            );
             // `02179CFC` after the slot: the first objective, then the asleep roll.
             self.setup_spawned_wild(pos, random_walk);
+            return true;
         }
+        false
     }
 
     /// `021388D4(0)`: one `RandInt(10000)`; the first entry with a nonzero weight at or above
     /// the roll wins, else the first with a nonzero weight, else [`FALLBACK_SPECIES`].
     fn pick_spawn_species(&mut self) -> u16 {
-        let roll = self.rng.int(10_000);
-        let weighted = || self.spawns.iter().filter(|s| s.weights[0] != 0);
-        weighted()
-            .find(|s| roll <= i32::from(s.weights[0]))
-            .or_else(|| weighted().next())
-            .map_or(FALLBACK_SPECIES, |s| s.species)
+        crate::state::pick_weighted_spawn(&self.spawns, &mut self.rng)
+            .map_or(FALLBACK_SPECIES, |(sp, _)| sp)
     }
 
     /// The other monsters' steps of fractional turn `k`: the team loop (`02140AC0`), then the
@@ -263,6 +340,21 @@ impl Dungeon {
         }
         self.flush_moves();
         self.tick_sport_timers();
+        if self.weather.tick() {
+            let current = self.weather.current;
+            let immune = |types: [u8; 2]| -> bool {
+                match current {
+                    weather::SANDSTORM => types.iter().any(|&t| matches!(t, 9 | 13 | 17)),
+                    weather::HAIL => types.contains(&6),
+                    _ => true,
+                }
+            };
+            for m in self.team.iter_mut().chain(self.wild.iter_mut()) {
+                if m.info.hp > 0 && !immune(m.info.types) {
+                    m.info.hp = (m.info.hp - WEATHER_DAMAGE).max(0);
+                }
+            }
+        }
     }
 
     /// The weather resolver's step 4, the mud and water-sport timers (`021953B4`,
@@ -282,28 +374,33 @@ impl Dungeon {
     /// status countdowns. The regeneration is skipped while the belly is empty or the leader is
     /// poisoned (`+0x9B` of 2 or 3, which no first-dungeon move sets); the countdowns are not.
     fn regenerate_leader(&mut self) {
+        let heal_ribbon = self.held_of(Slot::Team(0)).holds(items::HEAL_RIBBON);
         let Some(leader) = self.team.first_mut() else {
             return;
         };
         let info = &mut leader.info;
-        Self::regenerate_gated(info);
+        Self::regenerate_gated_with(info, heal_ribbon);
         info.tick_status();
     }
 
     /// The gate of the regeneration, shared by the leader and the partners: skipped while the
     /// belly is empty or the member is poisoned (`+0x9B` of 2 or 3).
     pub(crate) fn regenerate_gated(info: &mut EntityInfo) {
+        Self::regenerate_gated_with(info, false);
+    }
+
+    fn regenerate_gated_with(info: &mut EntityInfo, heal_ribbon: bool) {
         if !info.belly_empty && !matches!(info.status.burn_class, 2 | 3) {
-            Self::regenerate(info);
+            Self::regenerate(info, heal_ribbon);
         }
     }
 
     /// The HP regeneration block of [`Self::regenerate_gated`].
-    fn regenerate(info: &mut EntityInfo) {
-        // shortcut: the Heal Ribbon term (item 0x0A, `has_held_item`), Wish and Rain Dish are not
-        // modelled: `turns.md` does not record the amount Heal Ribbon adds to the speed, and Wish
-        // and weather are not modelled. Each would add to the speed before the clamp.
-        let speed = i32::from(info.regen_speed).clamp(REGEN_SPEED_MIN, REGEN_SPEED_MAX);
+    fn regenerate(info: &mut EntityInfo, heal_ribbon: bool) {
+        let mut speed = i32::from(info.regen_speed).clamp(REGEN_SPEED_MIN, REGEN_SPEED_MAX);
+        if heal_ribbon {
+            speed = (speed / 2).max(REGEN_SPEED_MIN);
+        }
         let mut acc = i32::from(info.regen_acc) + i32::from(info.max_hp);
         let mut hp = i32::from(info.hp);
         while acc >= speed {
@@ -315,33 +412,33 @@ impl Dungeon {
         info.regen_acc = i16::try_from(acc).unwrap_or(info.regen_acc);
     }
 
-    /// `DoEndOfTurnEffects` for the leader (`docs/re/turns.md`, "Per-turn effects"), in game
-    /// order (`ov_0001/021861e8`, export lines 35 to 215): it clears `bellyEmpty`; then the belly
-    /// block, where the belly drops by 0.1 and at 0 the leader is hungry (`bellyEmpty` set, 1 HP
-    /// lost); then the Shed Skin roll, `DungeonRandInt(100)`, drawn unconditionally so the floor
-    /// generator stays in step with the game. Its result is unused until a status or ability
-    /// reads it. The Warp Scarf roll and the weather damage (between the two) are not modelled.
+    /// `DoEndOfTurnEffects` for the leader (`docs/re/turns.md`, "Per-turn effects"): belly
+    /// decrement (with held-item modifiers), Warp Scarf roll (only when held), Shed Skin roll,
+    /// and status damage ticks.
     pub(crate) fn leader_end_of_turn(&mut self) {
-        // shortcut: the held-item decrement terms (Tight Belt 0x17, Stamina Band 0x1F, Diet Ribbon
-        // 0x1B, Heal Ribbon 0x0A, Munch Belt 0x2B; Energy Saver's id is not mapped) and the
-        // linked-move term are not modelled: the index offsets and the table at `0x021AA824` are
-        // not recorded in the docs, so every turn costs the base 0.1. The Warp Scarf (0x16) roll
-        // between the belly block and the Shed Skin roll is not modelled either, its roll and warp
-        // are not ported. The empty-belly alert counter (`dungeon+0x669`) is not kept: it changes
-        // no state the sim holds.
-        // shortcut: the 1 HP of hunger is taken without a faint check; HP stops at 0 and the
-        // faint exit (`HandleFaint_Async`) is not ported. The game's early exits after the
-        // weather damage (export lines 206 to 213) would skip the roll; the sim has no weather,
-        // so it always draws it. A faint from hunger skips the roll in the game too: the roll
-        // sits inside the `EntityIsValid && !IsFloorOver()` check at line 185.
+        let held = self.held_of(Slot::Team(0));
+        let drain = if held.holds(items::TIGHT_BELT) {
+            0
+        } else if held.holds(items::STAMINA_BAND) {
+            BELLY_PER_TURN / 2
+        } else if held.holds(items::HEAL_RIBBON) || held.holds(items::MUNCH_BELT) {
+            BELLY_PER_TURN * 2
+        } else if held.holds(items::DIET_RIBBON) {
+            BELLY_PER_TURN + BELLY_PER_TURN / 2
+        } else {
+            BELLY_PER_TURN
+        };
         if let Some(leader) = self.team.first_mut() {
             let info = &mut leader.info;
             info.belly_empty = false;
-            info.belly = (info.belly - BELLY_PER_TURN).max(0);
+            info.belly = (info.belly - drain).max(0);
             if info.belly == 0 {
                 info.belly_empty = true;
                 info.hp = (info.hp - 1).max(0);
             }
+        }
+        if held.holds(items::WARP_SCARF) && self.rng.int(100) < 10 {
+            self.warp_monster(Slot::Team(0));
         }
         let _shed_skin = self.rng.int(100);
         if let Some(leader) = self.team.first_mut() {
@@ -355,7 +452,7 @@ mod tests {
     use super::*;
     use crate::command::{Command, Outcome};
     use crate::floor::Floor;
-    use crate::state::{EntityInfo, GameState, Monster, MoveSlot};
+    use crate::state::{EntityInfo, GameState, Monster, MoveSlot, wild_monster};
 
     /// The gated fractional turns, transcribed from `docs/re/turns.md` ("Speed", table).
     const NOTE: [&[u8]; 5] = [
@@ -716,5 +813,93 @@ mod tests {
         assert_eq!(d.leader_stage(), 2);
         d.team[0].info.status.burn_class = 4;
         assert_eq!(d.leader_stage(), 1);
+    }
+
+    #[test]
+    fn weather_timers_resolve_and_sandstorm_hail_damage_respects_type_immunity() {
+        let mut g = leader_run(1);
+        let d = g.dungeon_mut().unwrap();
+        d.team[0].info.types = [1, 0]; // Normal: takes Sandstorm and Hail
+        d.wild.push(wild_monster(2, 5, (8, 8)));
+        d.wild[0].info.types = [9, 0]; // Ground: immune to Sandstorm
+        d.wild.push(wild_monster(3, 5, (9, 9)));
+        d.wild[1].info.types = [6, 0]; // Ice: immune to Hail, takes Sandstorm
+
+        d.set_weather(weather::SANDSTORM, 12);
+        assert_eq!(d.weather(), weather::SANDSTORM);
+        let l0 = d.team[0].info.hp;
+        for _ in 0..9 {
+            d.weather_step(2);
+        }
+        assert_eq!(d.team[0].info.hp, l0);
+        d.weather_step(2);
+        assert_eq!(d.team[0].info.hp, l0 - WEATHER_DAMAGE);
+        assert_eq!(d.wild[0].info.hp, 50, "Ground is immune to Sandstorm");
+        assert_eq!(d.wild[1].info.hp, 50 - WEATHER_DAMAGE);
+
+        // Two more ticks expire the 12-turn Sandstorm back to CLEAR.
+        d.weather_step(2);
+        d.weather_step(2);
+        assert_eq!(d.weather(), weather::CLEAR);
+
+        d.set_weather(weather::HAIL, 11);
+        let w1_before = d.wild[1].info.hp;
+        for _ in 0..10 {
+            d.weather_step(2);
+        }
+        assert_eq!(d.wild[1].info.hp, w1_before, "Ice is immune to Hail");
+        assert_eq!(d.wild[0].info.hp, 50 - WEATHER_DAMAGE, "Ground takes Hail");
+        d.weather_step(2);
+        assert_eq!(d.weather(), weather::CLEAR);
+    }
+
+    #[test]
+    fn held_items_modify_belly_drain_regen_and_warp_scarf() {
+        use crate::items::{HEAL_RIBBON, Item, MUNCH_BELT, STAMINA_BAND, TIGHT_BELT, WARP_SCARF};
+        use crate::rng::DungeonRng;
+
+        let mut g = leader_run(0);
+        let d = g.dungeon_mut().unwrap();
+        d.team[0].info.belly = 50_000;
+
+        // Tight Belt: 0 belly drain.
+        d.items.held[0] = Item::new(TIGHT_BELT, 1);
+        d.leader_end_of_turn();
+        assert_eq!(d.team[0].info.belly, 50_000);
+
+        // Stamina Band: half belly drain (-50).
+        d.items.held[0] = Item::new(STAMINA_BAND, 1);
+        d.leader_end_of_turn();
+        assert_eq!(d.team[0].info.belly, 49_950);
+
+        // Munch Belt / Heal Ribbon: double belly drain (-200).
+        d.items.held[0] = Item::new(MUNCH_BELT, 1);
+        d.leader_end_of_turn();
+        assert_eq!(d.team[0].info.belly, 49_750);
+
+        // Heal Ribbon speeds regeneration (halves speed divisor).
+        d.items.held[0] = Item::new(HEAL_RIBBON, 1);
+        d.team[0].info.hp = 50;
+        d.team[0].info.max_hp = 100;
+        d.team[0].info.regen_speed = 200;
+        d.team[0].info.regen_acc = 0;
+        d.regenerate_leader();
+        assert_eq!(d.team[0].info.hp, 51);
+
+        // Warp Scarf draws an extra roll and can warp when roll < 10.
+        for x in 10..20 {
+            d.floor.tile_mut(x, 10).unwrap().terrain = floor::TERRAIN_FLOOR;
+        }
+        d.items.held[0] = Item::new(WARP_SCARF, 1);
+        for seed in 0..50 {
+            d.rng = DungeonRng::new(seed);
+            let mut probe = d.rng;
+            if probe.int(100) < 10 {
+                let before_pos = d.team[0].pos;
+                d.leader_end_of_turn();
+                assert_ne!(d.team[0].pos, before_pos);
+                break;
+            }
+        }
     }
 }

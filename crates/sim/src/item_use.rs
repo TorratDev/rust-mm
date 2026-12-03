@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::combat::CombatData;
 use crate::command::{Blocked, Outcome};
-use crate::items::{DIET_RIBBON, Item, STACKABLE_BELOW};
-use crate::state::{Dungeon, MoveSlot};
+use crate::items::{DIET_RIBBON, Item, PERSIM_BAND, STACKABLE_BELOW};
+use crate::state::{DIRECTIONS, Dungeon, MoveSlot};
 use crate::status::{self, BURN, PARALYSIS};
+use crate::targeting::Slot;
 
 // Item ids (Red's `ITEM_*` order, matched by value in `docs/re/items.md`, "P2 (#459)").
 const HEAL_SEED: u8 = 0x35;
@@ -31,6 +32,15 @@ const LIFE_SEED: u8 = 0x3E;
 const DOOM_SEED: u8 = 0x3C;
 const JOY_SEED: u8 = 0x4A;
 const PLAIN_SEED: u8 = 0x46;
+const EYEDROP_SEED: u8 = 0x39;
+const BLINKER_SEED: u8 = 0x3B;
+const ALLURE_SEED: u8 = 0x3D;
+const HUNGER_SEED: u8 = 0x40;
+const TOTTER_SEED: u8 = 0x44;
+const WARP_SEED: u8 = 0x47;
+const BLAST_SEED: u8 = 0x48;
+const CHESTO_BERRY: u8 = 0x4B;
+const STUN_SEED: u8 = 0x4C;
 const SLEEP_SEED: u8 = 0x45;
 const QUICK_SEED: u8 = 0x41;
 const GINSENG: u8 = 0x49;
@@ -226,7 +236,16 @@ impl Dungeon {
         if item.sticky() {
             return Outcome::Blocked(Blocked::ItemSticky);
         }
-        match self.items.tables.category(item.id) {
+        let category = self.items.tables.category(item.id);
+        if category == CATEGORY_FOOD
+            && self
+                .team
+                .first()
+                .is_some_and(|l| l.info.status.muzzled == crate::status::MUZZLED)
+        {
+            return Outcome::Blocked(Blocked::Muzzled);
+        }
+        match category {
             CATEGORY_ORB => match data {
                 Some(data) => self.use_orb(slot, item, None, data),
                 None => Outcome::NotModelled,
@@ -346,9 +365,53 @@ impl Dungeon {
             CHESTNUT => self.food(member, 10, 0),
             GRIMY_FOOD => self.grimy_food(member),
             GUMMI_FIRST..=GUMMI_LAST => self.gummi(member, usize::from(id - GUMMI_FIRST)),
-            0x39 | 0x3B | 0x3D | 0x44 | 0x4B | 0x4C | 0x40 | 0x47 | 0x48 | 0x7B | 1..=8 => {
-                UseResult::Unported
+            EYEDROP_SEED => {
+                if let Some(m) = self.team.get_mut(member) {
+                    status::set_blinker(&mut self.rng, &mut m.info, status::EYEDROPS);
+                }
+                UseResult::Applied
             }
+            BLINKER_SEED => {
+                if let Some(m) = self.team.get_mut(member) {
+                    status::set_blinker(&mut self.rng, &mut m.info, status::BLINKER);
+                }
+                UseResult::Applied
+            }
+            ALLURE_SEED => {
+                if let Some(m) = self.team.get_mut(member) {
+                    status::set_blinker(&mut self.rng, &mut m.info, status::CROSS_EYED);
+                }
+                UseResult::Applied
+            }
+            HUNGER_SEED => self.hunger_seed(member),
+            TOTTER_SEED => {
+                let block = self.has_held_item(member, PERSIM_BAND);
+                if !block && let Some(m) = self.team.get_mut(member) {
+                    status::confuse(&mut self.rng, &mut m.info);
+                }
+                UseResult::Applied
+            }
+            WARP_SEED => {
+                self.warp_monster(Slot::Team(member));
+                UseResult::Applied
+            }
+            BLAST_SEED => self.blast_seed(member),
+            CHESTO_BERRY => {
+                if let Some(m) = self.team.get_mut(member) {
+                    let turns = status::status_turns(&mut self.rng, &m.info, (10, 12), false)
+                        .saturating_add(1);
+                    m.info.status.sleep = 2;
+                    m.info.status.sleep_turns = turns;
+                }
+                UseResult::Applied
+            }
+            STUN_SEED => {
+                if let Some(m) = self.team.get_mut(member) {
+                    status::petrify(&mut self.rng, &mut m.info);
+                }
+                UseResult::Applied
+            }
+            0x7B | 1..=8 => UseResult::Unported,
             _ => UseResult::NothingHappens,
         }
     }
@@ -395,6 +458,45 @@ impl Dungeon {
 
     fn food(&mut self, member: usize, amount: i32, max_rise: i32) -> UseResult {
         self.add_belly(member, amount, max_rise);
+        UseResult::Applied
+    }
+
+    fn hunger_seed(&mut self, member: usize) -> UseResult {
+        let Some(max) = self.items.max_belly.get_mut(member) else {
+            return UseResult::NothingHappens;
+        };
+        *max = (*max - 5_000).max(5_000);
+        if let Some(m) = self.team.get_mut(member) {
+            m.info.belly = m.info.belly.min(*max);
+        }
+        UseResult::Applied
+    }
+
+    fn blast_seed(&mut self, member: usize) -> UseResult {
+        let Some(m) = self.team.get(member) else {
+            return UseResult::NothingHappens;
+        };
+        let (dx, dy) = DIRECTIONS[usize::from(m.info.direction) % DIRECTIONS.len()].delta();
+        let target_pos = (m.pos.0 + dx as i16, m.pos.1 + dy as i16);
+        let target = self
+            .team
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != member)
+            .find(|(_, tm)| tm.pos == target_pos)
+            .map(|(i, _)| Slot::Team(i))
+            .or_else(|| {
+                self.wild
+                    .iter()
+                    .position(|w| w.pos == target_pos)
+                    .map(Slot::Wild)
+            });
+        let Some(slot) = target else {
+            return UseResult::MessageOnly;
+        };
+        if let Some(info) = self.info_mut(slot) {
+            info.hp = info.hp.saturating_sub(30).max(0);
+        }
         UseResult::Applied
     }
 
@@ -977,7 +1079,7 @@ mod tests {
         let mut g = run();
         for (id, want) in [
             (0x3A, UseResult::NothingHappens), // Reviver Seed
-            (0x47, UseResult::Unported),       // Warp
+            (0x7B, UseResult::Unported),       // Key
             (0x69, UseResult::NothingHappens),
             (0x30, UseResult::NothingHappens),
         ] {
@@ -1077,5 +1179,63 @@ mod tests {
             d(&mut g).use_item_arm(0, id, None);
             assert_eq!(d(&mut g).rng(), &before, "id {id:#x}");
         }
+    }
+
+    #[test]
+    fn muzzled_leader_refuses_food_items() {
+        let mut g = run();
+        leader(&mut g).status.muzzled = crate::status::MUZZLED;
+        assert_eq!(eat(&mut g, APPLE), Outcome::Blocked(Blocked::Muzzled));
+        assert_eq!(d(&mut g).bag().slots[0], Item::new(APPLE, 1));
+    }
+
+    #[test]
+    fn remaining_seeds_and_chesto_berry_apply_effects() {
+        let mut g = run();
+        assert_eq!(eat(&mut g, EYEDROP_SEED), Outcome::Applied);
+        assert_eq!(leader(&mut g).status.blinker, crate::status::EYEDROPS);
+
+        let mut g = run();
+        assert_eq!(eat(&mut g, BLINKER_SEED), Outcome::Applied);
+        assert_eq!(leader(&mut g).status.blinker, crate::status::BLINKER);
+
+        let mut g = run();
+        assert_eq!(eat(&mut g, ALLURE_SEED), Outcome::Applied);
+        assert_eq!(leader(&mut g).status.blinker, crate::status::CROSS_EYED);
+
+        let mut g = run();
+        leader(&mut g).belly = 100_000;
+        assert_eq!(eat(&mut g, HUNGER_SEED), Outcome::Applied);
+        assert_eq!(d(&mut g).max_belly(0), 95_000);
+        assert_eq!(leader(&mut g).belly, 95_000);
+
+        let mut g = run();
+        d(&mut g).items.held[0] = Item::new(PERSIM_BAND, 1);
+        assert_eq!(eat(&mut g, TOTTER_SEED), Outcome::Applied);
+        assert!(!leader(&mut g).is_confused());
+        d(&mut g).items.held[0] = Item::default();
+        assert_eq!(eat(&mut g, TOTTER_SEED), Outcome::Applied);
+        assert!(leader(&mut g).is_confused());
+
+        let mut g = run();
+        assert_eq!(eat(&mut g, CHESTO_BERRY), Outcome::Applied);
+        assert_eq!(leader(&mut g).status.sleep, 2);
+
+        let mut g = run();
+        assert_eq!(eat(&mut g, STUN_SEED), Outcome::Applied);
+        assert_eq!(leader(&mut g).status.frozen, crate::status::PETRIFIED);
+
+        let mut g = run();
+        d(&mut g).team[1].pos = (6, 5);
+        d(&mut g).team[1].info.max_hp = 100;
+        d(&mut g).team[1].info.hp = 100;
+        d(&mut g).team[0].info.direction = 2; // Right (+1, 0)
+        assert_eq!(eat(&mut g, BLAST_SEED), Outcome::Applied);
+        assert_eq!(d(&mut g).team[1].info.hp, 70);
+
+        let mut g = run();
+        d(&mut g).floor.tile_mut(6, 5).unwrap().terrain = crate::floor::TERRAIN_FLOOR;
+        assert_eq!(eat(&mut g, WARP_SEED), Outcome::Applied);
+        assert_ne!(d(&mut g).team[0].pos, (5, 5));
     }
 }

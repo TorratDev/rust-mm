@@ -397,6 +397,26 @@ impl Dungeon {
         }
     }
 
+    /// `0219635C` with `param != 0` (warp / push out of a shop): if the leader left shop tiles
+    /// while owing money and unpaid stock is still missing, the shop becomes hostile at once
+    /// without normal room settlement.
+    pub(crate) fn shop_leader_moved_warp(&mut self) {
+        let now = self.team.first().is_some_and(|l| self.tile_is_shop(l.pos));
+        let was = self.shop.leader_in;
+        self.shop.leader_in = now;
+        self.shop.leader_was_in = now;
+        let totals = self.items.shop;
+        if !self.shop.stolen
+            && totals.baseline != 0
+            && was
+            && !now
+            && totals.debt() > 0
+            && totals.stock < totals.baseline
+        {
+            self.make_hostile();
+        }
+    }
+
     /// `MakeShopHostile` (`02195C88`): the leader stole. The stock flags clear on the floor, in
     /// the bag and on the held items, every shopkeeper stops being one, every Kecleon gets a
     /// speed stage up for good, and the totals reset.
@@ -881,5 +901,22 @@ mod tests {
             restored.dungeon().unwrap().shop_totals(),
             g.dungeon().unwrap().shop_totals()
         );
+    }
+
+    #[test]
+    fn warping_out_of_a_shop_with_unpaid_debt_makes_shop_hostile() {
+        let mut g = run().with_item_tables(priced_tables(&[(STOCK_ID, BUY)], &[]));
+        d(&mut g).floor.shop_centre = Some((9, 9));
+        lay(&mut g, (6, 5), stock(STOCK_ID), true);
+        lay(&mut g, (7, 5), stock(STOCK_ID), true);
+        g.step(Command::Move(Direction::Right));
+        assert_eq!(g.buy_shop_stock(), Outcome::Applied);
+        assert!(d(&mut g).shop.leader_in);
+        assert!(d(&mut g).shop_totals().debt() > 0);
+        // Move leader off shop tiles via warp path (`param != 0` in 0219635C).
+        d(&mut g).team[0].pos = (1, 1);
+        d(&mut g).shop_leader_moved_warp();
+        assert!(d(&mut g).shop_stolen());
+        assert!(!d(&mut g).shop.leader_in);
     }
 }

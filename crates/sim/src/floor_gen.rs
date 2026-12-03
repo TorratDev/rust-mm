@@ -1039,9 +1039,16 @@ pub fn properties_from_record(record: &[u8; FLOOR_PROPERTIES]) -> FloorPropertie
 /// record in `floor_properties`. `Err` if either index is past the ROM's table.
 pub fn properties_for(map: &MapParam, dungeon: u8, floor: u8) -> Result<FloorProperties, NoFloor> {
     let missing = NoFloor { dungeon, floor };
+    let group = match dungeon {
+        0x4B..=0x61 => 0x34,
+        _ => usize::from(dungeon),
+    };
+    if (0x4B..=0x61).contains(&dungeon) && floor > 4 {
+        return Err(missing);
+    }
     let entry = map
         .dungeons
-        .get(usize::from(dungeon))
+        .get(group)
         .and_then(|floors| floors.get(usize::from(floor)))
         .ok_or(missing)?;
     let record = map

@@ -6,11 +6,13 @@
 //! Integer math only. Each handler's draws are those the notes record, in their order.
 
 use rescue_data::combat::STAGES;
+use rescue_data::moves::Move;
 
 use crate::combat::{ARG8, DAMAGING};
 use crate::items::{self, Item};
 use crate::state::EntityInfo;
 use crate::status::Inflict;
+use crate::turn::weather;
 
 /// Growl (`0x0D9`): the target's attack stage on split 0 goes down one.
 pub(crate) const GROWL: u16 = 0x0D9;
@@ -67,10 +69,159 @@ pub(crate) const EMBER: u16 = 0x106;
 pub(crate) const HYPNOSIS: u16 = 0x06F;
 pub(crate) const BITE: u16 = 0x03F;
 pub(crate) const SMOKESCREEN: u16 = 0x025;
+/// Focus Energy (`0x04A`), Rage (`0x013`), Leech Seed (`0x149`), and Bubble (`0x010`).
 pub(crate) const FOCUS_ENERGY: u16 = 0x04A;
 pub(crate) const RAGE: u16 = 0x013;
 pub(crate) const LEECH_SEED: u16 = 0x149;
 pub(crate) const BUBBLE: u16 = 0x010;
+
+/// Weather-setting moves (`SUNNY_DAY`, `RAIN_DANCE`, `SANDSTORM`, `HAIL`).
+pub(crate) const RAIN_DANCE: u16 = 0x00C;
+pub(crate) const HAIL: u16 = 0x00E;
+pub(crate) const SANDSTORM: u16 = 0x08D;
+pub(crate) const SUNNY_DAY: u16 = 0x0DF;
+
+/// Healing & cure moves.
+pub(crate) const MORNING_SUN: u16 = 0x006;
+pub(crate) const AROMATHERAPY: u16 = 0x00F;
+pub(crate) const HEAL_BELL: u16 = 0x01A;
+pub(crate) const SYNTHESIS: u16 = 0x05E;
+pub(crate) const RECOVER: u16 = 0x075;
+pub(crate) const SOFTBOILED: u16 = 0x0A5;
+pub(crate) const MOONLIGHT: u16 = 0x0AD;
+pub(crate) const SLACK_OFF: u16 = 0x0DA;
+pub(crate) const REST: u16 = 0x0E8;
+pub(crate) const MILK_DRINK: u16 = 0x13E;
+pub(crate) const REFRESH: u16 = 0x153;
+
+/// Fixed-damage, drain, recoil, warp, and blowback moves.
+pub(crate) const SUPER_FANG: u16 = 0x014;
+pub(crate) const ENDEAVOR: u16 = 0x042;
+pub(crate) const GIGA_DRAIN: u16 = 0x04C;
+pub(crate) const LEECH_LIFE: u16 = 0x050;
+pub(crate) const SUBMISSION: u16 = 0x074;
+pub(crate) const DOUBLE_EDGE: u16 = 0x08C;
+pub(crate) const SONICBOOM: u16 = 0x098;
+pub(crate) const SEISMIC_TOSS: u16 = 0x0AA;
+pub(crate) const TELEPORT: u16 = 0x0BB;
+pub(crate) const TAKE_DOWN: u16 = 0x0CB;
+pub(crate) const NIGHT_SHADE: u16 = 0x0D8;
+pub(crate) const WHIRLWIND: u16 = 0x10C;
+pub(crate) const ROAR: u16 = 0x11C;
+pub(crate) const MEGA_DRAIN: u16 = 0x140;
+pub(crate) const DRAGON_RAGE: u16 = 0x155;
+pub(crate) const VOLT_TACKLE: u16 = 0x162;
+pub(crate) const BLOWBACK: u16 = 0x170;
+pub(crate) const WARP: u16 = 0x171;
+
+/// Campaign status & secondary-status move IDs from `docs/re/move-effects.md`.
+pub(crate) const LOVELY_KISS: u16 = 0x004;
+pub(crate) const SWEET_SCENT: u16 = 0x00A;
+pub(crate) const CHARM: u16 = 0x00B;
+pub(crate) const CONFUSE_RAY: u16 = 0x00D;
+pub(crate) const STRING_SHOT: u16 = 0x017;
+pub(crate) const SCREECH: u16 = 0x01B;
+pub(crate) const ROCK_SLIDE: u16 = 0x01E;
+pub(crate) const FAKE_TEARS: u16 = 0x021;
+pub(crate) const SING: u16 = 0x022;
+pub(crate) const DOUBLESLAP: u16 = 0x027;
+pub(crate) const OVERHEAT: u16 = 0x029;
+pub(crate) const AURORA_BEAM: u16 = 0x02A;
+pub(crate) const ASTONISH: u16 = 0x02E;
+pub(crate) const WILL_O_WISP: u16 = 0x02F;
+pub(crate) const FLAME_WHEEL: u16 = 0x034;
+pub(crate) const FLAMETHROWER: u16 = 0x035;
+pub(crate) const ODOR_SLEUTH: u16 = 0x036;
+pub(crate) const SHARPEN: u16 = 0x037;
+pub(crate) const DOUBLE_TEAM: u16 = 0x038;
+pub(crate) const HARDEN: u16 = 0x03A;
+pub(crate) const CRUNCH: u16 = 0x03E;
+pub(crate) const THUNDER: u16 = 0x040;
+pub(crate) const THUNDERPUNCH: u16 = 0x041;
+pub(crate) const ROCK_TOMB: u16 = 0x049;
+pub(crate) const SLEEP_POWDER: u16 = 0x04F;
+pub(crate) const SILVER_WIND: u16 = 0x052;
+pub(crate) const METAL_SOUND: u16 = 0x053;
+pub(crate) const GRASSWHISTLE: u16 = 0x054;
+pub(crate) const ANCIENTPOWER: u16 = 0x05D;
+pub(crate) const AGILITY: u16 = 0x05F;
+pub(crate) const MUD_SHOT: u16 = 0x061;
+pub(crate) const POWDER_SNOW: u16 = 0x065;
+pub(crate) const SCARY_FACE: u16 = 0x06A;
+pub(crate) const PSYCHIC: u16 = 0x06D;
+pub(crate) const LICK: u16 = 0x078;
+pub(crate) const STUN_SPORE: u16 = 0x07C;
+pub(crate) const SHADOW_BALL: u16 = 0x07F;
+pub(crate) const THUNDERBOLT: u16 = 0x081;
+pub(crate) const EXTRASENSORY: u16 = 0x085;
+pub(crate) const SAFEGUARD: u16 = 0x086;
+pub(crate) const SPARK: u16 = 0x090;
+pub(crate) const KINESIS: u16 = 0x092;
+pub(crate) const SOLARBEAM: u16 = 0x097;
+pub(crate) const FIRE_BLAST: u16 = 0x09D;
+pub(crate) const BULLET_SEED: u16 = 0x0A3;
+pub(crate) const TWINEEDLE: u16 = 0x0A4;
+pub(crate) const BARRAGE: u16 = 0x0A8;
+pub(crate) const MINIMIZE: u16 = 0x0A9;
+pub(crate) const SUPERSONIC: u16 = 0x0AB;
+pub(crate) const ARM_THRUST: u16 = 0x0AF;
+pub(crate) const ICICLE_SPEAR: u16 = 0x0B4;
+pub(crate) const SWORDS_DANCE: u16 = 0x0B5;
+pub(crate) const IRON_DEFENSE: u16 = 0x0BA;
+pub(crate) const SWEET_KISS: u16 = 0x0BF;
+pub(crate) const MEDITATE: u16 = 0x0C3;
+pub(crate) const POISON_GAS: u16 = 0x0C4;
+pub(crate) const TOXIC: u16 = 0x0C5;
+pub(crate) const POISONPOWDER: u16 = 0x0C7;
+pub(crate) const POISON_STING: u16 = 0x0C8;
+pub(crate) const SPIKE_CANNON: u16 = 0x0C9;
+pub(crate) const ACID_ARMOR: u16 = 0x0CA;
+pub(crate) const AMNESIA: u16 = 0x0D7;
+pub(crate) const HEADBUTT: u16 = 0x0DD;
+pub(crate) const DOUBLE_KICK: u16 = 0x0DE;
+pub(crate) const SACRED_FIRE: u16 = 0x0E6;
+pub(crate) const SPORE: u16 = 0x0E7;
+pub(crate) const BODY_SLAM: u16 = 0x0EB;
+pub(crate) const BARRIER: u16 = 0x102;
+pub(crate) const STOMP: u16 = 0x105;
+pub(crate) const BULK_UP: u16 = 0x109;
+pub(crate) const FEATHERDANCE: u16 = 0x10B;
+pub(crate) const BLIZZARD: u16 = 0x10E;
+pub(crate) const BONE_SLAP: u16 = 0x10F;
+pub(crate) const FLASH: u16 = 0x111;
+pub(crate) const TEETER_DANCE: u16 = 0x112;
+pub(crate) const SLUDGE: u16 = 0x117;
+pub(crate) const SLUDGE_BOMB: u16 = 0x118;
+pub(crate) const GLARE: u16 = 0x119;
+pub(crate) const BONE_RUSH: u16 = 0x11D;
+pub(crate) const TAIL_GLOW: u16 = 0x120;
+pub(crate) const NEEDLE_ARM: u16 = 0x121;
+pub(crate) const BONEMERANG: u16 = 0x122;
+pub(crate) const FIRE_PUNCH: u16 = 0x124;
+pub(crate) const ICY_WIND: u16 = 0x12B;
+pub(crate) const DEFENSE_CURL: u16 = 0x12E;
+pub(crate) const BONE_CLUB: u16 = 0x12F;
+pub(crate) const PIN_MISSILE: u16 = 0x132;
+pub(crate) const FURY_ATTACK: u16 = 0x137;
+pub(crate) const FURY_SWIPES: u16 = 0x138;
+pub(crate) const FORESIGHT: u16 = 0x13B;
+pub(crate) const CALM_MIND: u16 = 0x13F;
+pub(crate) const ACID: u16 = 0x14C;
+pub(crate) const HOWL: u16 = 0x14D;
+pub(crate) const DRAGONBREATH: u16 = 0x156;
+pub(crate) const ICE_PUNCH: u16 = 0x158;
+pub(crate) const ICE_BEAM: u16 = 0x159;
+pub(crate) const COMET_PUNCH: u16 = 0x15B;
+pub(crate) const ROCK_BLAST: u16 = 0x15E;
+pub(crate) const COTTON_SPORE: u16 = 0x15F;
+pub(crate) const TAILWIND: u16 = 0x174;
+pub(crate) const PETRIFY: u16 = 0x176;
+pub(crate) const TOTTER: u16 = 0x17E;
+pub(crate) const NO_MOVE_ORB: u16 = 0x180;
+pub(crate) const INVISIFY: u16 = 0x187;
+pub(crate) const VACUUM_CUT: u16 = 0x18A;
+pub(crate) const SHOCKER: u16 = 0x18C;
+pub(crate) const MOBILE_ORB: u16 = 0x197;
 
 /// The highest stage index: the stage table has 21 entries and 10 is neutral.
 const LAST_STAGE: i16 = (STAGES - 1) as i16;
@@ -93,6 +244,32 @@ pub(crate) enum Stat {
     Defence(usize),
     /// The accuracy stage: `info + 0x24`.
     Accuracy,
+    /// The evasion stage: `info + 0x26`.
+    Evasion,
+}
+
+/// How a fixed-damage move computes its hit damage after the slot-0 accuracy check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FixedDamage {
+    /// Fixed HP amount (Dragon Rage = 40, SonicBoom = 20).
+    Flat(i32),
+    /// User's level (Seismic Toss, Night Shade).
+    UserLevel,
+    /// Half of target's current HP, minimum 1 (Super Fang).
+    HalfTargetHp,
+    /// Difference between target HP and user HP, minimum 0 (Endeavor).
+    Endeavor,
+}
+
+/// How a healing move restores HP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HealKind {
+    /// Restores half of target max HP, minimum 1 (Recover, Softboiled, Milk Drink, Slack Off).
+    HalfMaxHp,
+    /// Weather-scaled heal (Synthesis, Morning Sun, Moonlight).
+    WeatherScaled,
+    /// Restores full max HP and inflicts Sleep on the user (Rest).
+    Rest,
 }
 
 /// One stage change of a handler: the stat, the number of stages it moves by, and the abilities
@@ -114,8 +291,8 @@ pub(crate) enum Effect {
     Damage { arg8: i64 },
     /// Stage changes, applied in order on the target.
     Stages(&'static [StageChange]),
-    /// Absorb: the damaging path with `arg8` 1.0 (`combat`), then the user heals (see
-    /// [`ABSORB`]). The heal is in `combat`, which owns the attacker and the damage.
+    /// Absorb / Mega Drain / Giga Drain / Leech Life: the damaging path with `arg8` 1.0
+    /// (`combat`), then the user heals (or takes damage against Liquid Ooze).
     Absorb,
     /// Low Kick: the damaging path with `arg8` the target species' weight (see [`LOW_KICK`]),
     /// read by `combat`, which owns the species table.
@@ -135,6 +312,29 @@ pub(crate) enum Effect {
     /// hit leaves the target above 0 HP, the chance gate (`02159F6C`, one `DungeonRandInt(100)`
     /// against `chance`) and the setter.
     DamageInflict { chance: i32, inflict: Inflict },
+    /// Sets floor weather without an RNG draw (`Sunny Day`, `Rain Dance`, `Sandstorm`, `Hail`).
+    SetWeather(u8),
+    /// Runs `min..=max` damaging strikes (random count in `min..=max` if `min < max`), stopping
+    /// early if the target reaches 0 HP.
+    MultiHit { min: u8, max: u8 },
+    /// Deals fixed HP damage after the slot-0 check.
+    FixedDamage(FixedDamage),
+    /// Normal damaging strike followed by recoil damage (`(dealt / denom).max(1)`) on the user.
+    Recoil { denom: i32 },
+    /// Restores HP on the target (or user for self-targeted heals).
+    Heal(HealKind),
+    /// Clears all major statuses (`status::cure_all`) on each target.
+    CureAll,
+    /// Teleports the target to a random open floor tile.
+    Warp,
+    /// Pushes the target up to 10 tiles away in the user's facing direction.
+    Blowback,
+    /// Damaging strike with a secondary stat-stage change on either target or user.
+    DamageStage {
+        chance: i32,
+        changes: &'static [StageChange],
+        on_user: bool,
+    },
 }
 
 // The block lists are the abilities the handler's own routine tests (`docs/re/move-effects.md`,
@@ -182,54 +382,173 @@ const HELPING_HAND_CHANGE: &[StageChange] = &[
     },
 ];
 
-/// The effect of move `id`, or `None` for a move whose handler is not ported. A `None` is a
-/// refused use, and each refused move below has a `shortcut:` for the part its notes leave open.
-// shortcut: the status moves (#453) follow the setters of `status`; Ember's first call
-// (`0218F168()`, no arguments, not read) is not modelled. Disable (`03B`) is Thunder Wave's body
-// in the game's dispatch (`0215CF60`), and is ported as such.
-// shortcut: Absorb's ooze branch (a target with ability `0x3A`) damages the user through
-// `0217BCA4`, which is not read; `combat` refuses that use (#421).
-// shortcut: the sport counters' effects in the game are not applied: the type factor's Fire and
-// Electric multipliers (`0217CE88`, value red-hypothesis) and the AI's and menu's checks
-// (`0217CB3C`, `021644B8`). The counters are kept and ticked (`turn.rs`), but nothing reads them
-// (#421).
-// shortcut: the sport handler's end-of-effect message (`021953B4`, text only) is not modelled.
+const fn sc(stat: Stat, stages: i16, blocked_by: &'static [u8]) -> StageChange {
+    StageChange {
+        stat,
+        stages,
+        blocked_by,
+        blocked_by_held: &[],
+    }
+}
+
+const ATK_UP_1: &[StageChange] = &[sc(Stat::Attack(0), 1, &[])];
+const ATK_UP_2: &[StageChange] = &[sc(Stat::Attack(0), 2, &[])];
+const ATK_DOWN_1: &[StageChange] = &[sc(Stat::Attack(0), -1, &[0x0F, 0x18, 0x09])];
+const ATK_DOWN_2: &[StageChange] = &[sc(Stat::Attack(0), -2, &[0x0F, 0x18, 0x09])];
+const SPA_UP_2: &[StageChange] = &[sc(Stat::Attack(1), 2, &[])];
+const SPA_DOWN_2: &[StageChange] = &[sc(Stat::Attack(1), -2, &[])];
+const DEF_UP_2: &[StageChange] = &[sc(Stat::Defence(0), 2, &[])];
+const DEF_DOWN_2: &[StageChange] = &[sc(Stat::Defence(0), -2, &[0x0F, 0x18])];
+const SPD_UP_2: &[StageChange] = &[sc(Stat::Defence(1), 2, &[])];
+const SPD_DOWN_1: &[StageChange] = &[sc(Stat::Defence(1), -1, &[0x0F, 0x18])];
+const SPD_DOWN_2: &[StageChange] = &[sc(Stat::Defence(1), -2, &[0x0F, 0x18])];
+const EVASION_UP_1: &[StageChange] = &[sc(Stat::Evasion, 1, &[])];
+const EVASION_DOWN_1: &[StageChange] = &[sc(Stat::Evasion, -1, &[0x0F, 0x18])];
+const CALM_MIND_CHANGE: &[StageChange] =
+    &[sc(Stat::Attack(1), 1, &[]), sc(Stat::Defence(1), 1, &[])];
+const BULK_UP_CHANGE: &[StageChange] = &[sc(Stat::Attack(0), 1, &[]), sc(Stat::Defence(0), 1, &[])];
+const OMNI_UP_1: &[StageChange] = &[
+    sc(Stat::Attack(0), 1, &[]),
+    sc(Stat::Attack(1), 1, &[]),
+    sc(Stat::Defence(0), 1, &[]),
+    sc(Stat::Defence(1), 1, &[]),
+];
+
+/// The effect of move `id`, or `None` for a move whose handler is not ported by ID.
 #[must_use]
 pub(crate) fn effect_of(id: u16) -> Option<Effect> {
     match id {
-        id if DAMAGING.contains(&id) || id == RAZOR_LEAF || id == VINE_WHIP => {
+        id if DAMAGING.contains(&id) || matches!(id, RAZOR_LEAF | VINE_WHIP | SOLARBEAM) => {
             Some(Effect::Damage { arg8: ARG8 })
         }
         STRUGGLE => Some(Effect::Struggle),
-        WITHDRAW => Some(Effect::SelfStages(WITHDRAW_CHANGE)),
+        WITHDRAW | HARDEN | DEFENSE_CURL => Some(Effect::SelfStages(WITHDRAW_CHANGE)),
+        SHARPEN | MEDITATE | HOWL => Some(Effect::SelfStages(ATK_UP_1)),
+        SWORDS_DANCE => Some(Effect::SelfStages(ATK_UP_2)),
+        IRON_DEFENSE | BARRIER | ACID_ARMOR => Some(Effect::SelfStages(DEF_UP_2)),
+        TAIL_GLOW => Some(Effect::SelfStages(SPA_UP_2)),
+        AMNESIA => Some(Effect::SelfStages(SPD_UP_2)),
+        CALM_MIND => Some(Effect::SelfStages(CALM_MIND_CHANGE)),
+        BULK_UP => Some(Effect::SelfStages(BULK_UP_CHANGE)),
+        DOUBLE_TEAM | MINIMIZE => Some(Effect::SelfStages(EVASION_UP_1)),
         GROWL => Some(Effect::Stages(GROWL_CHANGE)),
+        CHARM | FEATHERDANCE => Some(Effect::Stages(ATK_DOWN_2)),
         LEER | TAIL_WHIP => Some(Effect::Stages(DEFENCE_DOWN)),
-        SAND_ATTACK => Some(Effect::Stages(ACCURACY_DOWN)),
+        SCREECH => Some(Effect::Stages(DEF_DOWN_2)),
+        FAKE_TEARS | METAL_SOUND => Some(Effect::Stages(SPD_DOWN_2)),
+        SAND_ATTACK | FLASH | KINESIS => Some(Effect::Stages(ACCURACY_DOWN)),
+        SWEET_SCENT => Some(Effect::Stages(EVASION_DOWN_1)),
         HELPING_HAND => Some(Effect::Stages(HELPING_HAND_CHANGE)),
-        ABSORB => Some(Effect::Absorb),
+        ABSORB | MEGA_DRAIN | GIGA_DRAIN | LEECH_LIFE => Some(Effect::Absorb),
         LOW_KICK => Some(Effect::LowKick),
         WATER_SPORT => Some(Effect::Sport(Sport::Water)),
         MUD_SPORT => Some(Effect::Sport(Sport::Mud)),
-        // The gate chances are the words the handlers read: `021AA17C` (10), `021AA24C` (10),
-        // `021AA0A4` (10) and `021AA188` (20), read from the overlay.
-        THUNDERSHOCK => Some(Effect::DamageInflict {
+        SUNNY_DAY => Some(Effect::SetWeather(weather::SUNNY)),
+        RAIN_DANCE => Some(Effect::SetWeather(weather::RAIN)),
+        SANDSTORM => Some(Effect::SetWeather(weather::SANDSTORM)),
+        HAIL => Some(Effect::SetWeather(weather::HAIL)),
+        DOUBLE_KICK | BONEMERANG | TWINEEDLE => Some(Effect::MultiHit { min: 2, max: 2 }),
+        DOUBLESLAP | BULLET_SEED | BARRAGE | ARM_THRUST | ICICLE_SPEAR | SPIKE_CANNON
+        | BONE_RUSH | PIN_MISSILE | FURY_ATTACK | FURY_SWIPES | COMET_PUNCH | ROCK_BLAST => {
+            Some(Effect::MultiHit { min: 2, max: 5 })
+        }
+        DRAGON_RAGE => Some(Effect::FixedDamage(FixedDamage::Flat(40))),
+        SONICBOOM => Some(Effect::FixedDamage(FixedDamage::Flat(20))),
+        VACUUM_CUT => Some(Effect::FixedDamage(FixedDamage::Flat(18))),
+        SEISMIC_TOSS | NIGHT_SHADE => Some(Effect::FixedDamage(FixedDamage::UserLevel)),
+        SUPER_FANG => Some(Effect::FixedDamage(FixedDamage::HalfTargetHp)),
+        ENDEAVOR => Some(Effect::FixedDamage(FixedDamage::Endeavor)),
+        TAKE_DOWN | SUBMISSION => Some(Effect::Recoil { denom: 4 }),
+        DOUBLE_EDGE | VOLT_TACKLE => Some(Effect::Recoil { denom: 3 }),
+        RECOVER | SLACK_OFF | SOFTBOILED | MILK_DRINK => Some(Effect::Heal(HealKind::HalfMaxHp)),
+        SYNTHESIS | MORNING_SUN | MOONLIGHT => Some(Effect::Heal(HealKind::WeatherScaled)),
+        REST => Some(Effect::Heal(HealKind::Rest)),
+        REFRESH | AROMATHERAPY | HEAL_BELL => Some(Effect::CureAll),
+        TELEPORT | WARP => Some(Effect::Warp),
+        WHIRLWIND | ROAR | BLOWBACK => Some(Effect::Blowback),
+        THUNDERSHOCK | THUNDERBOLT | THUNDER | THUNDERPUNCH => Some(Effect::DamageInflict {
             chance: 10,
             inflict: Inflict::Paralysis,
         }),
-        EMBER => Some(Effect::DamageInflict {
+        LICK | SPARK | BODY_SLAM | DRAGONBREATH => Some(Effect::DamageInflict {
+            chance: 30,
+            inflict: Inflict::Paralysis,
+        }),
+        EMBER | FLAMETHROWER | FIRE_BLAST | FLAME_WHEEL | FIRE_PUNCH | SACRED_FIRE => {
+            Some(Effect::DamageInflict {
+                chance: 10,
+                inflict: Inflict::Burn,
+            })
+        }
+        POWDER_SNOW | BLIZZARD | ICE_PUNCH | ICE_BEAM => Some(Effect::DamageInflict {
             chance: 10,
-            inflict: Inflict::Burn,
+            inflict: Inflict::Freeze,
+        }),
+        POISON_STING | SLUDGE | SLUDGE_BOMB => Some(Effect::DamageInflict {
+            chance: 30,
+            inflict: Inflict::Poison,
         }),
         BUBBLE => Some(Effect::DamageInflict {
             chance: 10,
+            inflict: Inflict::SpeedDown,
+        }),
+        ROCK_TOMB | MUD_SHOT | ICY_WIND => Some(Effect::DamageInflict {
+            chance: 100,
             inflict: Inflict::SpeedDown,
         }),
         BITE => Some(Effect::DamageInflict {
             chance: 20,
             inflict: Inflict::Flinch,
         }),
-        THUNDER_WAVE | DISABLE => Some(Effect::Inflict(Inflict::Paralysis)),
-        HYPNOSIS => Some(Effect::Inflict(Inflict::Sleep)),
+        ROCK_SLIDE | ASTONISH | EXTRASENSORY | HEADBUTT | STOMP | BONE_SLAP | NEEDLE_ARM
+        | BONE_CLUB => Some(Effect::DamageInflict {
+            chance: 30,
+            inflict: Inflict::Flinch,
+        }),
+        OVERHEAT => Some(Effect::DamageStage {
+            chance: 100,
+            changes: SPA_DOWN_2,
+            on_user: true,
+        }),
+        AURORA_BEAM => Some(Effect::DamageStage {
+            chance: 10,
+            changes: ATK_DOWN_1,
+            on_user: false,
+        }),
+        CRUNCH | SHADOW_BALL => Some(Effect::DamageStage {
+            chance: 20,
+            changes: SPD_DOWN_1,
+            on_user: false,
+        }),
+        PSYCHIC | ACID => Some(Effect::DamageStage {
+            chance: 10,
+            changes: SPD_DOWN_1,
+            on_user: false,
+        }),
+        SILVER_WIND | ANCIENTPOWER => Some(Effect::DamageStage {
+            chance: 10,
+            changes: OMNI_UP_1,
+            on_user: true,
+        }),
+        THUNDER_WAVE | DISABLE | STUN_SPORE | GLARE => Some(Effect::Inflict(Inflict::Paralysis)),
+        HYPNOSIS | LOVELY_KISS | SING | SLEEP_POWDER | GRASSWHISTLE | SPORE => {
+            Some(Effect::Inflict(Inflict::Sleep))
+        }
+        CONFUSE_RAY | SUPERSONIC | SWEET_KISS | TEETER_DANCE | TOTTER => {
+            Some(Effect::Inflict(Inflict::Confuse))
+        }
+        WILL_O_WISP => Some(Effect::Inflict(Inflict::Burn)),
+        POISON_GAS | POISONPOWDER => Some(Effect::Inflict(Inflict::Poison)),
+        TOXIC => Some(Effect::Inflict(Inflict::BadlyPoison)),
+        SAFEGUARD => Some(Effect::Inflict(Inflict::Safeguard)),
+        PETRIFY => Some(Effect::Inflict(Inflict::Petrify)),
+        NO_MOVE_ORB => Some(Effect::Inflict(Inflict::Muzzle)),
+        INVISIFY => Some(Effect::Inflict(Inflict::Invisible)),
+        SHOCKER => Some(Effect::Inflict(Inflict::Terrify)),
+        MOBILE_ORB => Some(Effect::Inflict(Inflict::Mobile)),
+        ODOR_SLEUTH | FORESIGHT => Some(Effect::Inflict(Inflict::Expose)),
+        STRING_SHOT | SCARY_FACE | COTTON_SPORE => Some(Effect::Inflict(Inflict::SpeedDown)),
+        AGILITY | TAILWIND => Some(Effect::Inflict(Inflict::SpeedUp)),
         SMOKESCREEN => Some(Effect::Inflict(Inflict::Whiffer)),
         FOCUS_ENERGY => Some(Effect::Inflict(Inflict::FocusEnergy)),
         RAGE => Some(Effect::Inflict(Inflict::Enraged)),
@@ -238,13 +557,27 @@ pub(crate) fn effect_of(id: u16) -> Option<Effect> {
     }
 }
 
+/// Resolves the effect of `mv`: explicit handler in [`effect_of`], or a standard damaging
+/// / multi-hit effect for any non-zero ROM move with positive `base_power`.
+#[must_use]
+pub(crate) fn effect_for_move(mv: &Move) -> Option<Effect> {
+    if let Some(effect) = effect_of(mv.id) {
+        return Some(effect);
+    }
+    if mv.id != 0 && mv.base_power > 0 {
+        if mv.chained_hits > 1 {
+            return Some(Effect::MultiHit {
+                min: 2,
+                max: mv.chained_hits,
+            });
+        }
+        return Some(Effect::Damage { arg8: ARG8 });
+    }
+    None
+}
+
 /// Applies `changes` to `info` in order. Each stage moves by its change and is kept in 0 to 20.
 /// A change is skipped when `info` has one of its `blocked_by` abilities.
-// shortcut: at a limit the game may print a message and take another path; the message is not
-// modelled, and the notes record no draw there (#421 lead).
-// shortcut: the game also stops a lowering change when the target's status byte `+0xB1` is `0x0E`
-// (`02180798`, which Growl, Leer and Sand-Attack call). The sim has no statuses (#73), so that
-// block is not modelled. Growl's held-item block (Twist Band, `0x0B`) is `blocked_by_held`.
 pub(crate) fn change_stages(info: &mut EntityInfo, changes: &[StageChange], held: Item) {
     for change in changes {
         if change.blocked_by.iter().any(|&id| info.has_ability(id))
@@ -256,6 +589,7 @@ pub(crate) fn change_stages(info: &mut EntityInfo, changes: &[StageChange], held
             Stat::Attack(split) => info.offensive_stages.get_mut(split),
             Stat::Defence(split) => info.defensive_stages.get_mut(split),
             Stat::Accuracy => Some(&mut info.accuracy_stage),
+            Stat::Evasion => Some(&mut info.evasion_stage),
         };
         if let Some(stage) = stage {
             *stage = stage.saturating_add(change.stages).clamp(0, LAST_STAGE);
@@ -706,8 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn absorb_on_a_liquid_ooze_target_is_refused_before_any_draw() {
-        // The ooze branch damages the user through `0217BCA4`, which is not read (see `combat`).
+    fn absorb_on_a_liquid_ooze_target_damages_user() {
         let mv = move_of_power(ABSORB, [100; 3]);
         let t = tables();
         let moves = table(std::slice::from_ref(&mv));
@@ -720,7 +1053,6 @@ mod tests {
         };
         let mut g = battle_with(&mv);
         g.dungeon_mut().unwrap().wild[0].info.abilities = [0x3A, 0];
-        let before = *g.dungeon().unwrap().rng();
         let outcome = g.step_with(
             Command::UseMove {
                 slot: 0,
@@ -728,9 +1060,14 @@ mod tests {
             },
             &data,
         );
-        assert_eq!(outcome, Outcome::NotModelled);
-        assert_eq!(g.dungeon().unwrap().rng(), &before);
-        assert_eq!(wild_hp(&g), 100);
+        assert_eq!(outcome, Outcome::Applied);
+        let dealt = 100 - wild_hp(&g);
+        assert!(dealt > 0);
+        let expected_user_hp = 100 - (i32::from(dealt) / 2).max(1);
+        assert_eq!(
+            i32::from(g.dungeon().unwrap().team()[0].info.hp),
+            expected_user_hp
+        );
     }
 
     #[test]
@@ -1177,5 +1514,176 @@ mod tests {
             focused.dungeon().unwrap().rng()
         );
         assert!(wild_hp(&focused) < wild_hp(&plain));
+    }
+
+    #[test]
+    fn campaign_weather_heal_cure_and_fixed_damage_moves_execute() {
+        for (id, expected_w) in [
+            (SUNNY_DAY, weather::SUNNY),
+            (RAIN_DANCE, weather::RAIN),
+            (SANDSTORM, weather::SANDSTORM),
+            (HAIL, weather::HAIL),
+        ] {
+            let mut g = battle_with(&stat_move(id, [101; 3]));
+            let eff = effect_of(id).unwrap();
+            use_on(&mut g, &stat_move(id, [101; 3]), &eff, Slot::Team(0));
+            assert_eq!(g.dungeon().unwrap().weather(), expected_w);
+        }
+
+        // Recover & weather-scaled Synthesis.
+        let mut g = battle_with(&stat_move(RECOVER, [101; 3]));
+        g.dungeon_mut().unwrap().team[0].info.hp = 10;
+        use_on(
+            &mut g,
+            &stat_move(RECOVER, [101; 3]),
+            &effect_of(RECOVER).unwrap(),
+            Slot::Team(0),
+        );
+        assert_eq!(g.dungeon().unwrap().team()[0].info.hp, 60);
+
+        g.dungeon_mut().unwrap().set_weather(weather::SUNNY, 20);
+        g.dungeon_mut().unwrap().team[0].info.hp = 10;
+        use_on(
+            &mut g,
+            &stat_move(SYNTHESIS, [101; 3]),
+            &effect_of(SYNTHESIS).unwrap(),
+            Slot::Team(0),
+        );
+        assert_eq!(g.dungeon().unwrap().team()[0].info.hp, 85);
+
+        // Rest heals full and sleeps, Aromatherapy cures all.
+        g.dungeon_mut().unwrap().team[0].info.hp = 5;
+        use_on(
+            &mut g,
+            &stat_move(REST, [101; 3]),
+            &effect_of(REST).unwrap(),
+            Slot::Team(0),
+        );
+        assert_eq!(g.dungeon().unwrap().team()[0].info.hp, 100);
+        assert!(g.dungeon().unwrap().team()[0].info.is_asleep());
+        use_on(
+            &mut g,
+            &stat_move(AROMATHERAPY, [101; 3]),
+            &effect_of(AROMATHERAPY).unwrap(),
+            Slot::Team(0),
+        );
+        assert!(!g.dungeon().unwrap().team()[0].info.is_asleep());
+
+        // Fixed damage: Dragon Rage (40), Seismic Toss (level 10), Super Fang (half HP).
+        let mut g = battle_with(&stat_move(DRAGON_RAGE, [101; 3]));
+        use_on(
+            &mut g,
+            &stat_move(DRAGON_RAGE, [101; 3]),
+            &effect_of(DRAGON_RAGE).unwrap(),
+            Slot::Wild(0),
+        );
+        assert_eq!(wild_hp(&g), 60);
+        use_on(
+            &mut g,
+            &stat_move(SEISMIC_TOSS, [101; 3]),
+            &effect_of(SEISMIC_TOSS).unwrap(),
+            Slot::Wild(0),
+        );
+        assert_eq!(wild_hp(&g), 50);
+        use_on(
+            &mut g,
+            &stat_move(SUPER_FANG, [101; 3]),
+            &effect_of(SUPER_FANG).unwrap(),
+            Slot::Wild(0),
+        );
+        assert_eq!(wild_hp(&g), 25);
+    }
+
+    #[test]
+    fn recoil_multihit_stages_expose_warp_blowback_and_fallback_moves_work() {
+        // Recoil (Double-Edge): wild takes damage and leader takes damage / 3 recoil.
+        let mut g = battle_with(&move_of_power(DOUBLE_EDGE, [100; 3]));
+        use_on(
+            &mut g,
+            &move_of_power(DOUBLE_EDGE, [100; 3]),
+            &effect_of(DOUBLE_EDGE).unwrap(),
+            Slot::Wild(0),
+        );
+        assert!(wild_hp(&g) < 100);
+        assert!(g.dungeon().unwrap().team()[0].info.hp < 100);
+
+        // Multi-hit (Double Kick): strikes twice vs single Strike.
+        let mut multi = battle_with(&move_of_power(DOUBLE_KICK, [100; 3]));
+        let mut single = battle_with(&move_of_power(0x09A, [100; 3]));
+        use_on(
+            &mut multi,
+            &move_of_power(DOUBLE_KICK, [100; 3]),
+            &effect_of(DOUBLE_KICK).unwrap(),
+            Slot::Wild(0),
+        );
+        use_on(
+            &mut single,
+            &move_of_power(0x09A, [100; 3]),
+            &effect_of(0x09A).unwrap(),
+            Slot::Wild(0),
+        );
+        assert!(wild_hp(&multi) < wild_hp(&single));
+
+        // Evasion & Expose & Overheat self SpA drop.
+        let mut g = battle_with(&stat_move(DOUBLE_TEAM, [101; 3]));
+        use_on(
+            &mut g,
+            &stat_move(DOUBLE_TEAM, [101; 3]),
+            &effect_of(DOUBLE_TEAM).unwrap(),
+            Slot::Team(0),
+        );
+        assert_eq!(g.dungeon().unwrap().team()[0].info.evasion_stage, 11);
+
+        g.dungeon_mut().unwrap().wild[0].info.evasion_stage = 15;
+        use_on(
+            &mut g,
+            &stat_move(ODOR_SLEUTH, [100; 3]),
+            &effect_of(ODOR_SLEUTH).unwrap(),
+            Slot::Wild(0),
+        );
+        assert!(g.dungeon().unwrap().wild()[0].info.exposed);
+        assert_eq!(g.dungeon().unwrap().wild()[0].info.evasion_stage, 10);
+
+        use_on(
+            &mut g,
+            &move_of_power(OVERHEAT, [100; 3]),
+            &effect_of(OVERHEAT).unwrap(),
+            Slot::Wild(0),
+        );
+        assert_eq!(g.dungeon().unwrap().team()[0].info.offensive_stages[1], 8);
+
+        // Blowback & Warp move targets across open floor tiles.
+        let mut g = battle_with(&stat_move(ROAR, [100; 3]));
+        for x in 6..=15 {
+            g.dungeon_mut()
+                .unwrap()
+                .floor
+                .tile_mut(x, 5)
+                .unwrap()
+                .terrain = crate::floor::TERRAIN_FLOOR;
+        }
+        use_on(
+            &mut g,
+            &stat_move(ROAR, [100; 3]),
+            &effect_of(ROAR).unwrap(),
+            Slot::Wild(0),
+        );
+        assert_eq!(g.dungeon().unwrap().wild()[0].pos, (15, 5));
+
+        use_on(
+            &mut g,
+            &stat_move(TELEPORT, [101; 3]),
+            &effect_of(TELEPORT).unwrap(),
+            Slot::Team(0),
+        );
+        let lpos = g.dungeon().unwrap().team()[0].pos;
+        assert_ne!(lpos, (15, 5));
+
+        // effect_for_move resolves unported damaging move IDs with positive base_power.
+        let generic = crate::combat::tests::move_of(0x110, 15, 1, [100; 3], 0);
+        assert_eq!(
+            effect_for_move(&generic),
+            Some(Effect::Damage { arg8: ARG8 })
+        );
     }
 }

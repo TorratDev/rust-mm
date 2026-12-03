@@ -8,6 +8,8 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 mod ai;
+pub mod campaign_missions;
+pub mod campaign_script;
 pub mod combat;
 pub mod command;
 pub mod floor;
@@ -16,6 +18,7 @@ pub mod item_use;
 pub mod items;
 pub mod missions;
 mod move_effects;
+pub mod progression;
 pub mod rng;
 pub mod script;
 pub mod shop;

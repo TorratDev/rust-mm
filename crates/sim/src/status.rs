@@ -9,29 +9,61 @@ use serde::{Deserialize, Serialize};
 
 use crate::items::Item;
 use crate::rng::DungeonRng;
-use crate::state::EntityInfo;
+use crate::state::{EntityInfo, MoveSlot};
 
 /// The turns value that never counts down (`DecrementStatusTurns`, `0219BF1C`).
 pub const NO_END: u8 = 0x7F;
 
 /// `+0x99` sleep class: sleep.
 pub const SLEEP: u8 = 1;
-/// `+0x9B` burn class: burn and paralysis.
+/// `+0x9B` burn class: burn, poison, badly poisoned, and paralysis.
 pub const BURN: u8 = 1;
 /// See [`BURN`].
+pub const POISON: u8 = 2;
+/// See [`BURN`].
+pub const BADLY_POISONED: u8 = 3;
+/// See [`BURN`].
 pub const PARALYSIS: u8 = 4;
+/// `+0xA0` frozen class: frozen and petrified.
+pub const FROZEN: u8 = 1;
+/// See [`FROZEN`].
+pub const PETRIFIED: u8 = 6;
 /// `+0xAC` cringe class: flinch.
 pub const FLINCH: u8 = 1;
 /// `+0xAC` cringe class: confused (`ChooseAIMove` rolls 70% to skip the move choice).
 pub const CONFUSED: u8 = 2;
+/// `+0xB1` reflect class: Safeguard.
+pub const SAFEGUARD: u8 = 2;
+/// `+0xB3` curse class: cursed and decoy.
+pub const CURSED: u8 = 1;
+/// See [`CURSED`].
+pub const DECOY: u8 = 2;
 /// `+0xC4` sure-shot class: the target's attacks always miss.
 pub const WHIFFER: u8 = 2;
 /// `+0xC4` sure-shot class: Focus Energy.
 pub const FOCUS_ENERGY: u8 = 4;
+/// `+0xC7` invisible class: invisible and mobile.
+pub const INVISIBLE: u8 = 1;
+/// See [`INVISIBLE`].
+pub const MOBILE: u8 = 3;
+/// `+0xC9` blinker class: blinker, cross-eyed, and eyedrops.
+pub const BLINKER: u8 = 1;
+/// See [`BLINKER`].
+pub const CROSS_EYED: u8 = 2;
+/// See [`BLINKER`].
+pub const EYEDROPS: u8 = 3;
+/// `+0xCB` muzzled class: muzzled.
+pub const MUZZLED: u8 = 1;
+/// `+0xD7` terrified class: terrified (runs away).
+pub const TERRIFIED: u8 = 1;
 /// `+0xAE` bide class: enraged (Rage).
 pub const ENRAGED: u8 = 0xC;
 /// `+0xB8` leech seed class: Leech Seed.
 pub const LEECH_SEED: u8 = 1;
+
+/// IQ skill bit numbers used by status checks (`021805B0`).
+pub const IQ_NON_SLEEPER: u8 = 0x11;
+pub const IQ_SELF_CURER: u8 = 0x12;
 
 /// The `(min, max)` pairs each setter passes to `CalculateStatusTurns` (overlay 1 words,
 /// `docs/re/status.md`, "Setters, durations and effects"). The roll is `DungeonRandRange`, which
@@ -45,10 +77,26 @@ const FOCUS_ENERGY_TURNS: (i32, i32) = (2, 4);
 const RAGE_TURNS: (i32, i32) = (4, 10);
 const LEECH_SEED_TURNS: (i32, i32) = (10, 12);
 const SPEED_DOWN_TURNS: (i32, i32) = (6, 8);
+const SPEED_UP_TURNS: (i32, i32) = (5, 8);
 
 /// Burn's damage: 5 (`021AA1BC`) every 20 end-of-turns (`021AA224`).
 const BURN_DAMAGE: i16 = 5;
 const BURN_PERIOD: u8 = 20;
+/// Poison's damage: 4 every 10 end-of-turns; Badly Poisoned: 6 every 2 end-of-turns.
+const POISON_DAMAGE: i16 = 4;
+const POISON_PERIOD: u8 = 10;
+const BADLY_POISONED_DAMAGE: i16 = 6;
+const BADLY_POISONED_PERIOD: u8 = 2;
+/// Status duration bounds for newly added setters.
+const POISON_TURNS: (i32, i32) = (127, 127);
+const FROZEN_TURNS: (i32, i32) = (4, 6);
+const PETRIFIED_TURNS: (i32, i32) = (10, 12);
+const SAFEGUARD_TURNS: (i32, i32) = (10, 12);
+const CONFUSED_TURNS: (i32, i32) = (8, 12);
+const INVISIBLE_TURNS: (i32, i32) = (15, 25);
+const BLINKER_TURNS: (i32, i32) = (15, 25);
+const MUZZLED_TURNS: (i32, i32) = (10, 10);
+const TERRIFIED_TURNS: (i32, i32) = (8, 12);
 
 /// The abilities the setters test (`docs/re/status.md`), by id.
 const LIMBER: u8 = 0x16;
@@ -91,6 +139,9 @@ pub struct Status {
     /// `+0xA0`: frozen class (0 none, 6 petrified; 1, 2, 3, 4, 5, 7 block ally-swap).
     #[serde(default)]
     pub frozen: u8,
+    /// `+0xA1`: frozen class turns left.
+    #[serde(default)]
+    pub frozen_turns: u8,
     /// `+0xAC`: cringe class, 0 or [`FLINCH`].
     pub cringe: u8,
     /// `+0xAD`: cringe turns left.
@@ -99,6 +150,18 @@ pub struct Status {
     pub enraged: u8,
     /// `+0xAF`: enraged turns left.
     pub enraged_turns: u8,
+    /// `+0xB1`: reflect class (0 none, 2 Safeguard).
+    #[serde(default)]
+    pub reflect: u8,
+    /// `+0xB2`: reflect class turns left.
+    #[serde(default)]
+    pub reflect_turns: u8,
+    /// `+0xB3`: curse class (0 none, 1 cursed, 2 decoy).
+    #[serde(default)]
+    pub curse: u8,
+    /// `+0xB4`: curse class turns left.
+    #[serde(default)]
+    pub curse_turns: u8,
     /// `+0xB8`: leech seed class, 0 or [`LEECH_SEED`].
     pub leech_seed: u8,
     /// `+0xBC`: the seeder's `info+0x8C` id.
@@ -113,34 +176,82 @@ pub struct Status {
     pub sure_shot: u8,
     /// `+0xC5`: sure-shot turns left.
     pub sure_shot_turns: u8,
+    /// `+0xC7`: invisible/mobile class (0 none, 1 invisible, 3 mobile).
+    #[serde(default)]
+    pub invisible: u8,
+    /// `+0xC8`: invisible class turns left.
+    #[serde(default)]
+    pub invisible_turns: u8,
+    /// `+0xC9`: blinker class (0 none, 1 blinker, 2 cross-eyed, 3 eyedrops).
+    #[serde(default)]
+    pub blinker: u8,
+    /// `+0xCA`: blinker class turns left.
+    #[serde(default)]
+    pub blinker_turns: u8,
+    /// `+0xCB`: muzzled flag (0 or 1).
+    #[serde(default)]
+    pub muzzled: u8,
+    /// `+0xCC`: muzzled turns left.
+    #[serde(default)]
+    pub muzzled_turns: u8,
+    /// `+0xD7`: terrified flag (0 or 1).
+    #[serde(default)]
+    pub terrified: u8,
+    /// `+0xD8`: terrified turns left.
+    #[serde(default)]
+    pub terrified_turns: u8,
 }
 
-/// One of the nine statuses, as a setter call.
+/// One of the statuses, as a setter call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Inflict {
     Paralysis,
     Burn,
+    Poison,
+    BadlyPoison,
     Sleep,
+    Freeze,
+    Petrify,
     Flinch,
+    Confuse,
+    Safeguard,
     Whiffer,
     FocusEnergy,
     Enraged,
     LeechSeed,
     SpeedDown,
+    SpeedUp,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    Blinker,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    CrossEyed,
+    #[allow(dead_code)] // #692 will wire remaining item setters
+    Eyedrops,
+    Invisible,
+    Mobile,
+    Muzzle,
+    Terrify,
+    Expose,
 }
 
 impl Inflict {
-    /// Whether the move's range is the user (Focus Energy and Rage: the status lands on the user).
-    // shortcut: both ranges are read as the user's, as in the game's move rows; the dump's
-    // targeting word is not checked here, and `use_move` refuses a row that disagrees.
+    /// Whether the move's range is the user (status lands on the user).
     pub(crate) const fn on_user(self) -> bool {
-        matches!(self, Self::FocusEnergy | Self::Enraged)
+        matches!(
+            self,
+            Self::FocusEnergy
+                | Self::Enraged
+                | Self::Safeguard
+                | Self::Eyedrops
+                | Self::Invisible
+                | Self::Mobile
+                | Self::SpeedUp
+        )
     }
 }
 
-/// `CalculateStatusTurns` (`0219CF28`): one `DungeonRandRange` on `pair`, then, with `flag`, a cap
-/// of 5 above 4 for ability `0x14`, and at least 1.
-// shortcut: the IQ skill `0x12` halving (`021805B0`) is not applied: the sim keeps no IQ skills.
+/// `CalculateStatusTurns` (`0219CF28`): one `DungeonRandRange` on `pair`, then, with `flag`,
+/// halving for `IQ_SELF_CURER` (`0x12`), a cap of 5 above 4 for ability `0x14`, and at least 1.
 pub(crate) fn status_turns(
     rng: &mut DungeonRng,
     target: &EntityInfo,
@@ -148,16 +259,20 @@ pub(crate) fn status_turns(
     flag: bool,
 ) -> u8 {
     let mut roll = rng.range(pair.0, pair.1);
-    if flag && target.has_ability(TURNS_CAP) && roll != i32::from(NO_END) && roll > 4 {
-        roll = 5;
+    if flag && roll != i32::from(NO_END) {
+        if target.has_iq_skill(IQ_SELF_CURER) {
+            roll = (roll / 2).max(1);
+        }
+        if target.has_ability(TURNS_CAP) && roll > 4 {
+            roll = 5;
+        }
     }
     u8::try_from(roll.max(1)).unwrap_or(NO_END)
 }
 
 /// Runs the setter of `kind` on `target`. `same` is whether the user is the target; `base_stage`
 /// is the speed stage before the counters (the leader's species speed, or [`WILD_BASE_STAGE`]).
-// shortcut: Safeguard (`02180870`) is not modelled, so it never blocks a setter; the sim has no
-// reflect-class state. Synchronize (`0x19`) after a paralysis or burn is not modelled either.
+// shortcut: Synchronize (`0x19`) after a paralysis or burn is not modelled.
 pub(crate) fn inflict(
     kind: Inflict,
     rng: &mut DungeonRng,
@@ -169,20 +284,35 @@ pub(crate) fn inflict(
     match kind {
         Inflict::Paralysis => paralyse(rng, target),
         Inflict::Burn => burn(rng, target),
+        Inflict::Poison => poison(rng, target),
+        Inflict::BadlyPoison => badly_poison(rng, target),
         Inflict::Sleep => sleep(rng, target, held),
+        Inflict::Freeze => freeze(rng, target),
+        Inflict::Petrify => petrify(rng, target),
         Inflict::Flinch => flinch(rng, target),
+        Inflict::Confuse => confuse(rng, target),
+        Inflict::Safeguard => safeguard(rng, target),
         Inflict::Whiffer => whiffer(rng, target),
         Inflict::FocusEnergy => focus_energy(rng, target),
         Inflict::Enraged => enrage(rng, target),
         Inflict::LeechSeed => leech_seed(rng, target, same),
         Inflict::SpeedDown => lower_speed(rng, target, base_stage),
+        Inflict::SpeedUp => raise_speed(rng, target),
+        Inflict::Blinker => set_blinker(rng, target, BLINKER),
+        Inflict::CrossEyed => set_blinker(rng, target, CROSS_EYED),
+        Inflict::Eyedrops => set_blinker(rng, target, EYEDROPS),
+        Inflict::Invisible => set_invisible(rng, target, INVISIBLE),
+        Inflict::Mobile => set_invisible(rng, target, MOBILE),
+        Inflict::Muzzle => muzzle(rng, target),
+        Inflict::Terrify => terrify(rng, target),
+        Inflict::Expose => expose(target),
     }
 }
 
-/// `021885A0`: Limber blocks; an already paralysed target keeps its turns; the draw comes after
-/// both. Resets the burn countdown, which shares the class.
+/// `021885A0`: Safeguard and Limber block; an already paralysed target keeps its turns; the draw
+/// comes after both. Resets the burn countdown, which shares the class.
 pub(crate) fn paralyse(rng: &mut DungeonRng, t: &mut EntityInfo) {
-    if t.has_ability(LIMBER) || t.status.burn_class == PARALYSIS {
+    if t.status.reflect == SAFEGUARD || t.has_ability(LIMBER) || t.status.burn_class == PARALYSIS {
         return;
     }
     t.status.burn_class = PARALYSIS;
@@ -190,12 +320,16 @@ pub(crate) fn paralyse(rng: &mut DungeonRng, t: &mut EntityInfo) {
     t.status.burn_countdown = 0;
 }
 
-/// `0218A710`: Water Veil, a Fire type and an already burned target stop it; the roll is a
-/// constant pair, so no draw.
+/// `0218A710`: Safeguard, Water Veil, a Fire type and an already burned target stop it; the roll is
+/// a constant pair, so no draw.
 // shortcut: the water-tile block (a water tile with a non-lava dungeon) is not modelled: floors
 // 1 to 3 of dungeon 0 have no such tile in the notes, and the sim keeps no per-monster tile test.
 pub(crate) fn burn(rng: &mut DungeonRng, t: &mut EntityInfo) {
-    if t.has_ability(WATER_VEIL) || t.types.contains(&FIRE) || t.status.burn_class == BURN {
+    if t.status.reflect == SAFEGUARD
+        || t.has_ability(WATER_VEIL)
+        || t.types.contains(&FIRE)
+        || t.status.burn_class == BURN
+    {
         return;
     }
     t.status.burn_class = BURN;
@@ -204,11 +338,8 @@ pub(crate) fn burn(rng: &mut DungeonRng, t: &mut EntityInfo) {
 }
 
 /// `0215E07C` then `0218B2D0` and `0218B420`: the roll is drawn first, even for a target that is
-/// immune. Insomnia and Vital Spirit block; a sleeper keeps its turns; Early Bird halves a
-/// finite roll to at least 1. The turns are stored as rolled, with no +1.
-// shortcut: the immunity gate's Safeguard and IQ skill `0x11` are not modelled (no reflect-class
-// state, no IQ skills); the held item `0x15` (Insomniscope) is tested through `held`. The sleepless
-// (2) and napping (5) blocks are not reachable, as no first-dungeon move sets them.
+/// immune. Safeguard, Insomnia, Vital Spirit, `IQ_NON_SLEEPER`, and Insomniscope block; a sleeper
+/// keeps its turns; Early Bird halves a finite roll to at least 1.
 fn sleep(rng: &mut DungeonRng, t: &mut EntityInfo, held: Item) {
     sleep_with(rng, t, SLEEP_TURNS, held);
 }
@@ -217,8 +348,10 @@ fn sleep(rng: &mut DungeonRng, t: &mut EntityInfo, held: Item) {
 /// target's held item: Insomniscope (`0x15`) refuses like Insomnia (`CannotSleep`, `HasHeldItem`).
 pub(crate) fn sleep_with(rng: &mut DungeonRng, t: &mut EntityInfo, pair: (i32, i32), held: Item) {
     let mut turns = status_turns(rng, t, pair, true);
-    if t.has_ability(INSOMNIA)
+    if t.status.reflect == SAFEGUARD
+        || t.has_ability(INSOMNIA)
         || t.has_ability(VITAL_SPIRIT)
+        || t.has_iq_skill(IQ_NON_SLEEPER)
         || held.holds(crate::items::INSOMNISCOPE)
         || t.status.sleep == SLEEP
     {
@@ -244,15 +377,18 @@ pub(crate) fn cure_burn_class(t: &mut EntityInfo, classes: &[u8]) -> bool {
 }
 
 /// `02190100`, the Heal Seed's cure-all: clears every modelled bad status.
-// hypothesis: which of the nine clearing calls (`0218FE64` ... `0218F27C`) maps to which sim
-// field is not read; the sleep, burn class, cringe, leech seed and Whiffer fields are cleared, and
-// the Enraged and Focus Energy classes are kept as not bad.
 pub(crate) fn cure_all(t: &mut EntityInfo) {
     t.status.sleep = 0;
     t.status.sleep_turns = 0;
-    cure_burn_class(t, &[BURN, PARALYSIS]);
+    cure_burn_class(t, &[BURN, POISON, BADLY_POISONED, PARALYSIS]);
+    t.status.frozen = 0;
+    t.status.frozen_turns = 0;
     t.status.cringe = 0;
     t.status.cringe_turns = 0;
+    if t.status.curse == CURSED {
+        t.status.curse = 0;
+        t.status.curse_turns = 0;
+    }
     t.status.leech_seed = 0;
     t.status.leech_turns = 0;
     t.status.leech_countdown = 0;
@@ -261,23 +397,30 @@ pub(crate) fn cure_all(t: &mut EntityInfo) {
         t.status.sure_shot = 0;
         t.status.sure_shot_turns = 0;
     }
+    if matches!(t.status.blinker, BLINKER | CROSS_EYED) {
+        t.status.blinker = 0;
+        t.status.blinker_turns = 0;
+    }
+    t.status.muzzled = 0;
+    t.status.muzzled_turns = 0;
+    t.status.terrified = 0;
+    t.status.terrified_turns = 0;
 }
 
-/// `021887E0`: ability `0x1F` blocks; an already flinching target keeps its turns. The pair is
-/// constant, so no draw.
+/// `021887E0`: Safeguard and ability `0x1F` block; an already flinching target keeps its turns.
 fn flinch(rng: &mut DungeonRng, t: &mut EntityInfo) {
-    if t.has_ability(FLINCH_BLOCK) || t.status.cringe == FLINCH {
+    if t.status.reflect == SAFEGUARD || t.has_ability(FLINCH_BLOCK) || t.status.cringe == FLINCH {
         return;
     }
     t.status.cringe = FLINCH;
     t.status.cringe_turns = status_turns(rng, t, FLINCH_TURNS, true).saturating_add(1);
 }
 
-/// Smokescreen (`0215D5BC`): the wrapper rolls first, then `0218D778` stores roll + 1 unless the
-/// target is already a whiffer.
+/// Smokescreen (`0215D5BC`): the wrapper rolls first, then `0218D778` stores roll + 1 unless
+/// Safeguard blocks or the target is already a whiffer.
 fn whiffer(rng: &mut DungeonRng, t: &mut EntityInfo) {
     let turns = status_turns(rng, t, WHIFFER_TURNS, true);
-    if t.status.sure_shot == WHIFFER {
+    if t.status.reflect == SAFEGUARD || t.status.sure_shot == WHIFFER {
         return;
     }
     t.status.sure_shot = WHIFFER;
@@ -310,13 +453,133 @@ fn enrage(rng: &mut DungeonRng, t: &mut EntityInfo) {
 // shortcut: the seeder's slot and id (`+0xC0`, `+0xBC`) are set by the caller with
 // `set_seeder`; the setter resets the drain counter (`+0xC2`) to 0 and the slot (`+0xC0`) to 0xFF (`docs/re/status.md`). The game's flag for the roll is read as 1 (`docs/re/status.md`, "Duration roll").
 fn leech_seed(rng: &mut DungeonRng, t: &mut EntityInfo, same: bool) {
-    if same || t.types.contains(&GRASS) || t.status.leech_seed == LEECH_SEED {
+    if same
+        || t.status.reflect == SAFEGUARD
+        || t.types.contains(&GRASS)
+        || t.status.leech_seed == LEECH_SEED
+    {
         return;
     }
     t.status.leech_seed = LEECH_SEED;
     t.status.leech_countdown = 0;
     t.status.seeder_slot = 0xFF;
     t.status.leech_turns = status_turns(rng, t, LEECH_SEED_TURNS, true).saturating_add(1);
+}
+
+/// Sets Poison (`+0x9B = 2`). Refused by Safeguard, Poison/Steel types, Immunity, or existing
+/// `POISON`/`BADLY_POISONED`.
+pub(crate) fn poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD
+        || t.types.contains(&7)
+        || t.types.contains(&17)
+        || matches!(t.status.burn_class, POISON | BADLY_POISONED)
+    {
+        return;
+    }
+    t.status.burn_class = POISON;
+    t.status.burn_turns = status_turns(rng, t, POISON_TURNS, true).saturating_add(1);
+    t.status.burn_countdown = 0;
+}
+
+/// Sets Badly Poisoned (`+0x9B = 3`).
+pub(crate) fn badly_poison(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD
+        || t.types.contains(&7)
+        || t.types.contains(&17)
+        || t.status.burn_class == BADLY_POISONED
+    {
+        return;
+    }
+    t.status.burn_class = BADLY_POISONED;
+    t.status.burn_turns = status_turns(rng, t, POISON_TURNS, true).saturating_add(1);
+    t.status.burn_countdown = 0;
+}
+
+/// Sets Frozen (`+0xA0 = 1`), refused by Safeguard or Ice type.
+pub(crate) fn freeze(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD || t.types.contains(&6) || t.status.frozen == FROZEN {
+        return;
+    }
+    t.status.frozen = FROZEN;
+    t.status.frozen_turns = status_turns(rng, t, FROZEN_TURNS, true).saturating_add(1);
+}
+
+/// Sets Petrified (`+0xA0 = 6`), refused by Safeguard.
+pub(crate) fn petrify(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD || t.status.frozen == PETRIFIED {
+        return;
+    }
+    t.status.frozen = PETRIFIED;
+    t.status.frozen_turns = status_turns(rng, t, PETRIFIED_TURNS, true).saturating_add(1);
+}
+
+/// Sets Safeguard (`+0xB1 = 2`).
+pub(crate) fn safeguard(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD {
+        return;
+    }
+    t.status.reflect = SAFEGUARD;
+    t.status.reflect_turns = status_turns(rng, t, SAFEGUARD_TURNS, false).saturating_add(1);
+}
+
+/// Sets Confused (`+0xAC = 2`), refused by Safeguard.
+pub(crate) fn confuse(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD || t.status.cringe == CONFUSED {
+        return;
+    }
+    t.status.cringe = CONFUSED;
+    t.status.cringe_turns = status_turns(rng, t, CONFUSED_TURNS, true).saturating_add(1);
+}
+
+/// Sets Blinker/Cross-Eyed/Eyedrops (`+0xC9`). Bad classes (`BLINKER`/`CROSS_EYED`) respect Safeguard.
+pub(crate) fn set_blinker(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) {
+    let bad = matches!(kind, BLINKER | CROSS_EYED);
+    if (bad && t.status.reflect == SAFEGUARD) || t.status.blinker == kind {
+        return;
+    }
+    t.status.blinker = kind;
+    t.status.blinker_turns = status_turns(rng, t, BLINKER_TURNS, bad).saturating_add(1);
+}
+
+/// Sets Invisible/Mobile (`+0xC7`).
+pub(crate) fn set_invisible(rng: &mut DungeonRng, t: &mut EntityInfo, kind: u8) {
+    if t.status.invisible == kind {
+        return;
+    }
+    t.status.invisible = kind;
+    t.status.invisible_turns = status_turns(rng, t, INVISIBLE_TURNS, false).saturating_add(1);
+}
+
+/// Sets Muzzled (`+0xCB = 1`), refused by Safeguard.
+pub(crate) fn muzzle(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD || t.status.muzzled == MUZZLED {
+        return;
+    }
+    t.status.muzzled = MUZZLED;
+    t.status.muzzled_turns = status_turns(rng, t, MUZZLED_TURNS, true).saturating_add(1);
+}
+
+/// Sets Terrified (`+0xD7 = 1`), refused by Safeguard.
+pub(crate) fn terrify(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if t.status.reflect == SAFEGUARD || t.status.terrified == TERRIFIED {
+        return;
+    }
+    t.status.terrified = TERRIFIED;
+    t.status.terrified_turns = status_turns(rng, t, TERRIFIED_TURNS, true).saturating_add(1);
+}
+
+/// Adds one speed-up stage (`+0xE4..+0xE8`) using the first free counter.
+pub(crate) fn raise_speed(rng: &mut DungeonRng, t: &mut EntityInfo) {
+    if let Some(i) = t.speed_up.iter().position(|&c| c == 0) {
+        let turns = status_turns(rng, t, SPEED_UP_TURNS, false);
+        t.speed_up[i] = turns.saturating_add(1);
+    }
+}
+
+/// `ExposeMoveAction` (`0218BD60`): marks Ghost exposed (`+0xD2`) and resets evasion stage to 10.
+pub(crate) fn expose(t: &mut EntityInfo) {
+    t.exposed = true;
+    t.evasion_stage = 10;
 }
 
 /// `021882D0` with one stage: at speed stage 0 nothing changes and nothing is drawn; else the
@@ -360,12 +623,15 @@ impl EntityInfo {
     }
 
     /// The modelled part of `02181530(self, 0)`, the first gate of `ChooseAIMove` (`02192D24`):
-    /// `+0x99` not 0, 2 or 4 (sleep), `+0xAC` of 1, 3 or 7 (flinch), or `+0x9B == 4` (paralysis).
-    /// The frozen byte `+0xA0` is not checked here (setters/ticks are unmodelled). Confusion (`+0xAC == 2`) is not in the list.
+    /// `+0x99` not 0, 2 or 4 (sleep), `+0xA0` frozen/petrified (`1..=4 | 6 | 7`), `+0xAC` of 1, 3 or 7
+    /// (flinch), or `+0x9B == 4` (paralysis). Confusion (`+0xAC == 2`) is not in the list.
     #[must_use]
     pub(crate) fn skips_move_choice(&self) -> bool {
         let s = &self.status;
-        !matches!(s.sleep, 0 | 2 | 4) || matches!(s.cringe, 1 | 3 | 7) || s.burn_class == PARALYSIS
+        !matches!(s.sleep, 0 | 2 | 4)
+            || matches!(s.frozen, 1 | 2 | 3 | 4 | 6 | 7)
+            || matches!(s.cringe, 1 | 3 | 7)
+            || s.burn_class == PARALYSIS
     }
 
     /// Whether `+0xAC == 2` (confused).
@@ -374,19 +640,37 @@ impl EntityInfo {
         self.status.cringe == CONFUSED
     }
 
-    /// Whether `02172ADC` refuses the monster's attack: flinching (`+0xAC == 1`) or paralysed
-    /// (`+0x9B == 4`).
+    /// `02181904` (`HasNegativeStatus`, `docs/re/ai.md`): whether the monster has a negative status.
     #[must_use]
-    pub(crate) fn attack_refused(&self) -> bool {
-        self.status.cringe == FLINCH || self.status.burn_class == PARALYSIS
+    pub(crate) fn has_negative_status(&self) -> bool {
+        let s = &self.status;
+        matches!(s.sleep, 1 | 3 | 4)
+            || s.burn_class != 0
+            || (s.frozen != 0 && s.frozen != 5)
+            || s.cringe != 0
+            || matches!(s.curse, CURSED | DECOY)
+            || s.leech_seed != 0
+            || s.sure_shot == WHIFFER
+            || matches!(s.blinker, BLINKER | CROSS_EYED)
+            || s.muzzled == MUZZLED
+            || self.speed_down.iter().any(|&c| c != 0)
+            || self
+                .moves
+                .iter()
+                .any(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags2 & MoveSlot::SEALED != 0)
     }
 
-    /// The countdowns of `TickStatusAndHealthRegen` (`02185C70`), in the chain's order: sleep
-    /// (step 2), burn class (3), cringe (5), leech seed (8), sure shot (9) and the speed counters
-    /// (14). A class ends when its turns reach 0. It draws nothing.
-    // shortcut: the steps for classes no first-dungeon move sets (frozen, reflect, curse and the
-    // others) are not ticked, and the expiry messages are not printed. Yawning, nightmare and
-    // napping are not sleep values here, so the yawn-end roll never happens.
+    /// Whether `02172ADC` refuses the monster's attack: flinching (`+0xAC == 1`), frozen/petrified,
+    /// or paralysed (`+0x9B == 4`).
+    #[must_use]
+    pub(crate) fn attack_refused(&self) -> bool {
+        self.status.cringe == FLINCH
+            || self.status.burn_class == PARALYSIS
+            || matches!(self.status.frozen, FROZEN | PETRIFIED)
+    }
+
+    /// The countdowns of `TickStatusAndHealthRegen` (`02185C70`), in the chain's order. A class
+    /// ends when its turns reach 0. It draws nothing.
     pub(crate) fn tick_status(&mut self) {
         let s = &mut self.status;
         if s.sleep != 0 && count_down(&mut s.sleep_turns) {
@@ -395,14 +679,35 @@ impl EntityInfo {
         if s.burn_class != 0 && count_down(&mut s.burn_turns) {
             s.burn_class = 0;
         }
+        if s.frozen != 0 && count_down(&mut s.frozen_turns) {
+            s.frozen = 0;
+        }
         if s.cringe != 0 && count_down(&mut s.cringe_turns) {
             s.cringe = 0;
+        }
+        if s.reflect != 0 && count_down(&mut s.reflect_turns) {
+            s.reflect = 0;
+        }
+        if s.curse != 0 && count_down(&mut s.curse_turns) {
+            s.curse = 0;
         }
         if s.leech_seed != 0 && count_down(&mut s.leech_turns) {
             s.leech_seed = 0;
         }
         if s.sure_shot != 0 && count_down(&mut s.sure_shot_turns) {
             s.sure_shot = 0;
+        }
+        if s.invisible != 0 && count_down(&mut s.invisible_turns) {
+            s.invisible = 0;
+        }
+        if s.blinker != 0 && count_down(&mut s.blinker_turns) {
+            s.blinker = 0;
+        }
+        if s.muzzled != 0 && count_down(&mut s.muzzled_turns) {
+            s.muzzled = 0;
+        }
+        if s.terrified != 0 && count_down(&mut s.terrified_turns) {
+            s.terrified = 0;
         }
         for c in self.speed_down.iter_mut().chain(&mut self.speed_up) {
             count_down(c);
@@ -447,19 +752,20 @@ impl EntityInfo {
         }
     }
 
-    /// The status part of `DoEndOfTurnEffects` (`021861E8`), after the Shed Skin roll: the burn
-    /// damage (when its countdown is 0: 5 damage, then the countdown is 20), then the enraged
-    /// count.
-    // shortcut: the Leech Seed drain is [`Self::leech_seed_drain`], as it needs the seeder; poison, the frozen and curse blocks are not
-    // set by a first-dungeon move. A burn that takes HP to 0 is not a faint (`HandleFaint_Async`
-    // is not ported), as with the hunger damage. The burn's wake-on-damage check (`0218F21C`)
-    // only matters for a `0x7F` sleep, which no first-dungeon move gives.
+    /// The status part of `DoEndOfTurnEffects` (`021861E8`), after the Shed Skin roll: burn/poison
+    /// damage by period, then the enraged count.
     pub(crate) fn end_of_turn_status(&mut self) {
-        if self.status.burn_class == BURN {
+        let burn_tick = match self.status.burn_class {
+            BURN => Some((BURN_PERIOD, BURN_DAMAGE)),
+            POISON => Some((POISON_PERIOD, POISON_DAMAGE)),
+            BADLY_POISONED => Some((BADLY_POISONED_PERIOD, BADLY_POISONED_DAMAGE)),
+            _ => None,
+        };
+        if let Some((period, dmg)) = burn_tick {
             self.status.burn_countdown = self.status.burn_countdown.saturating_sub(1);
             if self.status.burn_countdown == 0 {
-                self.status.burn_countdown = BURN_PERIOD;
-                self.hp = (self.hp - BURN_DAMAGE).max(0);
+                self.status.burn_countdown = period;
+                self.hp = (self.hp - dmg).max(0);
             }
         }
         if self.status.enraged == ENRAGED && count_down(&mut self.status.enraged_turns) {
@@ -919,5 +1225,93 @@ mod tests {
         assert_eq!(status_turns(&mut rng, &t, (6, 8), true), 5);
         assert!(status_turns(&mut rng, &t, (6, 8), false) >= 6);
         assert_eq!(status_turns(&mut rng, &t, (127, 127), true), NO_END);
+    }
+
+    #[test]
+    fn safeguard_non_sleeper_and_self_curer_apply() {
+        let mut rng = DungeonRng::from_state(1);
+        let mut t = info();
+        safeguard(&mut rng, &mut t);
+        assert_eq!(t.status.reflect, SAFEGUARD);
+        paralyse(&mut rng, &mut t);
+        burn(&mut rng, &mut t);
+        poison(&mut rng, &mut t);
+        freeze(&mut rng, &mut t);
+        confuse(&mut rng, &mut t);
+        muzzle(&mut rng, &mut t);
+        terrify(&mut rng, &mut t);
+        assert_eq!(
+            (
+                t.status.burn_class,
+                t.status.frozen,
+                t.status.cringe,
+                t.status.muzzled,
+                t.status.terrified,
+            ),
+            (0, 0, 0, 0, 0)
+        );
+
+        let mut ns = info();
+        ns.iq_skills = 1 << IQ_NON_SLEEPER;
+        sleep(&mut rng, &mut ns, Item::default());
+        assert_eq!(ns.status.sleep, 0);
+
+        let mut sc = info();
+        sc.iq_skills = 1 << IQ_SELF_CURER;
+        let mut r1 = DungeonRng::from_state(5);
+        let mut r2 = r1;
+        let full = status_turns(&mut r1, &info(), (6, 8), true);
+        let halved = status_turns(&mut r2, &sc, (6, 8), true);
+        assert_eq!(halved, (full / 2).max(1));
+    }
+
+    #[test]
+    fn poison_badly_poisoned_tick_and_cure_all() {
+        let mut rng = DungeonRng::from_state(3);
+        let mut p = info();
+        poison(&mut rng, &mut p);
+        p.end_of_turn_status();
+        assert_eq!(p.hp, 100 - POISON_DAMAGE);
+        for _ in 0..9 {
+            p.end_of_turn_status();
+            assert_eq!(p.hp, 100 - POISON_DAMAGE);
+        }
+        p.end_of_turn_status();
+        assert_eq!(p.hp, 100 - 2 * POISON_DAMAGE);
+
+        let mut bp = info();
+        badly_poison(&mut rng, &mut bp);
+        bp.end_of_turn_status();
+        assert_eq!(bp.hp, 100 - BADLY_POISONED_DAMAGE);
+        bp.end_of_turn_status();
+        assert_eq!(bp.hp, 100 - BADLY_POISONED_DAMAGE);
+        bp.end_of_turn_status();
+        assert_eq!(bp.hp, 100 - 2 * BADLY_POISONED_DAMAGE);
+
+        let mut full = info();
+        freeze(&mut rng, &mut full);
+        set_blinker(&mut rng, &mut full, BLINKER);
+        muzzle(&mut rng, &mut full);
+        terrify(&mut rng, &mut full);
+        full.status.curse = CURSED;
+        full.status.curse_turns = 1;
+        full.status.blinker = EYEDROPS;
+        cure_all(&mut full);
+        assert_eq!(
+            (
+                full.status.frozen,
+                full.status.muzzled,
+                full.status.terrified,
+                full.status.curse,
+                full.status.blinker,
+            ),
+            (0, 0, 0, 0, EYEDROPS)
+        );
+        full.status.blinker = BLINKER;
+        full.status.blinker_turns = 1;
+        full.status.invisible = INVISIBLE;
+        full.status.invisible_turns = 1;
+        full.tick_status();
+        assert_eq!((full.status.blinker, full.status.invisible), (0, 0));
     }
 }

@@ -104,9 +104,13 @@ pub enum Scene {
     /// The dungeon: the run, driven by `app` (#70, #347). B is run here, so it does not leave;
     /// the dungeon's clear goes back to the menu.
     Dungeon,
+    /// Campaign personality quiz before entering Ground mode (`#695`).
+    Quiz,
+    /// Main story ending credits (`#695`).
+    Credits,
     /// Story / event cutscene driven by [`crate::ground::GroundScene`] (#529).
     Cutscene,
-    /// Free-movement ground mode (town / Team Base) (#530).
+    /// Free-movement ground mode (town / Team Base) (#530, `#695`).
     Ground,
     /// Pelipper Post Office job board / accepted jobs UI (#532).
     JobBoard,

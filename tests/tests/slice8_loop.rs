@@ -85,6 +85,9 @@ fn leader(pos: (i16, i16)) -> Monster {
             exp: 0,
             exp_gained: 0,
             status: Status::default(),
+            iq_skills: 0,
+            bide_move_slot: 0,
+            exposed: false,
         },
     }
 }

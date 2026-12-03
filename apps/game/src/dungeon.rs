@@ -24,7 +24,7 @@ use rescue_nds::header::Header;
 use rescue_render::anim::AnimPlayer;
 use rescue_render::autotile::{GRID_H, GRID_W, autotile};
 use rescue_render::bg::{BgLayer, Frame, compose, floor_layer, solid_cells_layer};
-use rescue_render::camera::{entity_pixel, follow};
+use rescue_render::camera::{CELL, Camera, entity_pixel, follow};
 use rescue_render::minimap::{
     CANVAS_COLS, COLS, Cell, MonsterMark, Patterns, ROWS, Settings, render,
 };
@@ -33,7 +33,7 @@ use rescue_render::sprite::{
 };
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::command::Direction;
-use rescue_sim::floor::{Floor, HEIGHT, WIDTH};
+use rescue_sim::floor::{ANCHOR_ROOM, Floor, HEIGHT, NO_ROOM, WIDTH};
 use rescue_sim::floor_gen::{
     FloorProperties, GenState, PortedSteps, generate_floor, properties_for,
 };
@@ -41,6 +41,7 @@ use rescue_sim::items::ItemTables;
 use rescue_sim::rng::{DungeonRng, GlobalRng};
 use rescue_sim::state::{FloorRecord, floor_records};
 use rescue_sim::throw::ThrowParams;
+use rescue_sim::visibility::{REVEALED_BIT, corridor_range};
 
 use crate::items::{self, ItemArt};
 
@@ -571,6 +572,66 @@ impl Dungeon {
             }
         }
     }
+
+    /// Applies fog-of-war shading over `self.frame` around the leader at `cell` + `sub` offset.
+    pub fn apply_fog(&mut self, floor: &Floor, cell: (i32, i32), sub: (i32, i32), darkness: u8) {
+        apply_fog_of_war(&mut self.frame, floor, &follow(cell, sub), cell, darkness);
+    }
+}
+
+/// Shades tiles outside the leader's current sight radius or room when `darkness > 0`
+/// (`docs/re/visibility.md`). Discovered tiles outside current sight are dimmed; undiscovered
+/// tiles are blacked out.
+pub fn apply_fog_of_war(
+    frame: &mut Frame,
+    floor: &Floor,
+    camera: &Camera,
+    leader_cell: (i32, i32),
+    darkness: u8,
+) {
+    if darkness == 0 {
+        return;
+    }
+    let radius = corridor_range(darkness);
+    let leader_room = floor
+        .tile(leader_cell.0, leader_cell.1)
+        .map_or(NO_ROOM, |t| t.room);
+    let in_room = leader_room != NO_ROOM && leader_room != ANCHOR_ROOM;
+
+    for py in 0..SCREEN_HEIGHT {
+        let wy = camera.scroll.1 + py as i32;
+        let ty = wy.div_euclid(CELL);
+        for px in 0..SCREEN_WIDTH {
+            let wx = camera.scroll.0 + px as i32;
+            let tx = wx.div_euclid(CELL);
+
+            let near_leader =
+                (tx - leader_cell.0).abs() <= radius && (ty - leader_cell.1).abs() <= radius;
+            let same_room_or_border = in_room
+                && (-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| {
+                        floor
+                            .tile(tx + dx, ty + dy)
+                            .is_some_and(|t| t.room == leader_room)
+                    })
+                });
+            if near_leader || same_room_or_border {
+                continue;
+            }
+
+            let revealed = floor
+                .tile(tx, ty)
+                .is_some_and(|t| (t.spawn_or_visibility & REVEALED_BIT) != 0);
+            let idx = ((py * SCREEN_WIDTH + px) * 4) as usize;
+            if revealed {
+                frame.pixels[idx] /= 3;
+                frame.pixels[idx + 1] /= 3;
+                frame.pixels[idx + 2] /= 3;
+            } else {
+                frame.pixels[idx..idx + 4].copy_from_slice(&[8, 8, 16, 255]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +773,23 @@ mod rom_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fog_of_war_keeps_leader_bright_and_dims_distant_tiles() {
+        let (mut floor, _) = first_floor(SEED, None).expect("floor generates");
+        let leader = (10, 10);
+        if let Some(t) = floor.tile_mut(10, 10) {
+            t.room = NO_ROOM;
+            t.spawn_or_visibility |= REVEALED_BIT;
+        }
+        let camera = follow(leader, (0, 0));
+        let mut frame = Frame::filled([200, 180, 160, 255]);
+        apply_fog_of_war(&mut frame, &floor, &camera, leader, 1);
+        // Leader's screen position stays bright.
+        assert_eq!(frame.get(128, 108), [200, 180, 160, 255]);
+        // Far corner (5 tiles left/up from leader) is blackened when unrevealed.
+        assert_eq!(frame.get(0, 0), [8, 8, 16, 255]);
     }
 
     rescue_tests::rom_test! {

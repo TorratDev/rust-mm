@@ -102,8 +102,8 @@ const HELD_FLAG: u16 = 0x8000;
 const SKIP_ONCE_FLAG: u16 = 0x4000;
 
 /// Whether the wild monster's own speed stage acts in fractional turn `k`.
-fn wild_acts(m: &crate::state::Monster, k: u8) -> bool {
-    acts(status::speed_stage(&m.info, status::WILD_BASE_STAGE), k)
+fn wild_acts(m: &crate::state::Monster, base_stage: i32, k: u8) -> bool {
+    acts(status::speed_stage(&m.info, base_stage), k)
 }
 
 /// AI objectives (`+0x70`; the names are Red's, see `docs/re/structs.md`, "AI target readers").
@@ -288,7 +288,8 @@ impl Dungeon {
             if !self.leader_alive() {
                 break;
             }
-            if !self.pass_wild_flags(i) || !wild_acts(&self.wild[i], k) {
+            let base_stage = self.wild_base_speed(self.wild[i].info.species);
+            if !self.pass_wild_flags(i) || !wild_acts(&self.wild[i], base_stage, k) {
                 i += 1;
                 continue;
             }
@@ -379,6 +380,11 @@ impl Dungeon {
                 return;
             }
             if self.team[i].info.hp != 0 {
+                // `0218FC18`: a petrified ally (`+0xA0 == 6`) wakes on swap before ticking.
+                if self.team[i].info.status.frozen == status::PETRIFIED {
+                    self.team[i].info.status.frozen = 0;
+                    self.team[i].info.status.frozen_turns = 0;
+                }
                 self.team[i].info.tick_status();
                 // Asleep or not, Execute still runs the end of turn.
                 self.ally_end_of_turn(i);
@@ -1015,10 +1021,10 @@ impl Dungeon {
         match cond {
             0x100 => self.rng.int(100) < i32::from(mv.accuracy[2]),
             0x200 => i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4,
-            0x300 => has_negative_status(t_info),
+            0x300 => t_info.has_negative_status(),
             0x400 => is_ai_sleeping(t_info),
             0x500 => {
-                has_negative_status(t_info) || i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4
+                t_info.has_negative_status() || i32::from(t_info.hp) <= i32::from(t_info.max_hp) / 4
             }
             0x600 => {
                 (t_info.types[0] == GHOST_TYPE || t_info.types[1] == GHOST_TYPE) && !t_info.exposed
@@ -1163,6 +1169,7 @@ impl Dungeon {
         let user_dir = usize::from(user.info.direction) & 7;
         let status_checker = user.info.has_iq_skill(IQ_STATUS_CHECKER);
         let course_checker = user.info.has_iq_skill(IQ_COURSE_CHECKER);
+        let blinded = user.info.status.blinker == status::BLINKER;
 
         let mut seen_dir = [false; 8];
         let mut dirs = [0usize; 8];
@@ -1187,6 +1194,9 @@ impl Dungeon {
 
         match area {
             0x00 | 0x10 | 0x20 => {
+                if blinded {
+                    return Some((user_dir, 99));
+                }
                 let check_corner = area == 0x00;
                 for (d, dir) in DIRECTIONS.iter().enumerate() {
                     let (dx, dy) = dir.delta();
@@ -1297,8 +1307,8 @@ impl Dungeon {
         data: &CombatData<'_>,
     ) -> Option<(usize, i32)> {
         let id = self.ai_info(me)?.moves[slot].id;
-        move_effects::effect_of(id)?;
         let mv = data.moves.get(usize::from(id))?;
+        move_effects::effect_for_move(mv)?;
         self.search_move_target(me, mv, data)
     }
 
@@ -1370,9 +1380,10 @@ impl Dungeon {
         };
         info.direction = dir as u8;
         let id = info.moves[slot].id;
-        let (Some(mv), Some(effect)) =
-            (data.moves.get(usize::from(id)), move_effects::effect_of(id))
-        else {
+        let Some(mv) = data.moves.get(usize::from(id)) else {
+            return false;
+        };
+        let Some(effect) = move_effects::effect_for_move(mv) else {
             return false;
         };
         if let Some(targets) = self
@@ -1785,22 +1796,6 @@ fn move_slot_usable(info: &EntityInfo, idx: usize, check_pp: bool, moves: &[Move
         return true;
     }
     false
-}
-
-/// `02181904` (`HasNegativeStatus`, `docs/re/ai.md`): whether `info` has a negative status.
-fn has_negative_status(info: &EntityInfo) -> bool {
-    let s = &info.status;
-    matches!(s.sleep, 1 | 3 | 4)
-        || s.burn_class != 0
-        || (s.frozen != 0 && s.frozen != 5)
-        || s.cringe != 0
-        || s.leech_seed != 0
-        || s.sure_shot == status::WHIFFER
-        || info.speed_down.iter().any(|&c| c != 0)
-        || info
-            .moves
-            .iter()
-            .any(|m| m.flags & MoveSlot::HOLDS_MOVE != 0 && m.flags2 & MoveSlot::SEALED != 0)
 }
 
 /// `021818D0` (`IsSleeping`): `+0x99` in `{1, 3, 5}`.

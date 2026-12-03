@@ -23,6 +23,7 @@ use rescue_sim::state::{EntityInfo, FloorRecord, GameState, Monster, MoveSlot};
 use rescue_sim::throw::{ThrowResult, ThrowSource};
 
 use crate::boot::RomCheck;
+use crate::campaign::{CampaignOutcome, CampaignState};
 use crate::combat::{self, Act, ActKind, LOG_LINES, Tables};
 use crate::dungeon::{self, Dungeon, Figure, FloorData, IDLE_GROUP, MonsterArt, WALK_GROUP};
 use crate::ground::{GroundFlow, GroundScene};
@@ -30,8 +31,10 @@ use crate::input::{self, MenuInput};
 use crate::item_menu::{Action, ItemMenu};
 use crate::items::{self, ItemArt};
 use crate::job_board::JobBoardUi;
+use crate::menus::{GiveMenu, ShopConfirm, StairsConfirm, TeamMenu, TeamStep};
 use crate::save;
 use crate::scene::{MenuItem, Scene};
+use crate::text::GameText;
 use crate::title::{self, MenuClock, MenuView, PanelView, TitleArt};
 use crate::walk::Walk;
 use rescue_sim::story::DungeonResult;
@@ -80,6 +83,14 @@ enum Overlay {
     Moves(usize),
     /// The Items or ground menu (#555).
     Items(ItemMenu),
+    /// The Team / Tactics / IQ menu (#696).
+    Team(TeamMenu),
+    /// Choosing which team member receives a bag item (#696).
+    Give(GiveMenu),
+    /// Kecleon shop Buy/Sell confirmation prompt (#696).
+    ShopConfirm(ShopConfirm),
+    /// Stairs Proceed/Cancel confirmation prompt (#696).
+    StairsConfirm(StairsConfirm),
 }
 
 /// Where the menu goes when its fade out ends.
@@ -145,6 +156,11 @@ pub struct App {
     /// The global generator, which draws the backdrop.
     // shortcut: seeded from the run's seed; the game seeds it from the console's MAC address.
     rng: GlobalRng,
+    /// Loaded ROM dialogue font, palette, and `message_<lang>.str` strings (or fallback).
+    text: GameText,
+    /// Full campaign state (Quiz, Ground Mode, Story, Town Facilities), active when started.
+    campaign: Option<CampaignState>,
+    campaign_dungeon_id: u8,
     /// Ground/cutscene scene state when in [`Scene::Cutscene`] or [`Scene::Ground`].
     ground: Option<GroundScene>,
     /// Pelipper job board UI state when in [`Scene::JobBoard`].
@@ -194,6 +210,9 @@ impl App {
             leave: None,
             backdrop: 0,
             rng: GlobalRng::from_state(config.seed),
+            text: GameText::fallback(),
+            campaign: None,
+            campaign_dungeon_id: 0,
             ground: None,
             job_board: None,
         };
@@ -202,6 +221,11 @@ impl App {
                 .map_err(|e| eprintln!("rescue: no title art, placeholders are drawn: {e}"))
                 .ok()
         });
+        if let Some(rom) = app.rom.as_deref()
+            && let Ok(loaded_text) = GameText::from_rom(rom, "e")
+        {
+            app.text = loaded_text;
+        }
         if app.scene == Scene::Dungeon {
             app.enter_dungeon();
         }
@@ -254,6 +278,153 @@ impl App {
         }
     }
 
+    /// Loaded ROM dialogue font and `message_<lang>.str` tables (or ASCII fallback).
+    pub fn text(&self) -> &GameText {
+        &self.text
+    }
+
+    /// Launches the full campaign loop starting from the Personality Quiz.
+    pub fn start_campaign(&mut self) {
+        self.leave_dungeon();
+        self.campaign = Some(CampaignState::new_game(self.config.seed));
+        self.scene = Scene::Quiz;
+    }
+
+    /// Campaign screen frame (Quiz, Ground Mode, Facilities, or Credits) for `screen`.
+    pub fn campaign_frame(&self, screen: Screen) -> Option<Frame> {
+        if self.scene == Scene::Dungeon {
+            return None;
+        }
+        let camp = self.campaign.as_ref()?;
+        match self.scene {
+            Scene::Credits => {
+                let mut frame = Frame::filled([12, 18, 48, 255]);
+                match screen {
+                    Screen::Top => self.text.render_box(
+                        &mut frame,
+                        (16, 44, 224, 96),
+                        &[
+                            "MAIN STORY COMPLETE!",
+                            "Thank you for playing",
+                            "Rescue Team Blue",
+                            "(Press A for Post-Game)",
+                        ],
+                        None,
+                    ),
+                    Screen::Bottom => return Some(camp.render_bottom(&self.text)),
+                }
+                Some(frame)
+            }
+            Scene::Quiz | Scene::Ground => Some(match screen {
+                Screen::Top => camp.render_top(&self.text),
+                Screen::Bottom => camp.render_bottom(&self.text),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Current dungeon message log lines (oldest first).
+    pub fn log_lines_slice(&self) -> &[String] {
+        &self.log
+    }
+
+    /// Human-readable rows and cursor index for any active dungeon overlay menu.
+    pub fn menu_display(&self) -> (Vec<String>, Option<usize>) {
+        let Some(overlay) = self.menu.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let art = self.item_art();
+        match overlay {
+            Overlay::Moves(cursor) => {
+                let mut rows: Vec<String> = (0..input::MENU_SLOTS)
+                    .map(|slot| {
+                        let move_slot = self
+                            .game
+                            .as_ref()
+                            .and_then(|g| g.dungeon())
+                            .and_then(|d| d.team().first())
+                            .map(|l| l.info.moves[slot]);
+                        match move_slot {
+                            Some(m) if (m.flags & MoveSlot::HOLDS_MOVE) != 0 => {
+                                let link = if (m.flags & MoveSlot::LINKED) != 0 {
+                                    "L "
+                                } else {
+                                    ""
+                                };
+                                format!("{link}Move #{:03} PP {}", m.id, m.pp)
+                            }
+                            _ => String::from("---"),
+                        }
+                    })
+                    .collect();
+                rows.push(String::from("Suspend"));
+                (rows, Some(*cursor))
+            }
+            Overlay::Items(item_menu) => {
+                let Some(run) = self.game.as_ref().and_then(|g| g.dungeon()) else {
+                    return (Vec::new(), None);
+                };
+                match item_menu {
+                    ItemMenu::List { cursor, .. } => {
+                        let rows = crate::item_menu::rows(run)
+                            .into_iter()
+                            .map(|s| art.name(run.bag().slots[usize::from(s)].id))
+                            .collect();
+                        (rows, Some(*cursor))
+                    }
+                    ItemMenu::Actions {
+                        cursor, entries, ..
+                    } => {
+                        let rows = entries.iter().map(|e| String::from(e.label())).collect();
+                        (rows, Some(*cursor))
+                    }
+                    ItemMenu::Aim { slot } => {
+                        let id = run.bag().slots[usize::from(*slot)].id;
+                        (vec![format!("Throw {} which way?", art.name(id))], Some(0))
+                    }
+                    ItemMenu::Ground { cursor, entries } => {
+                        let rows = entries.iter().map(|e| String::from(e.label())).collect();
+                        (rows, Some(*cursor))
+                    }
+                    ItemMenu::Confirm { slot, yes } => {
+                        let id = run.bag().slots[usize::from(*slot)].id;
+                        (
+                            vec![
+                                format!("Swap with {}?", art.name(id)),
+                                String::from("Yes"),
+                                String::from("No"),
+                            ],
+                            Some(usize::from(!*yes) + 1),
+                        )
+                    }
+                }
+            }
+            Overlay::Team(team_menu) => {
+                let Some(game) = self.game.as_ref() else {
+                    return (Vec::new(), None);
+                };
+                let (rows, c) = team_menu.lines(game);
+                (rows, Some(c))
+            }
+            Overlay::Give(give_menu) => {
+                let Some(game) = self.game.as_ref() else {
+                    return (Vec::new(), None);
+                };
+                let item = self.bag_item(give_menu.bag_slot);
+                let (rows, c) = give_menu.lines(game, &art.name(item.id));
+                (rows, Some(c))
+            }
+            Overlay::ShopConfirm(shop) => {
+                let (rows, c) = shop.lines();
+                (rows, Some(c))
+            }
+            Overlay::StairsConfirm(stairs) => {
+                let (rows, c) = stairs.lines();
+                (rows, Some(c))
+            }
+        }
+    }
+
     /// One logic tick with the buttons held now.
     pub fn tick(&mut self, buttons: ButtonState) -> Flow {
         let mut pressed = ButtonState::default();
@@ -267,6 +438,46 @@ impl App {
             } else {
                 Flow::Continue
             };
+        }
+        if matches!(self.scene, Scene::Quiz | Scene::Ground | Scene::Credits)
+            && (self.campaign.is_some() || self.scene != Scene::Ground)
+        {
+            if self.scene == Scene::Credits {
+                if pressed.is_held(rescue_platform::DsButton::A)
+                    || pressed.is_held(rescue_platform::DsButton::Start)
+                {
+                    self.scene = Scene::Ground;
+                }
+                return Flow::Continue;
+            }
+            if let Some(mut camp) = self.campaign.take() {
+                match camp.tick(buttons, pressed) {
+                    CampaignOutcome::Stay => {
+                        self.scene = if camp.quiz.is_some() {
+                            Scene::Quiz
+                        } else {
+                            Scene::Ground
+                        };
+                        self.campaign = Some(camp);
+                    }
+                    CampaignOutcome::EnterDungeon { dungeon_id, floor } => {
+                        self.config.dungeon = dungeon_id;
+                        self.config.floor = floor;
+                        self.campaign_dungeon_id = dungeon_id;
+                        if let Some(leader) = camp.prog.active_team().first() {
+                            self.config.species = leader.species;
+                        }
+                        self.campaign = Some(camp);
+                        self.scene = Scene::Dungeon;
+                        self.enter_dungeon();
+                    }
+                    CampaignOutcome::ShowCredits => {
+                        self.campaign = Some(camp);
+                        self.scene = Scene::Credits;
+                    }
+                }
+                return Flow::Continue;
+            }
         }
         if self.menu_busy(&mut pressed) {
             return Flow::Continue;
@@ -733,6 +944,9 @@ impl App {
         if let Some(d) = self.data.as_ref() {
             game = game.with_item_tables(d.item_tables().clone());
         }
+        if let Some(camp) = &self.campaign {
+            game = game.with_progression(camp.prog.clone());
+        }
         if let Some(ground) = self.ground.as_ref() {
             game = game.with_story(ground.story.clone());
             game.story_mut().begin_dungeon_entry(self.config.dungeon);
@@ -806,28 +1020,125 @@ impl App {
             && self.strike.is_none()
             && self.hits.is_empty()
             && self.fx.is_empty();
-        if let Some(Overlay::Moves(cursor)) = self.menu {
-            self.menu_tick(cursor, pressed);
-        } else if self.menu.is_some() {
-            self.item_menu_tick(pressed);
-        } else if idle && input::opens_menu(pressed) {
-            self.menu = Some(Overlay::Moves(0));
-        } else if idle && input::opens_items(pressed) {
-            self.open_items();
-        } else if idle && input::opens_ground(pressed) {
-            self.open_ground();
-        } else if idle
-            && let Some(command) = input::command_for_press(buttons, pressed, self.facing)
-        {
-            self.take_turn(command);
+        match self.menu.take() {
+            Some(Overlay::Moves(cursor)) => self.menu_tick(cursor, pressed),
+            Some(Overlay::Items(menu)) => {
+                self.menu = Some(Overlay::Items(menu));
+                self.item_menu_tick(pressed);
+            }
+            Some(Overlay::Team(mut team_menu)) => {
+                let team_len = self
+                    .game
+                    .as_ref()
+                    .and_then(|g| g.dungeon())
+                    .map_or(1, |d| d.team().len());
+                match team_menu.step(pressed, team_len) {
+                    TeamStep::Keep(msg) => {
+                        self.menu = Some(Overlay::Team(team_menu));
+                        if let Some(tactic) = msg {
+                            self.log_lines(vec![format!("Tactic set to {tactic}.")]);
+                        }
+                    }
+                    TeamStep::Close => {}
+                }
+            }
+            Some(Overlay::Give(mut give_menu)) => {
+                let team_len = self
+                    .game
+                    .as_ref()
+                    .and_then(|g| g.dungeon())
+                    .map_or(1, |d| d.team().len());
+                match give_menu.step(pressed, team_len) {
+                    None => self.menu = Some(Overlay::Give(give_menu)),
+                    Some(None) => {}
+                    Some(Some(target)) => {
+                        let item = self.bag_item(give_menu.bag_slot);
+                        let art = self.item_art();
+                        let outcome = self.game.as_mut().map_or(Outcome::NotModelled, |g| {
+                            g.give_item(give_menu.bag_slot, target)
+                        });
+                        match outcome {
+                            Outcome::Applied => self.log_lines(vec![format!(
+                                "Gave the {} to ally #{}.",
+                                art.name(item.id),
+                                target + 1
+                            )]),
+                            Outcome::Blocked(why) => {
+                                self.log_lines(vec![items::blocked_line(&art, item.id, why)]);
+                            }
+                            _ => self.log_lines(vec![String::from("Nothing happens.")]),
+                        }
+                    }
+                }
+            }
+            Some(Overlay::ShopConfirm(mut shop)) => match shop.step(pressed) {
+                None => self.menu = Some(Overlay::ShopConfirm(shop)),
+                Some(yes) => {
+                    let result = self.game.as_mut().and_then(|g| {
+                        if shop.buy {
+                            g.pay_shop_debt(yes)
+                        } else {
+                            g.sell_to_shop(yes)
+                        }
+                    });
+                    let msg = match result {
+                        Some(_) if yes && shop.buy => format!("Paid {} Poke.", shop.price),
+                        Some(_) if yes => format!("Sold items for {} Poke.", shop.price),
+                        _ => String::from("Declined the shopkeeper."),
+                    };
+                    self.log_lines(vec![msg]);
+                }
+            },
+            Some(Overlay::StairsConfirm(mut stairs)) => match stairs.step(pressed) {
+                None => self.menu = Some(Overlay::StairsConfirm(stairs)),
+                Some(true) => self.take_turn(Command::Wait),
+                Some(false) => {
+                    self.log_lines(vec![String::from("Stayed on this floor.")]);
+                }
+            },
+            None if idle && input::opens_menu(pressed) => {
+                self.menu = Some(Overlay::Moves(0));
+            }
+            None if idle && pressed.is_held(rescue_platform::DsButton::Start) => {
+                self.menu = Some(Overlay::Team(TeamMenu::new()));
+            }
+            None if idle && input::opens_items(pressed) => {
+                self.open_items();
+            }
+            None if idle && input::opens_ground(pressed) => {
+                self.open_ground();
+            }
+            None if idle => {
+                if let Some(command) = input::command_for_press(buttons, pressed, self.facing) {
+                    self.take_turn(command);
+                }
+            }
+            None => {}
         }
         self.redraw();
     }
 
-    /// The move menu reads this tick's presses: the cursor moves, a slot is used, or it closes.
+    /// The move menu reads this tick's presses: the cursor moves, Select links/unlinks moves, a
+    /// slot is used, or it closes.
     fn menu_tick(&mut self, cursor: usize, pressed: ButtonState) {
+        if pressed.is_held(rescue_platform::DsButton::Select) && cursor < input::MENU_SLOTS {
+            let linked = self
+                .game
+                .as_mut()
+                .is_some_and(|g| g.toggle_move_link(cursor));
+            self.menu = Some(Overlay::Moves(cursor));
+            if cursor > 0 {
+                let msg = if linked {
+                    format!("Linked move slot {}.", cursor + 1)
+                } else {
+                    format!("Unlinked move slot {}.", cursor + 1)
+                };
+                self.log_lines(vec![msg]);
+            }
+            return;
+        }
         match input::menu_input(pressed, cursor) {
-            MenuInput::Stay => {}
+            MenuInput::Stay => self.menu = Some(Overlay::Moves(cursor)),
             MenuInput::Cursor(to) => self.menu = Some(Overlay::Moves(to)),
             MenuInput::Close => self.menu = None,
             MenuInput::Suspend => {
@@ -895,8 +1206,20 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared => self.finish_dungeon(true),
-            Outcome::LeaderDefeated => self.finish_dungeon(false),
+            Outcome::DungeonCleared => {
+                if self.campaign.is_some() {
+                    self.back_after_clear();
+                } else {
+                    self.finish_dungeon(true);
+                }
+            }
+            Outcome::LeaderDefeated => {
+                if self.campaign.is_some() {
+                    self.back_to_menu();
+                } else {
+                    self.finish_dungeon(false);
+                }
+            }
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
     }
@@ -939,17 +1262,19 @@ impl App {
         }
     }
 
-    /// Select opens the ground menu of the leader's tile.
+    /// Select opens the ground menu of the leader's tile, or the stairs confirmation prompt when
+    /// standing on stairs with no item underfoot.
     fn open_ground(&mut self) {
         let Some(run) = self.game.as_ref().and_then(|g| g.dungeon()) else {
             return;
         };
-        match ItemMenu::open_ground(run) {
-            Some(menu) => {
-                self.menu = Some(Overlay::Items(menu));
-                self.print_item_menu();
-            }
-            None => self.log_lines(vec![String::from("There is nothing here.")]),
+        if let Some(menu) = ItemMenu::open_ground(run) {
+            self.menu = Some(Overlay::Items(menu));
+            self.print_item_menu();
+        } else if run.stairs_pending() {
+            self.menu = Some(Overlay::StairsConfirm(StairsConfirm::default()));
+        } else {
+            self.log_lines(vec![String::from("There is nothing here.")]);
         }
     }
 
@@ -1011,8 +1336,20 @@ impl App {
                 self.show_monsters((&team_before, &team_after), (&wild_before, &wild_after));
             }
             Outcome::NextFloor => self.next_floor(),
-            Outcome::DungeonCleared => self.finish_dungeon(true),
-            Outcome::LeaderDefeated => self.finish_dungeon(false),
+            Outcome::DungeonCleared => {
+                if self.campaign.is_some() {
+                    self.back_after_clear();
+                } else {
+                    self.finish_dungeon(true);
+                }
+            }
+            Outcome::LeaderDefeated => {
+                if self.campaign.is_some() {
+                    self.back_to_menu();
+                } else {
+                    self.finish_dungeon(false);
+                }
+            }
             Outcome::Blocked(_) | Outcome::NotModelled => {}
         }
         Some(result)
@@ -1033,8 +1370,42 @@ impl App {
         let art = self.item_art();
         let lines = match action {
             Action::Info(id) => art.description(id),
-            Action::Give(_) => vec![String::from("Giving items is not available yet.")],
-            Action::Buy => vec![String::from("Buying is not available yet.")],
+            Action::Give(slot) => {
+                let item = self.bag_item(slot);
+                let team_len = self
+                    .game
+                    .as_ref()
+                    .and_then(|g| g.dungeon())
+                    .map_or(1, |d| d.team().len());
+                if team_len > 1 {
+                    self.menu = Some(Overlay::Give(GiveMenu {
+                        bag_slot: slot,
+                        cursor: 1,
+                    }));
+                    vec![format!("Give the {} to whom?", art.name(item.id))]
+                } else {
+                    vec![String::from("No team ally to give items to.")]
+                }
+            }
+            Action::Buy => {
+                let Some(game) = self.game.as_mut() else {
+                    return;
+                };
+                let outcome = game.buy_shop_stock();
+                let debt = game.dungeon().map_or(0, |d| d.shop_totals().debt());
+                match outcome {
+                    Outcome::Applied => {
+                        if debt > 0 {
+                            self.menu = Some(Overlay::ShopConfirm(ShopConfirm::new(true, debt)));
+                            vec![format!("Picked up shop stock (owe {debt} Poke).")]
+                        } else {
+                            vec![String::from("Bought the shop item.")]
+                        }
+                    }
+                    Outcome::Blocked(why) => vec![items::blocked_line(&art, 0, why)],
+                    _ => vec![String::from("Nothing happens.")],
+                }
+            }
             Action::Use(slot) => {
                 let item = self.bag_item(slot);
                 let eat = matches!(
@@ -1359,12 +1730,35 @@ impl App {
             &figures,
             leader_mark,
         );
+        if let Some(d) = self.game.as_ref().and_then(|g| g.dungeon()) {
+            view.apply_fog(d.floor(), cell, sub, d.darkness());
+        }
     }
 
-    /// Drops the run and goes back to the menu's first entry.
+    /// Syncs campaign progression after clearing a dungeon, or falls back to the main menu.
+    fn back_after_clear(&mut self) {
+        if let Some(mut camp) = self.campaign.take() {
+            if let Some(game) = self.game.as_ref() {
+                camp.prog = game.progression().clone();
+                camp.bag = *game.bag();
+            }
+            camp.on_dungeon_cleared(self.campaign_dungeon_id, self.floor);
+            self.campaign = Some(camp);
+            self.leave_dungeon();
+            self.scene = Scene::Ground;
+        } else {
+            self.back_to_menu();
+        }
+    }
+
+    /// Drops the run and goes back to the menu's first entry (or Ground mode in a campaign).
     fn back_to_menu(&mut self) {
         self.leave_dungeon();
-        self.scene = Scene::Menu { cursor: 0 };
+        self.scene = if self.campaign.is_some() {
+            Scene::Ground
+        } else {
+            Scene::Menu { cursor: 0 }
+        };
     }
 
     /// Drops the run and its view, as leaving the dungeon does.
@@ -1786,28 +2180,34 @@ mod tests {
     }
 
     #[test]
-    fn a_thrown_item_has_no_use_entry_and_info_and_give_keep_the_menu_open() {
+    fn a_thrown_item_has_no_use_entry_and_give_opens_target_selector_or_info() {
         let mut app = with_team(corridor(3), &[Item::new(ROCK, 4)], &[], true);
         open_actions(&mut app);
         assert_eq!(labels(&app), ["Give", "Place", "Throw", "Info"]);
         tap(&mut app, DsButton::A); // Give
-        assert_eq!(last_log(&app), "Giving items is not available yet.");
-        assert!(app.item_menu().is_some());
+        assert_eq!(last_log(&app), "Give the Item 1 to whom?");
+        assert!(matches!(app.menu, Some(Overlay::Give(_))));
+        tap(&mut app, DsButton::A); // Confirm give to ally #2
+        assert_eq!(last_log(&app), "Gave the Item 1 to ally #2.");
+        assert!(app.menu.is_none());
+
+        let mut app2 = with_team(corridor(3), &[Item::new(ROCK, 4)], &[], true);
+        open_actions(&mut app2);
         for _ in 0..3 {
-            tap(&mut app, DsButton::Down);
+            tap(&mut app2, DsButton::Down);
         }
-        tap(&mut app, DsButton::A); // Info
+        tap(&mut app2, DsButton::A); // Info
         assert!(
-            last_log(&app).contains("nothing to tell"),
+            last_log(&app2).contains("nothing to tell"),
             "{}",
-            last_log(&app)
+            last_log(&app2)
         );
-        assert!(matches!(app.item_menu(), Some(ItemMenu::Actions { .. })));
-        tap(&mut app, DsButton::B);
-        assert!(matches!(app.item_menu(), Some(ItemMenu::List { .. })));
-        tap(&mut app, DsButton::B);
-        assert!(app.item_menu().is_none());
-        assert_eq!(bag_ids(&app), [ROCK], "nothing was spent");
+        assert!(matches!(app2.item_menu(), Some(ItemMenu::Actions { .. })));
+        tap(&mut app2, DsButton::B);
+        assert!(matches!(app2.item_menu(), Some(ItemMenu::List { .. })));
+        tap(&mut app2, DsButton::B);
+        assert!(app2.item_menu().is_none());
+        assert_eq!(bag_ids(&app2), [ROCK], "nothing was spent");
     }
 
     #[test]
@@ -1949,16 +2349,70 @@ mod tests {
     }
 
     #[test]
-    fn shop_stock_offers_buy_and_buying_is_a_shortcut() {
+    fn shop_stock_offers_buy_and_buying_picks_up_stock_and_prompts_if_owed() {
         let at = corridor(3);
+        let next = (at.0 + 1, at.1);
         let mut stock = Item::new(APPLE, 0);
         stock.flags |= rescue_sim::items::FLAG_SHOP;
-        let mut app = with_items(at, &[], &[(at, stock)]);
+        let mut app = with_items(at, &[], &[(next, stock)]);
+        tap(&mut app, DsButton::Right);
+        for _ in 0..30 {
+            app.tick(ButtonState::default());
+        }
         tap(&mut app, DsButton::Select);
         assert_eq!(labels(&app), ["Buy", "Info"]);
         tap(&mut app, DsButton::A);
-        assert_eq!(last_log(&app), "Buying is not available yet.");
-        assert_eq!(floor_ids(&app), [(at.0, APPLE)], "the stock stays");
+        assert!(floor_ids(&app).is_empty(), "stock moved into bag");
+        assert_eq!(bag_ids(&app), [APPLE]);
+        assert!(
+            last_log(&app).starts_with("Bought")
+                || last_log(&app).starts_with("Picked up shop stock"),
+            "{}",
+            last_log(&app)
+        );
+    }
+
+    #[test]
+    fn team_menu_stairs_confirm_and_move_linking_work_in_app() {
+        let mut app = with_team(corridor(3), &[], &[], true);
+        // Start opens Team / Tactics / IQ menu.
+        tap(&mut app, DsButton::Start);
+        assert!(matches!(app.menu, Some(Overlay::Team(_))));
+        let (rows, cursor) = app.menu_display();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(cursor, Some(0));
+        tap(&mut app, DsButton::B);
+        assert!(app.menu.is_none());
+
+        // Move menu + Select toggles move link on slot 2 when slots 1 & 2 hold moves.
+        if let Some(game) = app.game.take() {
+            let mut snap = game.snapshot();
+            let resume = game.resume();
+            let d_snap = snap.dungeon.as_mut().unwrap();
+            d_snap.team[0].info.moves[0].flags = MoveSlot::HOLDS_MOVE;
+            d_snap.team[0].info.moves[1].flags = MoveSlot::HOLDS_MOVE;
+            app.game = Some(GameState::restore_with(&snap, &resume).unwrap());
+        }
+        tap(&mut app, DsButton::X);
+        tap(&mut app, DsButton::Down);
+        tap(&mut app, DsButton::Select);
+        assert_eq!(last_log(&app), "Linked move slot 2.");
+        assert!(app.menu_display().0[1].starts_with("L "));
+        tap(&mut app, DsButton::B);
+
+        // Select on empty stairs tile opens StairsConfirm Yes/No prompt.
+        let tile = stairs_tile(&app);
+        place_leader(&mut app, tile);
+        if let Some(game) = app.game.take() {
+            let mut snap = game.snapshot();
+            let resume = game.resume();
+            snap.dungeon.as_mut().unwrap().stairs_pending = true;
+            app.game = Some(GameState::restore_with(&snap, &resume).unwrap());
+        }
+        tap(&mut app, DsButton::Select);
+        assert!(matches!(app.menu, Some(Overlay::StairsConfirm(_))));
+        tap(&mut app, DsButton::A);
+        assert_eq!(app.scene, Scene::Menu { cursor: 0 });
     }
 
     #[test]
@@ -2505,5 +2959,50 @@ mod tests {
         assert_eq!(app.scene, Scene::Dungeon);
         assert!(app.game.is_some());
         assert!(app.notice().is_some());
+    }
+
+    #[test]
+    fn campaign_quiz_ground_and_dungeon_clear_loop() {
+        let mut app = App::new(&ready(), None, RUN, false);
+        app.start_campaign();
+        assert_eq!(app.scene, Scene::Quiz);
+        assert!(app.campaign_frame(Screen::Top).is_some());
+        assert!(app.campaign_frame(Screen::Bottom).is_some());
+
+        // Complete 3 quiz questions and 2 opening script dialogues.
+        for _ in 0..5 {
+            tap(&mut app, DsButton::A);
+        }
+        assert_eq!(app.scene, Scene::Ground);
+        assert_eq!(
+            app.campaign.as_ref().unwrap().ground.map,
+            crate::campaign::GroundMap::TeamBase
+        );
+
+        // Exit TeamBase -> BaseOutside, talk to Dungeon Trail, confirm entry -> Scene::Dungeon.
+        {
+            let camp = app.campaign.as_mut().unwrap();
+            camp.ground.player_x = 128;
+            camp.ground.player_y = 160;
+        }
+        app.tick(ButtonState::default());
+        assert_eq!(
+            app.campaign.as_ref().unwrap().ground.map,
+            crate::campaign::GroundMap::BaseOutside
+        );
+        {
+            let camp = app.campaign.as_mut().unwrap();
+            camp.ground.player_x = 204;
+            camp.ground.player_y = 96;
+        }
+        tap(&mut app, DsButton::A); // Talk to AdventureExit -> prompt
+        tap(&mut app, DsButton::A); // Confirm -> enters Chapter 0 dungeon (Tiny Woods)
+        assert_eq!(app.scene, Scene::Dungeon);
+        assert!(app.game.is_some());
+
+        // Clearing the dungeon syncs progression back and advances campaign chapter in Ground mode.
+        walk_onto_the_stairs(&mut app);
+        assert_eq!(app.scene, Scene::Ground);
+        assert_eq!(app.campaign.as_ref().unwrap().chapter, 1);
     }
 }
