@@ -41,8 +41,8 @@ python scripts/scan_release.py dist/* --rom path/to/dump.nds --cargo-metadata
 
 | Target / Environment | Build | Result | Date | Notes |
 |----------------------|-------|--------|------|-------|
-| CI `ubuntu:22.04` container (headless) | `v0.1.0` | pending workflow run | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` |
-| CI `fedora:latest` container (headless) | `v0.1.0` | pending workflow run | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` |
+| CI `ubuntu:22.04` container (headless) | `v0.1.0` | PASS | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` ([run 47170474301](https://github.com/TorratDev/rust-mm/actions/runs/47170474301)) |
+| CI `fedora:latest` container (headless) | `v0.1.0` | PASS | 2026-12-03 | `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy --frames 120` ([run 47170474301](https://github.com/TorratDev/rust-mm/actions/runs/47170474301)) |
 | Windows 11 x86_64 (local) | `0.1.0` | dev machine (not clean) | 2026-12-03 | Packaged zip `--frames 120` + setup-doc check passed; has dev tools |
 | Windows 10 (clean install) | — | not run (owner) | — | Needs clean VM/PC without dev tools + VC++ redist check |
 | Windows 11 (clean install) | — | not run (owner) | — | Needs clean VM/PC without dev tools + VC++ redist check |
