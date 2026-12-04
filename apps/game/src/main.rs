@@ -265,6 +265,10 @@ impl Game for App {
     fn take_config_change(&mut self) -> Option<UserConfig> {
         self.take_config_change()
     }
+
+    fn drain_audio(&mut self, out: &mut Vec<rescue_platform::audio::AudioCommand>) {
+        self.drain_audio(out);
+    }
 }
 
 fn main() -> ExitCode {
@@ -353,6 +357,12 @@ fn main() -> ExitCode {
             .ok(),
         RomCheck::NotConfigured | RomCheck::Refused(_) => None,
     };
+    let sdat = rom_bytes.as_deref().and_then(|bytes| {
+        let hdr = rescue_nds::header::Header::parse(bytes).ok()?;
+        let fs = rescue_nds::fs::Filesystem::parse(bytes, &hdr).ok()?;
+        let file = fs.get("sound.sbin")?;
+        fs.data(bytes, file.id).ok().map(|s| s.to_vec())
+    });
     let run = app::RunConfig {
         seed: opts.seed,
         dungeon: opts.dungeon,
@@ -367,6 +377,7 @@ fn main() -> ExitCode {
         ds_rate: true,
         speed: opts.speed,
         start_paused: opts.pause,
+        sdat,
     };
     let save_path = match opts.settings {
         // A headless --frames run must not touch the user's save.

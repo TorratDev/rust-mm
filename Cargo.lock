@@ -3352,6 +3352,7 @@ name = "rescue-platform"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rescue-audio",
  "rescue-render",
  "sdl3",
  "toml",
@@ -3407,6 +3408,7 @@ dependencies = [
  "insta",
  "proptest",
  "rescue-asset-viewer",
+ "rescue-audio",
  "rescue-data",
  "rescue-formats",
  "rescue-nds",

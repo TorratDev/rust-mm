@@ -106,14 +106,28 @@ impl Voice {
     }
 }
 
+/// Command sent from the game to the platform audio mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCommand {
+    PlayBgm(BgmId),
+    StopBgm,
+    PlaySfx(SfxId),
+    StopSfx(SfxId),
+    StopAllSfx,
+}
+
 /// Software mixer: up to [`MAX_SFX_VOICES`] sound effects plus one BGM track.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// When an SDAT archive is loaded via [`Mixer::load_sdat`], playback uses
+/// [`rescue_audio::SoundEngine`]; otherwise it falls back to [`Placeholder`].
+#[derive(Clone)]
 pub struct Mixer {
     sample_rate: u32,
     placeholder: Placeholder,
     volumes: Volumes,
     bgm: Option<(BgmId, Voice)>,
     sfx: Vec<(SfxId, Voice)>,
+    engine: Option<rescue_audio::SoundEngine>,
 }
 
 impl Mixer {
@@ -124,11 +138,25 @@ impl Mixer {
             volumes: Volumes::default(),
             bgm: None,
             sfx: Vec::new(),
+            engine: None,
         }
+    }
+
+    /// Loads an `SDAT` archive for native DS audio playback.
+    pub fn load_sdat(&mut self, data: Vec<u8>) -> Result<(), rescue_audio::AudioError> {
+        let sdat = rescue_audio::Sdat::parse(data)?;
+        self.engine = Some(rescue_audio::SoundEngine::new(sdat, self.sample_rate));
+        self.bgm = None;
+        self.sfx.clear();
+        Ok(())
     }
 
     /// Starts sound effect `id`. Several instances of one ID may sound at once.
     pub fn play_sfx(&mut self, id: SfxId) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.play_sfx(id.0);
+            return;
+        }
         if self.sfx.len() >= MAX_SFX_VOICES {
             self.sfx.remove(0);
         }
@@ -139,37 +167,62 @@ impl Mixer {
 
     /// Stops every playing instance of sound effect `id`.
     pub fn stop_sfx(&mut self, id: SfxId) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.stop_sfx(id.0);
+            return;
+        }
         self.sfx.retain(|(i, _)| *i != id);
     }
 
     /// Stops all sound effects.
     pub fn stop_all_sfx(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.stop_all_sfx();
+            return;
+        }
         self.sfx.clear();
     }
 
     /// Starts BGM `id` looping, replacing the current track. Restarts it if already playing.
     pub fn play_bgm(&mut self, id: BgmId) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.play_bgm(id.0);
+            return;
+        }
         let freq = 110.0 * 2f32.powf((id.0 % 24) as f32 / 12.0);
         self.bgm = Some((id, Voice::new(freq, self.sample_rate, None)));
     }
 
     /// Stops the BGM track.
     pub fn stop_bgm(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.stop_bgm();
+            return;
+        }
         self.bgm = None;
     }
 
     /// The BGM track currently playing.
     pub fn current_bgm(&self) -> Option<BgmId> {
+        if let Some(engine) = self.engine.as_ref() {
+            return engine.current_bgm().map(BgmId);
+        }
         self.bgm.as_ref().map(|(id, _)| *id)
     }
 
     /// Number of sound effects still sounding.
     pub fn active_sfx(&self) -> usize {
+        if let Some(engine) = self.engine.as_ref() {
+            return engine.active_sfx();
+        }
         self.sfx.len()
     }
 
     /// Whether sound effect `id` is sounding.
     pub fn is_sfx_playing(&self, id: SfxId) -> bool {
+        if let Some(engine) = self.engine.as_ref() {
+            return engine.is_sfx_playing(id.0);
+        }
         self.sfx.iter().any(|(i, _)| *i == id)
     }
 
@@ -191,9 +244,13 @@ impl Mixer {
 
     /// Overwrites `out` with the next mono samples. Ended sound effects are dropped.
     pub fn render(&mut self, out: &mut [f32]) {
+        let Volumes { master, bgm, sfx } = self.volumes;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.render_mono(out, bgm, sfx, master);
+            return;
+        }
         out.fill(0.0);
         let silent = self.placeholder == Placeholder::Silence;
-        let Volumes { master, bgm, sfx } = self.volumes;
         if let Some((_, voice)) = self.bgm.as_mut() {
             for o in out.iter_mut() {
                 if let Some(s) = voice.next() {
@@ -303,6 +360,20 @@ impl AudioOutput {
     /// Runs `f` on the mixer, between audio callbacks.
     pub fn with_mixer<R>(&self, f: impl FnOnce(&mut Mixer) -> R) -> R {
         f(&mut lock(&self.mixer))
+    }
+
+    pub fn load_sdat(&self, data: Vec<u8>) -> Result<(), rescue_audio::AudioError> {
+        self.with_mixer(|m| m.load_sdat(data))
+    }
+
+    pub fn apply(&self, cmd: AudioCommand) {
+        match cmd {
+            AudioCommand::PlayBgm(id) => self.play_bgm(id),
+            AudioCommand::StopBgm => self.stop_bgm(),
+            AudioCommand::PlaySfx(id) => self.play_sfx(id),
+            AudioCommand::StopSfx(id) => self.stop_sfx(id),
+            AudioCommand::StopAllSfx => self.with_mixer(|m| m.stop_all_sfx()),
+        }
     }
 
     pub fn play_sfx(&self, id: SfxId) {

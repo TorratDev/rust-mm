@@ -1,6 +1,6 @@
 [package]
 name = "rescue-audio"
-description = "Sound sequencer and synthesizer (later phase)."
+description = "Native Nintendo DS SDAT sequencer and synthesizer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -75,6 +75,8 @@ pub struct Config {
     pub speed: u32,
     /// Start paused; use the debug keys below to step.
     pub start_paused: bool,
+    /// Optional `SDAT` sound archive bytes (`sound.sbin`) for native DS audio.
+    pub sdat: Option<Vec<u8>>,
 }
 
 impl Default for Config {
@@ -87,6 +89,7 @@ impl Default for Config {
             ds_rate: false,
             speed: 1,
             start_paused: false,
+            sdat: None,
         }
     }
 }
@@ -151,6 +154,8 @@ pub trait Game {
     fn take_config_change(&mut self) -> Option<UserConfig> {
         None
     }
+    /// Drains any pending audio commands emitted by the game. Default: no-op.
+    fn drain_audio(&mut self, _out: &mut Vec<audio::AudioCommand>) {}
 }
 
 /// What happened during [`run`].
@@ -266,6 +271,12 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
             a.set_master_volume(user.audio.master);
             a.set_bgm_volume(user.audio.bgm);
             a.set_sfx_volume(user.audio.sfx);
+            if let Some(sdat) = config.sdat.as_ref() {
+                match a.load_sdat(sdat.clone()) {
+                    Ok(()) => tracing::info!("loaded SDAT audio archive ({} bytes)", sdat.len()),
+                    Err(e) => tracing::warn!("could not load SDAT audio archive: {e}"),
+                }
+            }
             Some(a)
         }
         Err(e) => {
@@ -338,6 +349,7 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         max_frame_us: 0,
     };
     let mut hist = FrameHistogram::new();
+    let mut audio_cmds = Vec::new();
     let mut last = Instant::now();
 
     'main: loop {
@@ -464,6 +476,13 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         for _ in 0..steps {
             let flow = game.tick(buttons);
             stats.ticks += 1;
+            if let Some(a) = audio.as_ref() {
+                audio_cmds.clear();
+                game.drain_audio(&mut audio_cmds);
+                for cmd in audio_cmds.drain(..) {
+                    a.apply(cmd);
+                }
+            }
             if let Some(new_cfg) = game.take_config_change() {
                 arrangement = new_cfg.window.arrangement.unwrap_or_default();
                 if new_cfg.window.fullscreen != fullscreen {

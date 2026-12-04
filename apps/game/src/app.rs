@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rescue_data::dungeon::MonsterSpawn;
+use rescue_platform::audio::{AudioCommand, BgmId, SfxId};
 use rescue_platform::{ButtonState, Flow, Screen, UserConfig};
 use rescue_render::anim::AnimPlayer;
 use rescue_render::bg::Frame;
@@ -174,6 +175,10 @@ pub struct App {
     options_return: Option<Scene>,
     /// Pending configuration change to be applied and saved by the platform loop.
     pending_config: Option<UserConfig>,
+    /// Queued audio commands for the platform mixer.
+    audio_queue: Vec<AudioCommand>,
+    /// Last BGM track requested for the current scene.
+    playing_bgm: Option<BgmId>,
 }
 
 impl App {
@@ -228,6 +233,8 @@ impl App {
             options_menu: None,
             options_return: None,
             pending_config: None,
+            audio_queue: Vec::new(),
+            playing_bgm: None,
         };
         app.title = app.rom.as_deref().and_then(|rom| {
             TitleArt::from_rom(rom)
@@ -263,6 +270,39 @@ impl App {
     /// Returns updated user configuration if the options menu just saved changes.
     pub fn take_config_change(&mut self) -> Option<UserConfig> {
         self.pending_config.take()
+    }
+
+    /// Drains any pending audio commands emitted since the last tick.
+    pub fn drain_audio(&mut self, out: &mut Vec<AudioCommand>) {
+        out.append(&mut self.audio_queue);
+    }
+
+    fn sync_scene_audio(&mut self, pressed: &ButtonState) {
+        let desired_bgm = match self.scene {
+            Scene::Title | Scene::Menu { .. } | Scene::Options => Some(BgmId(40)),
+            Scene::Dungeon => Some(BgmId(13)),
+            Scene::Ground | Scene::Cutscene => Some(BgmId(1)),
+            Scene::JobBoard => Some(BgmId(7)),
+            Scene::Refused => None,
+            _ => self.playing_bgm,
+        };
+        if desired_bgm != self.playing_bgm {
+            self.playing_bgm = desired_bgm;
+            match desired_bgm {
+                Some(id) => self.audio_queue.push(AudioCommand::PlayBgm(id)),
+                None => self.audio_queue.push(AudioCommand::StopBgm),
+            }
+        }
+        if matches!(
+            self.scene,
+            Scene::Title | Scene::Menu { .. } | Scene::Options | Scene::ConfirmDelete { .. }
+        ) {
+            if pressed.is_held(rescue_platform::DsButton::A) {
+                self.audio_queue.push(AudioCommand::PlaySfx(SfxId(302)));
+            } else if pressed.is_held(rescue_platform::DsButton::B) {
+                self.audio_queue.push(AudioCommand::PlaySfx(SfxId(303)));
+            }
+        }
     }
 
     /// The number of entries on the main menu.
@@ -462,6 +502,12 @@ impl App {
         for b in buttons.held().filter(|b| !self.held.is_held(*b)) {
             pressed.set(b, true);
         }
+        let flow = self.tick_inner(buttons, pressed);
+        self.sync_scene_audio(&pressed);
+        flow
+    }
+
+    fn tick_inner(&mut self, buttons: ButtonState, mut pressed: ButtonState) -> Flow {
         self.held = buttons;
         if self.scene == Scene::Refused {
             return if pressed.held().next().is_some() {

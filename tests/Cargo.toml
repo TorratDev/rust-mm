@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+rescue-audio.workspace = true
 rescue-nds.workspace = true
 rescue-formats.workspace = true
 rescue-data.workspace = true
