@@ -10,8 +10,8 @@ This document lists what `rescue` currently adapts, omits, or leaves incomplete 
 
 ## Audio
 
-- Native playback of Blue's DS sound format (SDAT sequencer and synth, #66) is not implemented yet.
-- SDL3 audio output opens with `Placeholder::Silence`, so there is currently no in-game music or sound effects.
+- Native playback of Blue's DS sound format (`rescue-audio` SDAT sequencer and synthesizer, #66) is implemented: when a supported ROM is configured, `sound.sbin` is loaded into the mixer for BGM and UI SFX playback. Blue's `sound.sbin` contains 0 `STRM` entries (`INFO STRM` has 0 slots).
+- Without a ROM (or if audio fails to initialize), playback stays silent.
 - Master, BGM, and SFX volume levels and `audio.device` selection (by SDL playback device name) are wired in `config.toml` and the Options menu; if a configured `audio.device` is not found, `rescue` logs a warning and falls back to the default playback device.
 
 ## DS-only and link features

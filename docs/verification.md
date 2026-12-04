@@ -96,11 +96,11 @@ Copy this section for each check.
 - **Evidence:**
   - `sound.sbin` (2,253,504 bytes) starts with `SDAT`, byte order `0xFEFF`, and a header `file_size` equal to the file length.
   - Blocks: `SYMB` at `0x40` (21,264 bytes), `INFO` at `0x5350` (4,512 bytes), `FAT` at `0x64F0` (2,988 bytes), `FILE` at `0x709C` (2,224,676 bytes). The `SYMB` block is present, so symbol names are available.
-  - FAT: 186 entries, all in bounds. By magic: **98 SSEQ**, **83 SBNK**, **4 SWAR**, **1 SSAR**. No `STRM` magic appears as a FAT entry, so stream count is not established here.
+  - FAT: 186 entries, all in bounds. By magic: **98 SSEQ**, **83 SBNK**, **4 SWAR**, **1 SSAR**. `INFO STRM` has 0 slots (0 streams).
   - Survey row: `sound.sbin` tagged *known*, Nintendo SDAT sound archive ([`file-survey.md`](file-survey.md)).
-- **Outcome:** confirmed. The SDAT is located and its FAT and SYMB are parsed. Stream count is still open (the roadmap asks for streams too).
+- **Outcome:** confirmed. The SDAT is located and its FAT, INFO, and SYMB are parsed (`INFO STRM` = 0).
 - **Fallback adopted:** none.
-- **Notes:** Check the `INFO` block for stream entries before closing Phase 4 audio.
+- **Notes:** Verified in `tests/tests/audio_sdat.rs`.
 
 ---
 
