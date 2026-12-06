@@ -25,8 +25,8 @@ use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use sdl3::event::Event;
 use sdl3::gamepad::Gamepad;
 use sdl3::mouse::MouseButton;
-use sdl3::pixels::Color;
-use sdl3::render::{FRect, ScaleMode, WindowCanvas};
+use sdl3::pixels::{Color, PixelFormat};
+use sdl3::render::{BlendMode, FRect, ScaleMode, Texture, WindowCanvas};
 use sdl3::video::FullscreenType;
 
 pub use config::UserConfig;
@@ -111,9 +111,37 @@ impl From<Rgb> for Color {
     }
 }
 
+/// Byte length of a full `256x192` RGBA8 screen buffer.
+const SCREEN_RGBA_BYTES: usize = (SCREEN_WIDTH * SCREEN_HEIGHT * 4) as usize;
+
+fn validate_rgba_len(len: usize) -> Result<(), PlatformError> {
+    if len != SCREEN_RGBA_BYTES {
+        return Err(PlatformError(format!(
+            "blit_rgba: expected {SCREEN_RGBA_BYTES} bytes ({SCREEN_WIDTH}x{SCREEN_HEIGHT}x4), got {len}"
+        )));
+    }
+    Ok(())
+}
+
+/// Internal abstraction so [`Painter`] keeps a single lifetime `'a` while borrowing a
+/// `Texture<'r>` created from `WindowCanvas::texture_creator()`.
+trait RgbaUploader {
+    fn blit_to(&mut self, canvas: &mut WindowCanvas, pixels: &[u8]) -> Result<(), PlatformError>;
+}
+
+impl RgbaUploader for Texture<'_> {
+    fn blit_to(&mut self, canvas: &mut WindowCanvas, pixels: &[u8]) -> Result<(), PlatformError> {
+        validate_rgba_len(pixels.len())?;
+        self.update(None, pixels, (SCREEN_WIDTH * 4) as usize)
+            .map_err(ctx("blit_rgba update"))?;
+        canvas.copy(self, None, None).map_err(ctx("blit_rgba copy"))
+    }
+}
+
 /// Minimal drawing interface for one 256x192 screen, in screen pixels.
 pub struct Painter<'a> {
     canvas: &'a mut WindowCanvas,
+    upload: &'a mut dyn RgbaUploader,
 }
 
 impl Painter<'_> {
@@ -136,6 +164,12 @@ impl Painter<'_> {
         self.canvas
             .fill_rect(FRect::new(x as f32, y as f32, w as f32, h as f32))
             .map_err(ctx("fill_rect"))
+    }
+
+    /// Uploads a full `256x192` RGBA8 pixel buffer (`256 * 192 * 4` bytes, row-major)
+    /// into the current screen via a reusable streaming texture.
+    pub fn blit_rgba(&mut self, pixels: &[u8]) -> Result<(), PlatformError> {
+        self.upload.blit_to(self.canvas, pixels)
     }
 }
 
@@ -325,6 +359,11 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
         .map_err(ctx("bottom screen texture"))?;
     top.set_scale_mode(ScaleMode::Nearest);
     bottom.set_scale_mode(ScaleMode::Nearest);
+    let mut upload = creator
+        .create_texture_streaming(PixelFormat::RGBA32, SCREEN_WIDTH, SCREEN_HEIGHT)
+        .map_err(ctx("upload screen texture"))?;
+    upload.set_scale_mode(ScaleMode::Nearest);
+    upload.set_blend_mode(BlendMode::None);
 
     let mut events = sdl.event_pump().map_err(ctx("event pump"))?;
     // Open pads stay open while they are in this map; SDL sends GamepadAdded for
@@ -533,7 +572,13 @@ pub fn run(config: &Config, game: &mut dyn Game) -> Result<RunStats, PlatformErr
             let mut result = Ok(());
             canvas
                 .with_texture_canvas(texture, |c| {
-                    result = game.draw(screen, &mut Painter { canvas: c });
+                    result = game.draw(
+                        screen,
+                        &mut Painter {
+                            canvas: c,
+                            upload: &mut upload,
+                        },
+                    );
                 })
                 .map_err(ctx("draw screen"))?;
             result?;
@@ -741,5 +786,13 @@ mod tests {
     #[test]
     fn default_gap_is_zero() {
         assert_eq!(Config::default().user.window.gap, 0);
+    }
+
+    #[test]
+    fn validate_rgba_len_accepts_exact_screen_buffer() {
+        assert_eq!(validate_rgba_len(SCREEN_RGBA_BYTES), Ok(()));
+        assert!(validate_rgba_len(0).is_err());
+        assert!(validate_rgba_len(SCREEN_RGBA_BYTES - 1).is_err());
+        assert!(validate_rgba_len(SCREEN_RGBA_BYTES + 1).is_err());
     }
 }
