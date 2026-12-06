@@ -104,6 +104,17 @@ cargo run -p rescue-asset-viewer -- index search kao025
 
 Exports from the viewer go to `extracted/png/`, which is git-ignored and for local use only.
 
+### Checks
+
+Run all local checks (formatting, dependency rule, determinism, clippy, workspace tests, and doctests) with one command:
+
+```bash
+scripts/check.sh
+scripts/check.sh --require-rom               # fails if no dump is configured
+```
+
+With `--require-rom`, `scripts/check.sh` sets `RESCUE_REQUIRE_ROM=1` and fails immediately if neither `RESCUE_ROM` nor `rescue.toml` is present, so ROM-gated tests cannot skip silently.
+
 ### Tests
 
 ```bash
