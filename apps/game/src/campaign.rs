@@ -8,8 +8,9 @@
 //!   Office, Makuhita Dojo, Luminous Cave, and Wigglytuff Friend Areas.
 
 use rescue_platform::{ButtonState, DsButton};
-use rescue_render::SCREEN_WIDTH;
-use rescue_render::bg::Frame;
+use rescue_render::bg::{Frame, compose};
+use rescue_render::sprite::{PlacedSprite, SpriteImage, compose_with_sprites};
+use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::campaign_missions::{JobBoard, JobRecord, MailType};
 use rescue_sim::campaign_script::{ScriptOp, ScriptVm, ScriptWait};
 use rescue_sim::items::{BAG_SLOTS, Bag, Item};
@@ -17,6 +18,8 @@ use rescue_sim::progression::{FRIEND_AREA_COUNT, Progression, RosterMember};
 use rescue_sim::rng::GlobalRng;
 use rescue_sim::state::MoveSlot;
 
+use crate::campaign_art::{CampaignArt, RomQuizData};
+use crate::dungeon::IDLE_GROUP;
 use crate::text::GameText;
 
 /// Campaign story chapter definition (main story 0..13 + post-game 13..).
@@ -132,7 +135,7 @@ pub const CAMPAIGN_CHAPTERS: &[ChapterSpec] = &[
 ];
 
 /// Ground maps in the campaign world (`docs/re/ground-mode.md`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GroundMap {
     TeamBase,
     BaseOutside,
@@ -812,6 +815,7 @@ pub enum QuizPhase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuizState {
     pub phase: QuizPhase,
+    pub in_bonus: bool,
 }
 
 impl QuizState {
@@ -823,6 +827,7 @@ impl QuizState {
                 totals: [0; 13],
                 cursor: 0,
             },
+            in_bonus: false,
         }
     }
 }
@@ -844,6 +849,7 @@ pub struct CampaignState {
     pub rng: GlobalRng,
     pub chapter: u8,
     pub quiz: Option<QuizState>,
+    pub rom_quiz: Option<RomQuizData>,
     pub ground: GroundWorld,
     pub script: Option<ScriptVm>,
     pub facility: Option<FacilityMenu>,
@@ -851,7 +857,7 @@ pub struct CampaignState {
 }
 
 impl CampaignState {
-    /// Starts a fresh campaign at the 8-question Personality Quiz.
+    /// Starts a fresh campaign at the 8-question Personality Quiz (headless/fallback pool).
     #[must_use]
     pub fn new_game(seed: u32) -> Self {
         let mut rng = GlobalRng::from_state(seed);
@@ -871,6 +877,48 @@ impl CampaignState {
             rng,
             chapter: 0,
             quiz: Some(QuizState::new(order)),
+            rom_quiz: None,
+            ground: GroundWorld::default(),
+            script: None,
+            facility: None,
+            notice: None,
+        }
+    }
+
+    /// Starts a fresh campaign using retail ARM9 quiz tables when `rom` parses cleanly.
+    #[must_use]
+    pub fn new_game_with_rom(seed: u32, rom: &[u8], text: &GameText) -> Self {
+        let Ok(rq) = RomQuizData::from_rom(rom, text) else {
+            return Self::new_game(seed);
+        };
+        let mut rng = GlobalRng::from_state(seed);
+        let mut used = [false; 55];
+        let mut order = [0usize; 8];
+        for slot in &mut order {
+            let mut pick = (rng.int(55) as usize) % 55;
+            let mut guard = 0;
+            while used[pick] && guard < 55 {
+                pick = (rng.int(55) as usize) % 55;
+                guard += 1;
+            }
+            if used[pick] {
+                pick = used.iter().position(|&u| !u).unwrap_or(0);
+            }
+            let cat = rq.categories[pick];
+            for (i, &c) in rq.categories.iter().enumerate() {
+                if c == cat {
+                    used[i] = true;
+                }
+            }
+            *slot = pick;
+        }
+        Self {
+            prog: Progression::new(),
+            bag: Bag::default(),
+            rng,
+            chapter: 0,
+            quiz: Some(QuizState::new(order)),
+            rom_quiz: Some(rq),
             ground: GroundWorld::default(),
             script: None,
             facility: None,
@@ -1074,18 +1122,53 @@ impl CampaignState {
                     totals,
                     cursor,
                 } => {
+                    let answer_count = if let Some(rq) = &self.rom_quiz {
+                        let q_idx = if quiz.in_bonus && rq.questions.len() > 55 {
+                            55
+                        } else {
+                            order[*step]
+                        };
+                        rq.questions[q_idx].answers.len().max(1)
+                    } else {
+                        3
+                    };
                     if pressed.is_held(DsButton::Down) {
-                        *cursor = (*cursor + 1) % 3;
+                        *cursor = (*cursor + 1) % answer_count;
                     } else if pressed.is_held(DsButton::Up) {
-                        *cursor = (*cursor + 2) % 3;
+                        *cursor = (*cursor + answer_count - 1) % answer_count;
                     } else if pressed.is_held(DsButton::A) {
-                        let q = &QUIZ_POOL[order[*step]];
-                        let delta = q.effects[*cursor];
-                        for (t, d) in totals.iter_mut().zip(delta.iter()) {
-                            *t += *d;
+                        if let Some(rq) = &self.rom_quiz {
+                            let q_idx = if quiz.in_bonus && rq.questions.len() > 55 {
+                                55
+                            } else {
+                                order[*step]
+                            };
+                            let q = &rq.questions[q_idx];
+                            let val = q.answers.get(*cursor).map_or(0, |a| a.1);
+                            if val == 99 && !quiz.in_bonus && rq.questions.len() > 55 {
+                                quiz.in_bonus = true;
+                                *cursor = 0;
+                            } else {
+                                if let Some(row) =
+                                    usize::try_from(val).ok().and_then(|r| q.effects.get(r))
+                                {
+                                    for (t, &d) in totals.iter_mut().zip(row.iter()) {
+                                        *t += u32::from(d);
+                                    }
+                                }
+                                quiz.in_bonus = false;
+                                *step += 1;
+                                *cursor = 0;
+                            }
+                        } else {
+                            let q = &QUIZ_POOL[order[*step]];
+                            let delta = q.effects[*cursor];
+                            for (t, d) in totals.iter_mut().zip(delta.iter()) {
+                                *t += *d;
+                            }
+                            *step += 1;
+                            *cursor = 0;
                         }
-                        *step += 1;
-                        *cursor = 0;
                         if *step >= 8 {
                             quiz.phase = QuizPhase::Gender {
                                 totals: *totals,
@@ -1515,11 +1598,174 @@ impl CampaignState {
         CampaignOutcome::Stay
     }
 
-    /// Renders the Top screen for Quiz, Ground Mode, or Credits.
+    /// Species IDs that should have sprites/portraits cached for the current screen.
     #[must_use]
-    pub fn render_top(&self, text: &GameText) -> Frame {
+    pub fn active_species_ids(&self) -> Vec<u16> {
+        let mut ids = Vec::new();
         if let Some(quiz) = &self.quiz {
-            let mut frame = Frame::filled([20, 32, 68, 255]);
+            match &quiz.phase {
+                QuizPhase::Reveal { starter, .. } => ids.push(starter.id),
+                QuizPhase::ChooseHero { cursor, .. } => {
+                    if let Some(c) = HERO_CANDIDATES.get(*cursor) {
+                        ids.push(c.id);
+                    }
+                }
+                QuizPhase::Partner {
+                    starter,
+                    candidates,
+                    cursor,
+                } => {
+                    ids.push(starter.id);
+                    if let Some(c) = candidates.get(*cursor) {
+                        ids.push(c.id);
+                    }
+                }
+                _ => {}
+            }
+            return ids;
+        }
+        for member in self.prog.roster.iter().take(2) {
+            ids.push(member.species);
+        }
+        let partner_id = self.prog.roster.get(1).map_or(0, |m| m.species);
+        for npc in self.ground.npcs() {
+            if let Some(sp) = npc_species(npc.action, partner_id) {
+                ids.push(sp);
+            }
+        }
+        if let Some(vm) = &self.script
+            && let Some(ScriptWait::Text { speaker, .. }) = vm.waiting()
+            && let Some(sp) = self.speaker_species(speaker)
+        {
+            ids.push(sp);
+        }
+        ids
+    }
+
+    fn speaker_species(&self, speaker: &str) -> Option<u16> {
+        match speaker {
+            "Partner" => self.prog.roster.get(1).map(|m| m.species),
+            "Hero" => self.prog.roster.first().map(|m| m.species),
+            "Butterfree" => Some(12),
+            "Caterpie" => Some(10),
+            "Pelipper" => Some(304),
+            "Kangaskhan" => Some(115),
+            "Persian" => Some(53),
+            "Kecleon" => Some(377),
+            "Gulpin" => Some(341),
+            "Wigglytuff" => Some(40),
+            "Makuhita" => Some(321),
+            _ => None,
+        }
+    }
+
+    /// Renders the Top screen for Quiz (logo + hero/partner preview), Ground Mode (team/location
+    /// banner + portraits), or Facility menus.
+    #[must_use]
+    pub fn render_top(&self, text: &GameText, art: Option<&CampaignArt>, anim_tick: u32) -> Frame {
+        if let Some(quiz) = &self.quiz {
+            let mut frame = art
+                .and_then(|a| a.quiz_sub.clone())
+                .unwrap_or_else(|| Frame::filled([16, 24, 56, 255]));
+            let preview: Option<SpeciesInfo> = match &quiz.phase {
+                QuizPhase::Reveal { starter, .. } => Some(*starter),
+                QuizPhase::ChooseHero { cursor, .. } => HERO_CANDIDATES.get(*cursor).copied(),
+                QuizPhase::Partner {
+                    candidates, cursor, ..
+                } => candidates.get(*cursor).copied(),
+                _ => None,
+            };
+            if let Some(sp) = preview {
+                let hdr = format!("{} (#{:03})", sp.name, sp.id);
+                text.render_box(&mut frame, (16, 136, 224, 44), &[&hdr], None);
+                if let Some(a) = art {
+                    if let Some(por) = a.portrait(sp.id, 0) {
+                        text.render_portrait(&mut frame, por, 0);
+                    }
+                    if let Some(sprite_art) = a.sprite(sp.id)
+                        && let Some(mut anim) = sprite_art.anim(IDLE_GROUP, 0, true)
+                    {
+                        anim.advance(anim_tick);
+                        if let Some(img) = sprite_art.image(&anim) {
+                            let placed = [PlacedSprite {
+                                image: &img,
+                                at: (196, 108),
+                            }];
+                            frame = compose_with_sprites(&[], &[], [0, 0, 0, 0], &placed)
+                                .composite_over(&frame);
+                        }
+                    }
+                }
+            }
+            return frame;
+        }
+
+        let mut frame = Frame::filled([16, 24, 48, 255]);
+        if let Some(menu) = &self.facility {
+            let mut rows = self.facility_rows(menu.kind);
+            rows.push(menu.status.clone());
+            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+            text.render_box(&mut frame, (12, 16, 232, 152), &refs, Some(menu.cursor));
+            return frame;
+        }
+
+        let ch = self.current_chapter();
+        let hdr = format!(
+            "{} | Ch{}: {}",
+            self.ground.map.name(),
+            ch.chapter + 1,
+            ch.title
+        );
+        text.render_box(&mut frame, (8, 8, 240, 28), &[&hdr], None);
+
+        let rank = JobBoard::rescue_rank(self.prog.rescue_points);
+        let bag_used = self.bag.slots[..BAG_SLOTS]
+            .iter()
+            .filter(|s| s.exists())
+            .count();
+        let l0 = format!("Team: {} | Rank: {}", self.prog.team_name, rank.1);
+        let l1 = format!(
+            "Money: {}P | Bank: {}P | Bag: {}/{}",
+            self.bag.money, self.prog.savings, bag_used, BAG_SLOTS
+        );
+        let l2 = format!(
+            "Roster: {} | Friend Areas: {}",
+            self.prog.roster.len(),
+            self.prog.friend_areas.iter().filter(|&&f| f).count()
+        );
+        text.render_box(&mut frame, (8, 40, 240, 62), &[&l0, &l1, &l2], None);
+
+        if let Some(a) = art {
+            if let Some(hero) = self.prog.roster.first()
+                && let Some(por) = a.portrait(hero.species, 0)
+            {
+                text.render_portrait(&mut frame, por, 0);
+            }
+            if let Some(partner) = self.prog.roster.get(1)
+                && let Some(por) = a.portrait(partner.species, 0)
+            {
+                text.render_portrait(&mut frame, por, 3);
+            }
+        }
+        if let Some(note) = &self.notice {
+            text.render_box(&mut frame, (12, 144, 232, 36), &[note], None);
+        }
+        frame
+    }
+
+    /// Renders the Bottom screen for Quiz (watercolor backdrop + framed question/choices) or
+    /// Ground Mode (`ground.sbin` map + animated sprites + dialogue/portraits).
+    #[must_use]
+    pub fn render_bottom(
+        &self,
+        text: &GameText,
+        art: Option<&CampaignArt>,
+        anim_tick: u32,
+    ) -> Frame {
+        if let Some(quiz) = &self.quiz {
+            let mut frame = art
+                .and_then(|a| a.quiz_bg.clone())
+                .unwrap_or_else(|| Frame::filled([20, 32, 68, 255]));
             match &quiz.phase {
                 QuizPhase::Questions {
                     order,
@@ -1527,14 +1773,33 @@ impl CampaignState {
                     cursor,
                     ..
                 } => {
-                    let q = &QUIZ_POOL[order[*step]];
-                    let hdr = format!("Question {}/8: {}", *step + 1, q.prompt);
-                    let lines = [hdr.as_str(), q.answers[0], q.answers[1], q.answers[2]];
-                    text.render_box(&mut frame, (12, 32, 232, 112), &lines, Some(*cursor + 1));
+                    let (prompt, answers): (String, Vec<String>) = if let Some(rq) = &self.rom_quiz
+                    {
+                        let q_idx = if quiz.in_bonus && rq.questions.len() > 55 {
+                            55
+                        } else {
+                            order[*step]
+                        };
+                        let q = &rq.questions[q_idx];
+                        (
+                            q.prompt.clone(),
+                            q.answers.iter().map(|a| a.0.clone()).collect(),
+                        )
+                    } else {
+                        let q = &QUIZ_POOL[order[*step]];
+                        (
+                            format!("Question {}/8: {}", *step + 1, q.prompt),
+                            q.answers.iter().map(|&s| String::from(s)).collect(),
+                        )
+                    };
+                    let ans_refs: Vec<&str> = answers.iter().map(String::as_str).collect();
+                    let ans_h = (ans_refs.len() as i32 * 13 + 16).max(40);
+                    text.render_box(&mut frame, (24, 16, 208, ans_h), &ans_refs, Some(*cursor));
+                    text.render_dialogue(&mut frame, None, &prompt, None, 0);
                 }
                 QuizPhase::Gender { cursor, .. } => {
                     let lines = ["Are you a boy or a girl?", "Boy", "Girl"];
-                    text.render_box(&mut frame, (12, 40, 232, 96), &lines, Some(*cursor + 1));
+                    text.render_box(&mut frame, (16, 40, 224, 96), &lines, Some(*cursor + 1));
                 }
                 QuizPhase::Reveal {
                     nature,
@@ -1595,55 +1860,95 @@ impl CampaignState {
             }
             return frame;
         }
-        let mut frame = Frame::filled([28, 64, 44, 255]);
-        // Draw exit markers in gold.
-        for exit in self.ground.exits() {
+
+        let mut frame = if let Some(a) = art
+            && let Some(gmap) = a.map(self.ground.map)
+        {
+            let max_x = (gmap.width_px - SCREEN_WIDTH as i32).max(0);
+            let max_y = (gmap.height_px - SCREEN_HEIGHT as i32).max(0);
+            let cam_x = (self.ground.player_x - SCREEN_WIDTH as i32 / 2).clamp(0, max_x);
+            let cam_y = (self.ground.player_y - SCREEN_HEIGHT as i32 / 2).clamp(0, max_y);
+            let mut layers = gmap.layers.clone();
+            for l in &mut layers {
+                l.scroll_x = cam_x;
+                l.scroll_y = cam_y;
+            }
+            let partner_id = self.prog.roster.get(1).map_or(0, |m| m.species);
+            let mut actors: Vec<(i32, SpriteImage, (i32, i32))> = Vec::new();
+            if let Some(hero) = self.prog.roster.first()
+                && let Some(sa) = a.sprite(hero.species)
+                && let Some(mut anim) =
+                    sa.anim(IDLE_GROUP, usize::from(self.ground.facing) % 8, true)
+            {
+                anim.advance(anim_tick);
+                if let Some(img) = sa.image(&anim) {
+                    let sx = self.ground.player_x - cam_x;
+                    let sy = self.ground.player_y - cam_y;
+                    actors.push((self.ground.player_y, img, (sx, sy)));
+                }
+            }
+            for npc in self.ground.npcs() {
+                if let Some(sp) = npc_species(npc.action, partner_id)
+                    && let Some(sa) = a.sprite(sp)
+                    && let Some(mut anim) = sa.anim(IDLE_GROUP, 0, true)
+                {
+                    anim.advance(anim_tick);
+                    if let Some(img) = sa.image(&anim) {
+                        actors.push((npc.y, img, (npc.x - cam_x, npc.y - cam_y)));
+                    }
+                }
+            }
+            actors.sort_by_key(|a| a.0);
+            let placed: Vec<PlacedSprite<'_>> = actors
+                .iter()
+                .map(|(_, img, at)| PlacedSprite {
+                    image: img,
+                    at: *at,
+                })
+                .collect();
+            if placed.is_empty() {
+                compose(&layers, &gmap.palettes, [16, 24, 48, 255])
+            } else {
+                compose_with_sprites(&layers, &gmap.palettes, [16, 24, 48, 255], &placed)
+            }
+        } else {
+            let mut f = Frame::filled([28, 64, 44, 255]);
+            for exit in self.ground.exits() {
+                fill_box(
+                    &mut f,
+                    exit.x1,
+                    exit.y1,
+                    exit.x2 - exit.x1,
+                    exit.y2 - exit.y1,
+                    [200, 168, 56, 255],
+                );
+            }
+            for npc in self.ground.npcs() {
+                fill_box(&mut f, npc.x - 6, npc.y - 6, 12, 12, [96, 210, 240, 255]);
+                text.render_line(&mut f, npc.x - 16, npc.y - 18, npc.label, 7);
+            }
             fill_box(
-                &mut frame,
-                exit.x1,
-                exit.y1,
-                exit.x2 - exit.x1,
-                exit.y2 - exit.y1,
-                [200, 168, 56, 255],
-            );
-        }
-        // Draw NPCs in cyan.
-        for npc in self.ground.npcs() {
-            fill_box(
-                &mut frame,
-                npc.x - 6,
-                npc.y - 6,
+                &mut f,
+                self.ground.player_x - 6,
+                self.ground.player_y - 6,
                 12,
                 12,
-                [96, 210, 240, 255],
+                [248, 224, 64, 255],
             );
-            text.render_line(&mut frame, npc.x - 16, npc.y - 18, npc.label, 7);
-        }
-        // Draw Player in bright yellow/white.
-        fill_box(
-            &mut frame,
-            self.ground.player_x - 6,
-            self.ground.player_y - 6,
-            12,
-            12,
-            [248, 224, 64, 255],
-        );
-        let ch = self.current_chapter();
-        let hdr = format!(
-            "{} | Ch{}: {}",
-            self.ground.map.name(),
-            ch.chapter + 1,
-            ch.title
-        );
-        text.render_box(&mut frame, (4, 4, 248, 22), &[&hdr], None);
+            f
+        };
+
         if let Some(vm) = &self.script {
             match vm.waiting() {
                 Some(ScriptWait::Text {
                     speaker,
                     text: body,
                 }) => {
-                    let l1 = format!("{speaker}:");
-                    text.render_box(&mut frame, (10, 126, 236, 56), &[&l1, body], None);
+                    let por = art.and_then(|a| {
+                        self.speaker_species(speaker)
+                            .and_then(|sp| a.portrait(sp, 0))
+                    });
+                    text.render_dialogue(&mut frame, Some(speaker), body, por, 0);
                 }
                 Some(ScriptWait::YesNo { prompt, .. }) => {
                     text.render_box(
@@ -1658,38 +1963,42 @@ impl CampaignState {
         }
         frame
     }
+}
 
-    /// Renders the Bottom screen for Town Facilities or Party/Rank HUD.
-    #[must_use]
-    pub fn render_bottom(&self, text: &GameText) -> Frame {
-        let mut frame = Frame::filled([16, 24, 48, 255]);
-        if let Some(menu) = &self.facility {
-            let mut rows = self.facility_rows(menu.kind);
-            rows.push(menu.status.clone());
-            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-            text.render_box(&mut frame, (12, 16, 232, 152), &refs, Some(menu.cursor));
-            return frame;
+trait FrameCompositeExt {
+    fn composite_over(self, base: &Frame) -> Frame;
+}
+
+impl FrameCompositeExt for Frame {
+    fn composite_over(self, base: &Frame) -> Frame {
+        let mut out = base.clone();
+        for (dst, src) in out
+            .pixels
+            .chunks_exact_mut(4)
+            .zip(self.pixels.chunks_exact(4))
+        {
+            if src[3] != 0 {
+                dst.copy_from_slice(src);
+            }
         }
-        let rank = JobBoard::rescue_rank(self.prog.rescue_points);
-        let bag_used = self.bag.slots[..BAG_SLOTS]
-            .iter()
-            .filter(|s| s.exists())
-            .count();
-        let l0 = format!("Team: {} | Rank: {}", self.prog.team_name, rank.1);
-        let l1 = format!(
-            "Money: {}P | Bank: {}P | Bag: {}/{}",
-            self.bag.money, self.prog.savings, bag_used, BAG_SLOTS
-        );
-        let l2 = format!(
-            "Roster: {} | Friend Areas: {}",
-            self.prog.roster.len(),
-            self.prog.friend_areas.iter().filter(|&&f| f).count()
-        );
-        text.render_box(&mut frame, (12, 24, 232, 84), &[&l0, &l1, &l2], None);
-        if let Some(note) = &self.notice {
-            text.render_box(&mut frame, (12, 130, 232, 32), &[note], None);
-        }
-        frame
+        out
+    }
+}
+
+fn npc_species(action: NpcAction, partner_id: u16) -> Option<u16> {
+    match action {
+        NpcAction::PartnerChat => Some(partner_id),
+        NpcAction::Facility(FacilityKind::KangaskhanStorage) => Some(115),
+        NpcAction::Facility(FacilityKind::FelicityBank) => Some(53),
+        NpcAction::Facility(FacilityKind::KecleonShop) => Some(377),
+        NpcAction::Facility(FacilityKind::LinkShop) => Some(341),
+        NpcAction::Facility(FacilityKind::WigglytuffClub) => Some(40),
+        NpcAction::Facility(FacilityKind::MakuhitaDojo) => Some(321),
+        NpcAction::Facility(FacilityKind::PelipperBoard) => Some(304),
+        NpcAction::Mailbox
+        | NpcAction::AdventureExit
+        | NpcAction::Facility(FacilityKind::LuminousCave)
+        | NpcAction::TeamRoster => None,
     }
 }
 
@@ -1910,8 +2219,8 @@ mod tests {
 
         // 5. Render frames without panicking.
         let text = GameText::fallback();
-        let top = camp.render_top(&text);
-        let bot = camp.render_bottom(&text);
+        let top = camp.render_top(&text, None, 0);
+        let bot = camp.render_bottom(&text, None, 0);
         assert!(top.pixels.len() > 100);
         assert!(bot.pixels.len() > 100);
 
@@ -1935,5 +2244,13 @@ mod tests {
             CampaignOutcome::ShowCredits
         );
         assert_eq!(camp.current_chapter().title, "Stormy Sea (Post-Game)");
+    }
+
+    #[test]
+    fn quiz_top_screen_does_not_render_team_hud() {
+        let camp = CampaignState::new_game(0xABCD_1234);
+        let text = GameText::fallback();
+        let top = camp.render_top(&text, None, 0);
+        assert_eq!(top, Frame::filled([16, 24, 56, 255]));
     }
 }

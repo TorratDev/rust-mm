@@ -4,11 +4,16 @@
 use rescue_formats::archive::Archive;
 use rescue_formats::font::parse_font;
 use rescue_formats::graphics::rgbx_palettes16;
+use rescue_formats::portrait::Portrait;
 use rescue_formats::text::{Token, decode, parse_str};
 use rescue_nds::fs::Filesystem;
 use rescue_nds::header::Header;
 use rescue_render::bg::Frame;
-use rescue_render::text::{Canvas, Font, draw_glyph};
+use rescue_render::text::{Canvas, Font, LINE_PITCH, LINE_START, draw_glyph};
+use rescue_render::ui::{
+    TileRect, TileSet, draw_cursor, draw_dialogue_box, draw_fill, draw_marker, draw_menu_frame,
+    draw_portrait, portrait_slot,
+};
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 /// Standard fallback palette matching Blue's dialogue palette (`fontpal` bank 0):
@@ -42,6 +47,8 @@ const BOX_CURSOR_BG: [u8; 4] = [44, 68, 124, 255];
 pub struct GameText {
     font: Option<Font>,
     palette: [[u8; 4]; 16],
+    ui_tiles: Option<TileSet>,
+    ui_sprites: Option<TileSet>,
     messages: Vec<String>,
     lang: String,
 }
@@ -59,6 +66,8 @@ impl GameText {
         Self {
             font: None,
             palette: FALLBACK_PALETTE,
+            ui_tiles: None,
+            ui_sprites: None,
             messages: Vec::new(),
             lang: String::from("e"),
         }
@@ -89,6 +98,15 @@ impl GameText {
             palette.copy_from_slice(&bank0[..16]);
         }
 
+        let ui_tiles = sys_arc
+            .get(sys, "font")
+            .ok()
+            .and_then(|font_bytes| TileSet::new(font_bytes, fontpal_bytes).ok());
+        let ui_sprites = sys_arc.get(sys, "fontsp").ok().and_then(|sp_bytes| {
+            let sp_pal = sys_arc.get(sys, "fontsppa").ok()?;
+            TileSet::new(sp_bytes, sp_pal).ok()
+        });
+
         let candidates = [lang, "e", "f", "g", "i", "s"];
         let mut chosen_lang = lang.to_string();
         let mut messages = Vec::new();
@@ -107,6 +125,8 @@ impl GameText {
         Ok(Self {
             font: Some(font),
             palette,
+            ui_tiles,
+            ui_sprites,
             messages,
             lang: chosen_lang,
         })
@@ -211,6 +231,143 @@ impl GameText {
         }
     }
 
+    /// Returns whether the ROM font is loaded.
+    #[must_use]
+    pub fn has_rom_font(&self) -> bool {
+        self.font.is_some()
+    }
+
+    /// Returns the pixel width of `text` in the active font.
+    #[must_use]
+    pub fn measure_line(&self, text: &str) -> i32 {
+        if let Some(font) = &self.font {
+            let mut w = 0i32;
+            for ch in text.chars() {
+                let code = u16::try_from(u32::from(ch)).unwrap_or(b'?' as u16);
+                let glyph = font
+                    .get(code)
+                    .or_else(|| font.get(u16::from(b'?')))
+                    .or_else(|| font.get(u16::from(b' ')));
+                w += glyph.map_or(6, |g| i32::from(g.width).max(1));
+            }
+            w
+        } else {
+            text.chars().count() as i32 * 6
+        }
+    }
+
+    /// Word-wraps `text` into lines fitting within `max_px` pixels.
+    #[must_use]
+    pub fn wrap_lines(&self, text: &str, max_px: i32) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw_line in text.split('\n') {
+            if raw_line.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            let mut current = String::new();
+            for word in raw_line.split_whitespace() {
+                if current.is_empty() {
+                    current.push_str(word);
+                } else {
+                    let candidate = format!("{current} {word}");
+                    if self.measure_line(&candidate) <= max_px {
+                        current = candidate;
+                    } else {
+                        out.push(current);
+                        current = word.to_owned();
+                    }
+                }
+            }
+            if !current.is_empty() {
+                out.push(current);
+            }
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    }
+
+    /// Draws `text` into a dialogue `Canvas` starting at `(x, y)` with `colour`.
+    pub fn draw_to_canvas(&self, canvas: &mut Canvas, x: i32, y: i32, text: &str, colour: u8) {
+        let Some(font) = &self.font else {
+            return;
+        };
+        let mut pen_x = x;
+        for ch in text.chars() {
+            let code = u16::try_from(u32::from(ch)).unwrap_or(b'?' as u16);
+            let glyph = font
+                .get(code)
+                .or_else(|| font.get(u16::from(b'?')))
+                .or_else(|| font.get(u16::from(b' ')));
+            if let Some(g) = glyph {
+                let adv = draw_glyph(canvas, g, pen_x, y, colour);
+                pen_x += adv.max(1);
+            } else {
+                pen_x += 6;
+            }
+            if pen_x >= canvas.width as i32 {
+                break;
+            }
+        }
+    }
+
+    /// Draws a portrait in its ROM frame at `slot_pos` (0..=3) if ROM UI tiles are loaded.
+    pub fn render_portrait(&self, frame: &mut Frame, portrait: &Portrait, slot_pos: usize) {
+        if let Some(tiles) = &self.ui_tiles
+            && let Some(slot) = portrait_slot(slot_pos)
+        {
+            draw_portrait(frame, tiles, portrait, slot);
+        }
+    }
+
+    /// Draws a dialogue box at the bottom of `frame` with optional `speaker`, `body`,
+    /// `portrait`, and `portrait_pos` (0 = left, 3 = right).
+    pub fn render_dialogue(
+        &self,
+        frame: &mut Frame,
+        speaker: Option<&str>,
+        body: &str,
+        portrait: Option<&Portrait>,
+        portrait_pos: usize,
+    ) {
+        if let Some(tiles) = &self.ui_tiles {
+            let mut canvas = Canvas::window();
+            let mut y = LINE_START.1;
+            if let Some(spk) = speaker.filter(|s| !s.is_empty()) {
+                let hdr = format!("{spk}:");
+                self.draw_to_canvas(&mut canvas, LINE_START.0, y, &hdr, 4);
+                y += LINE_PITCH;
+            }
+            for line in self.wrap_lines(body, 200) {
+                if y + LINE_PITCH > canvas.height as i32 - 3 {
+                    break;
+                }
+                self.draw_to_canvas(&mut canvas, LINE_START.0, y, &line, 7);
+                y += LINE_PITCH;
+            }
+            draw_dialogue_box(frame, tiles, &canvas);
+            if let Some(p) = portrait
+                && let Some(slot) = portrait_slot(portrait_pos)
+            {
+                draw_portrait(frame, tiles, p, slot);
+            }
+            if let Some(sprites) = &self.ui_sprites {
+                draw_marker(frame, sprites, 120, 171);
+            }
+            return;
+        }
+
+        let mut lines = Vec::new();
+        if let Some(spk) = speaker.filter(|s| !s.is_empty()) {
+            lines.push(format!("{spk}:"));
+        }
+        lines.extend(self.wrap_lines(body, 220));
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.render_box(frame, (10, 126, 236, 56), &refs, None);
+    }
+
     /// Draws a framed menu/message window at `rect = (x, y, w, h)` with `lines` and optional
     /// highlighted `cursor` row.
     pub fn render_box(
@@ -224,6 +381,51 @@ impl GameText {
         if rw <= 4 || rh <= 4 {
             return;
         }
+        if let Some(tiles) = &self.ui_tiles {
+            let col = (rx.max(0) as u32 / 8).min(30);
+            let row = (ry.max(0) as u32 / 8).min(22);
+            let right = ((rx + rw).max(0) as u32).div_ceil(8).min(32);
+            let bottom = ((ry + rh).max(0) as u32).div_ceil(8).min(24);
+            let cols = right.saturating_sub(col).max(2).min(32 - col);
+            let rows = bottom.saturating_sub(row).max(2).min(24 - row);
+            let tile_rect = TileRect {
+                col,
+                row,
+                cols,
+                rows,
+            };
+            draw_fill(frame, tiles, tile_rect);
+            draw_menu_frame(frame, tiles, tile_rect);
+
+            let inner_x = (col * 8) as i32 + 6;
+            let inner_y = (row * 8) as i32 + 5;
+            let pitch = 13i32;
+            let max_rows = (((rows * 8) as i32 - 10) / pitch).max(1) as usize;
+            let scroll = cursor
+                .and_then(|c| c.checked_sub(max_rows.saturating_sub(1)))
+                .unwrap_or(0);
+            for (row_idx, line) in lines.iter().skip(scroll).take(max_rows).enumerate() {
+                let abs_idx = scroll + row_idx;
+                let row_y = inner_y + row_idx as i32 * pitch;
+                let selected = cursor == Some(abs_idx);
+                if selected {
+                    if let Some(sprites) = &self.ui_sprites {
+                        draw_cursor(frame, sprites, inner_x, row_y + 1);
+                    } else {
+                        self.render_line(frame, inner_x, row_y, ">", 6);
+                    }
+                }
+                let text_x = if cursor.is_some() {
+                    inner_x + 10
+                } else {
+                    inner_x
+                };
+                let colour = if selected { 6 } else { 7 };
+                self.render_line(frame, text_x, row_y, line, colour);
+            }
+            return;
+        }
+
         fill_rect_frame(frame, rx, ry, rw, rh, BOX_BORDER_OUTER);
         fill_rect_frame(frame, rx + 1, ry + 1, rw - 2, rh - 2, BOX_BORDER_INNER);
         fill_rect_frame(frame, rx + 2, ry + 2, rw - 4, rh - 4, BOX_FILL);
@@ -401,5 +603,20 @@ mod tests {
             .filter(|p| p[0] > 230 && p[2] < 100)
             .count();
         assert!(highlighted_text > 5);
+    }
+
+    #[test]
+    fn wrap_lines_splits_long_text_within_width() {
+        let text = GameText::fallback();
+        let lines = text.wrap_lines("Hello world this is a long sentence\nNext line", 72);
+        assert!(lines.len() >= 3, "expected wrapping, got {lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("Next line"));
+        for line in &lines {
+            assert!(
+                text.measure_line(line) <= 72,
+                "line {line:?} exceeded 72px: {}",
+                text.measure_line(line)
+            );
+        }
     }
 }

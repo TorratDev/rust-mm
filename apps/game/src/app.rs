@@ -25,6 +25,7 @@ use rescue_sim::throw::{ThrowResult, ThrowSource};
 
 use crate::boot::RomCheck;
 use crate::campaign::{CampaignOutcome, CampaignState};
+use crate::campaign_art::CampaignArt;
 use crate::combat::{self, Act, ActKind, LOG_LINES, Tables};
 use crate::dungeon::{self, Dungeon, Figure, FloorData, IDLE_GROUP, MonsterArt, WALK_GROUP};
 use crate::ground::{GroundFlow, GroundScene};
@@ -162,6 +163,7 @@ pub struct App {
     text: GameText,
     /// Full campaign state (Quiz, Ground Mode, Story, Town Facilities), active when started.
     campaign: Option<CampaignState>,
+    campaign_art: Option<CampaignArt>,
     campaign_dungeon_id: u8,
     /// Ground/cutscene scene state when in [`Scene::Cutscene`] or [`Scene::Ground`].
     ground: Option<GroundScene>,
@@ -226,6 +228,7 @@ impl App {
             rng: GlobalRng::from_state(config.seed),
             text: GameText::fallback(),
             campaign: None,
+            campaign_art: None,
             campaign_dungeon_id: 0,
             ground: None,
             job_board: None,
@@ -245,6 +248,13 @@ impl App {
             && let Ok(loaded_text) = GameText::from_rom(rom, "e")
         {
             app.text = loaded_text;
+        }
+        if let Some(rom) = app.rom.as_deref() {
+            app.campaign_art = Some(CampaignArt::from_rom(
+                rom.to_vec(),
+                app.title.as_ref(),
+                app.backdrop,
+            ));
         }
         if app.scene == Scene::Dungeon {
             app.enter_dungeon();
@@ -353,10 +363,27 @@ impl App {
         &self.text
     }
 
+    /// Ensures the active campaign ground map and visible species sprites/portraits are cached.
+    fn sync_campaign_art(&mut self) {
+        let (Some(camp), Some(art)) = (self.campaign.as_ref(), self.campaign_art.as_mut()) else {
+            return;
+        };
+        if camp.quiz.is_none() {
+            art.ensure_map(camp.ground.map);
+        }
+        for sp in camp.active_species_ids() {
+            art.ensure_species(sp);
+        }
+    }
+
     /// Launches the full campaign loop starting from the Personality Quiz.
     pub fn start_campaign(&mut self) {
         self.leave_dungeon();
-        self.campaign = Some(CampaignState::new_game(self.config.seed));
+        self.campaign = Some(match self.rom.as_deref() {
+            Some(rom) => CampaignState::new_game_with_rom(self.config.seed, rom, &self.text),
+            None => CampaignState::new_game(self.config.seed),
+        });
+        self.sync_campaign_art();
         self.scene = Scene::Quiz;
     }
 
@@ -366,6 +393,7 @@ impl App {
             return None;
         }
         let camp = self.campaign.as_ref()?;
+        let art = self.campaign_art.as_ref();
         match self.scene {
             Scene::Credits => {
                 let mut frame = Frame::filled([12, 18, 48, 255]);
@@ -381,13 +409,13 @@ impl App {
                         ],
                         None,
                     ),
-                    Screen::Bottom => return Some(camp.render_bottom(&self.text)),
+                    Screen::Bottom => return Some(camp.render_bottom(&self.text, art, self.ticks)),
                 }
                 Some(frame)
             }
             Scene::Quiz | Scene::Ground => Some(match screen {
-                Screen::Top => camp.render_top(&self.text),
-                Screen::Bottom => camp.render_bottom(&self.text),
+                Screen::Top => camp.render_top(&self.text, art, self.ticks),
+                Screen::Bottom => camp.render_bottom(&self.text, art, self.ticks),
             }),
             _ => None,
         }
@@ -524,6 +552,7 @@ impl App {
         if matches!(self.scene, Scene::Quiz | Scene::Ground | Scene::Credits)
             && (self.campaign.is_some() || self.scene != Scene::Ground)
         {
+            self.ticks = self.ticks.wrapping_add(1);
             if self.scene == Scene::Credits {
                 if pressed.is_held(rescue_platform::DsButton::A)
                     || pressed.is_held(rescue_platform::DsButton::Start)
@@ -541,6 +570,7 @@ impl App {
                             Scene::Ground
                         };
                         self.campaign = Some(camp);
+                        self.sync_campaign_art();
                     }
                     CampaignOutcome::EnterDungeon { dungeon_id, floor } => {
                         self.config.dungeon = dungeon_id;
@@ -887,7 +917,7 @@ impl App {
     pub fn start_story_loop(&mut self) {
         let mut ground = GroundScene::with_opening_slice(self.config.seed);
         if let Some(rom) = self.rom.as_deref() {
-            let _ = ground.load_rom_map(rom, "t01p01");
+            let _ = ground.load_rom_map(rom, "T01P01");
         }
         self.ground = Some(ground);
         self.scene = Scene::Cutscene;
@@ -1949,6 +1979,53 @@ impl App {
         );
         if let Some(d) = self.game.as_ref().and_then(|g| g.dungeon()) {
             view.apply_fog(d.floor(), cell, sub, d.darkness());
+            if let Some(leader) = d.team().first() {
+                let status = rescue_render::lower::Status {
+                    basement: true,
+                    floor: u32::from(self.floor),
+                    level: u32::from(leader.info.level),
+                    hp: u32::from(leader.info.hp.max(0) as u16),
+                    max_hp: u32::from(leader.info.max_hp.max(0) as u16),
+                    flag: true,
+                };
+                view.draw_status_hud(data, &status);
+            }
+            let log_canvas = if !self.log.is_empty() && self.text.has_rom_font() {
+                let mut canvas = rescue_render::text::Canvas::window();
+                let tail: Vec<&str> = self
+                    .log
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(String::as_str)
+                    .collect();
+                for (i, line) in tail.iter().enumerate() {
+                    let y = rescue_render::text::LINE_START.1
+                        + i as i32 * rescue_render::text::LINE_PITCH;
+                    self.text.draw_to_canvas(
+                        &mut canvas,
+                        rescue_render::text::LINE_START.0,
+                        y,
+                        line,
+                        7,
+                    );
+                }
+                Some(canvas)
+            } else {
+                None
+            };
+            view.update_minimap(
+                d.floor(),
+                data,
+                d.team(),
+                d.wild(),
+                d.floor_items(),
+                d.floor().stairs,
+                log_canvas.as_ref(),
+            );
         }
     }
 

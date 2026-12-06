@@ -332,6 +332,11 @@ impl TitleArt {
         self.subdef.render(level)
     }
 
+    /// One `titlenK` menu backdrop at full brightness.
+    pub fn backdrop_frame(&self, index: usize) -> Option<Frame> {
+        self.backdrops.get(index).map(|b| b.render(FADE_FRAMES))
+    }
+
     /// The menu screen's lower screen.
     pub fn menu_bottom(&self, v: &MenuView<'_>) -> Frame {
         let Some(backdrop) = self.backdrops.get(v.backdrop) else {

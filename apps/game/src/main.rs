@@ -12,6 +12,7 @@
 mod app;
 mod boot;
 mod campaign;
+mod campaign_art;
 mod combat;
 mod diag;
 mod draw;
