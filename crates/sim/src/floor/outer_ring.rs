@@ -79,12 +79,10 @@ pub fn place_outer_ring_rooms(floor: &mut Floor, rng: &mut DungeonRng) -> Grid {
     grid
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::{NO_ROOM, TERRAIN_FLOOR, TERRAIN_TYPE_MASK};
-    
+    use super::*;
 
     fn is_border(x: usize, y: usize) -> bool {
         x == 0 || x == 5 || y == 0 || y == 3
@@ -202,5 +200,4 @@ mod tests {
         }
         assert_eq!(rng, expected);
     }
-
 }

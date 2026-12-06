@@ -1,5 +1,5 @@
-use super::*;
 use super::grid::{Dir, Grid};
+use super::*;
 
 /// The grid of layout case 10 (`GenerateOuterRoomsFloor`, `ov_0001::02150A10`)
 /// after step 2 in mode 0: the outer ring of cells are rooms and every interior
@@ -43,11 +43,10 @@ pub fn link_outer_rooms(grid: &mut Grid) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::Dir;
+    use super::*;
 
     #[test]
     fn outer_rooms_grid_marks_interior_invalid_and_links_by_hand() {
@@ -72,5 +71,4 @@ mod tests {
             (0..2).all(|y| !small.cell(x, y).invalid && small.cell(x, y).link_count() == 0)
         }));
     }
-
 }

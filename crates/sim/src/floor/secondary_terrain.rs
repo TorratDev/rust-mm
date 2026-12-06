@@ -167,17 +167,16 @@ pub fn generate_secondary_terrain(floor: &mut Floor, byte_0d: u8, ponds: u8, rng
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::cleanup::{
         ensure_impassable_tiles_are_walls, finalize_junctions, reset_inner_boundary_tile_rows,
     };
-    
+    use super::*;
+
     use super::super::grid::tiles_fnv1a;
     use super::super::hallways::generate_extra_hallways;
-    
+
     use super::super::test_support::floor_before_features;
 
     /// `GenerateSecondaryTerrainFormations` on the retail ROM, from
@@ -440,5 +439,4 @@ mod tests {
         }
         assert!(changed > 10, "{changed}");
     }
-
 }

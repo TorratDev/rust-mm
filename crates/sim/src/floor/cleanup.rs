@@ -10,7 +10,6 @@ use super::grid::{
 
 use super::spawns::{SPAWN_ITEM, SPAWN_STAIRS, SPAWN_TRAP};
 
-
 /// `ov_0001::02149A70` (`ResetInnerBoundaryTileRows`): clears the tiles of the
 /// second and the second-to-last row, and makes the ones at the two ends of
 /// those rows impassable walls.
@@ -77,7 +76,6 @@ pub fn finalize_junctions(floor: &mut Floor) {
         }
     }
 }
-
 
 /// Terrain bit `0x4`. Its meaning is not known yet. `StairsAlwaysReachable`
 /// treats a tile with it as open, and the last pass of `GenerateFloor` clears it.
@@ -326,20 +324,19 @@ pub fn secondary_to_terrain_3(floor: &mut Floor) {
     }
 }
 
-
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::grid::open_tile;
-    use super::super::spawns::tile_positions;
-    use super::super::spawns::tests::{SPAWN_ROWS, floor_at_spawn_non_enemies};
-    use super::super::test_support::FORCED_SEEDS;
-    use super::*;
     use super::super::features::{RoomFeatures, generate_maze_room, generate_monster_house};
+    use super::super::grid::open_tile;
     use super::super::grid::{spawn_fnv1a, tiles_fnv1a};
     use super::super::hallways::generate_extra_hallways;
     use super::super::secondary_terrain::generate_secondary_terrain;
+    use super::super::spawns::tests::{SPAWN_ROWS, floor_at_spawn_non_enemies};
+    use super::super::spawns::tile_positions;
     use super::super::spawns::{EnemySpawn, SpawnCounts, spawn_enemies, spawn_non_enemies};
-    
+    use super::super::test_support::FORCED_SEEDS;
+    use super::*;
+
     use super::super::test_support::{
         floor_before_features, one_room_floor, steps_between, unset_spawn_state,
     };
@@ -376,7 +373,6 @@ pub(super) mod tests {
         EndRow { spawn_row: 9, density: 8, resolve: (508_174_666, 0x1a9f_60d1_100f_9e4e),
             stairs_tiles: 0x1c0c_ae3a_4208_9c0d, end_tiles: 0x1c0c_ae3a_4208_9c0d },
     ];
-
 
     #[test]
     fn end_of_generate_floor_matches_the_retail_floors() {
@@ -520,7 +516,6 @@ pub(super) mod tests {
         }
     }
 
-
     /// Branches of `StairsAlwaysReachable` the retail floors do not reach,
     /// and the small passes at the end of `GenerateFloor`.
     #[test]
@@ -569,5 +564,4 @@ pub(super) mod tests {
         assert_eq!(floor.tile(40, 10).unwrap().terrain, TERRAIN_FLOOR);
         assert_eq!(floor.tile(9, 10).unwrap().terrain, TERRAIN_FLOOR);
     }
-
 }

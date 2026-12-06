@@ -39,11 +39,10 @@ pub fn merge_cells_down(floor: &mut Floor, grid: &mut Grid, x: usize, y: usize, 
     bottom.extra_mark = true;
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::{Dir, GridMode};
+    use super::*;
 
     #[test]
     fn beetle_links_join_each_row_as_twelve_bytes() {
@@ -57,5 +56,4 @@ mod tests {
         }
         assert_eq!(total, 12);
     }
-
 }

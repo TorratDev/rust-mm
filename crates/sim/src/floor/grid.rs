@@ -414,7 +414,6 @@ impl Grid {
     }
 }
 
-
 /// FNV-1a 64 over the spawn word (`u16`, little endian) of every tile, row by
 /// row; `spawnFnv1a` of `floor_stages.py`.
 #[must_use]
@@ -496,7 +495,6 @@ pub(super) fn open_tile(floor: &mut Floor, x: i32, y: i32, room: u8) {
     }
 }
 
-
 /// The room bound of a cell's start tile, read as the room that the extra
 /// link paints over its rectangle.
 pub(super) fn room_at_cell_start(floor: &Floor, cell: &GridCell) -> u8 {
@@ -516,7 +514,6 @@ pub(super) fn paint_floor(floor: &mut Floor, (x0, x1): (i32, i32), (y0, y1): (i3
         }
     }
 }
-
 
 /// Width and height of a cell's bounds.
 pub(super) fn span(cell: &GridCell) -> (i32, i32) {
@@ -550,12 +547,10 @@ pub(super) fn make_secondary(floor: &mut Floor, x: i32, y: i32, extra: u16) {
     }
 }
 
-
 /// Room number at `(x, y)`; outside the map it reads as [`NO_ROOM`].
 pub(super) fn room_at(floor: &Floor, x: i32, y: i32) -> u8 {
     floor.tile(x, y).map_or(NO_ROOM, |t| t.room)
 }
-
 
 /// The cell loop of layout cases 3 and 4, in row order. An invalid cell is
 /// skipped. A cell without its room flag is an anchor: two draws (x, then y),
@@ -601,11 +596,10 @@ pub(super) fn place_flagged_cells(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::test_support::one_room_floor;
+    use super::*;
 
     #[test]
     fn reset_floor_has_a_wall_border() {
@@ -635,7 +629,6 @@ mod tests {
         assert_eq!(ys, [0, 16, 32]);
     }
 
-
     #[test]
     fn init_grid_marks_unused_columns() {
         let small = Grid::new(4, 2, GridMode::LeftHalf);
@@ -652,14 +645,12 @@ mod tests {
         assert!(large.cells.iter().all(|c| !c.invalid && c.has_room));
     }
 
-
     #[test]
     fn grid_bounds_round_down() {
         let (xs, ys) = grid_bounds(5, 3);
         assert_eq!(xs, [0, 11, 22, 33, 44, 55]);
         assert_eq!(ys, [0, 10, 20, 30]);
     }
-
 
     #[test]
     fn room_exits_are_in_column_order_and_stop_at_0x20() {
@@ -682,5 +673,4 @@ mod tests {
         let first: Vec<(i16, i16)> = (0..4).flat_map(|x| (0..8).map(move |y| (x, y))).collect();
         assert_eq!(floor.room_exits(0), first);
     }
-
 }

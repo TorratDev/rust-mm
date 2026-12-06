@@ -10,7 +10,6 @@ pub const CROSSROADS_XB: [i32; 6] = [0, 11, 22, 33, 44, 56];
 /// Row boundaries of the crossroads grid, 4 rows.
 pub const CROSSROADS_YB: [i32; 5] = [1, 9, 16, 23, 31];
 
-
 /// The first part of `GenerateCrossroadsFloor` (layout case 4): the 5 × 4
 /// grid, its four invalid corners, the 6 inner anchors, the 10 border rooms
 /// and the 34 link bytes set by hand (`docs/re/layout-cases-4-6-7.md`). No
@@ -51,11 +50,10 @@ pub fn place_crossroads_rooms(floor: &mut Floor, rng: &mut DungeonRng) -> Grid {
     grid
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     use super::super::test_support::steps_from;
 
     #[test]
@@ -95,5 +93,4 @@ mod tests {
         // the middle rows' rooms is Range(4, 4), which draws nothing.
         assert_eq!(rng, steps_from(seed, 48));
     }
-
 }

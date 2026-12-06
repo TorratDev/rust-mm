@@ -43,16 +43,14 @@ pub fn generate_one_room_monster_house(
     features
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::cleanup::{
-        finalize_junctions,
-        mark_hallway_junctions, resolve_invalid_spawns,
+        finalize_junctions, mark_hallway_junctions, resolve_invalid_spawns,
     };
     use super::super::grid::{spawn_fnv1a, tiles_fnv1a};
-    
+    use super::*;
+
     use super::super::spawns::{EnemySpawn, SpawnCounts, spawn_enemies, spawn_non_enemies};
     use super::super::test_support::unset_spawn_state;
 
@@ -108,5 +106,4 @@ mod tests {
             (2_325_641_190, 0xcc90_5992_3887_ccf4, 0xdfd7_73eb_48aa_6077)
         );
     }
-
 }

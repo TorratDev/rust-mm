@@ -171,7 +171,6 @@ fn extra_link_allowed(cell: &GridCell) -> bool {
     !cell.invalid && cell.hallway_mark && cell.has_room && !cell.flag_09 && !cell.extra_linked
 }
 
-
 /// The extra link to the west: cell `(x - 1, y)` takes the bounds of both
 /// cells (the start column stays, the end moves to this cell's end).
 fn extra_west(floor: &mut Floor, grid: &mut Grid, x: usize, y: usize) {
@@ -507,12 +506,10 @@ fn dig_segment(floor: &mut Floor, start: (i32, i32), end: (i32, i32), origin: (i
     true
 }
 
-
 /// Walk steps `(dx, dy)` by direction number 0, 2, 4, 6 (south, east, north,
 /// west) in the table `ov_0001::0214FF30` reads (odd entries, the diagonals,
 /// are not used).
 const EXTRA_STEPS: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
-
 
 /// Generation step 11 of a standard floor (`ov_0001::0214FF30`,
 /// `GenerateExtraHallways` in `pmd-red`): `count` attempts to dig a winding
@@ -628,14 +625,13 @@ pub fn generate_extra_hallways(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::test_support::{
         ENSURE_SEEDS, FIRST_FLOOR_WALK_STEPS, FORCED_SEEDS, NATURAL_SEED, first_floor_steps,
         floor_before_features,
     };
+    use super::*;
 
     /// Step 6 checkpoints from the retail ROM, in the order of
     /// [`NATURAL_SEED`] and [`FORCED_SEEDS`]: the dungeon RNG state at the
@@ -702,7 +698,6 @@ mod tests {
         }
     }
 
-
     /// Step 11 checkpoints from the retail ROM, in the order of
     /// [`NATURAL_SEED`] and [`FORCED_SEEDS`]: the dungeon RNG state and
     /// `tilesFnv1a` at the entry of step 12. The count (floor properties
@@ -713,7 +708,6 @@ mod tests {
         (764_592_701, 0xf251_6ef3_4075_0e51),
         (1_671_193_971, 0x3299_603e_f26a_4dfd),
     ];
-
 
     #[test]
     fn extra_hallways_match_the_retail_rng_budget_and_tiles() {
@@ -726,5 +720,4 @@ mod tests {
             assert_eq!(tiles_fnv1a(&floor), tiles, "case {i}, tiles");
         }
     }
-
 }

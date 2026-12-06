@@ -1,8 +1,8 @@
-use crate::rng::DungeonRng;
-use super::*;
 use super::cleanup::tests::{END_ROWS, SHOP_END_ROWS, TEST_SHOP_CHANCES};
 use super::spawns::tests::SPAWN_ROWS;
 use super::test_support::{FIRST_FLOOR_WALK_STEPS, NATURAL_SEED};
+use super::*;
+use crate::rng::DungeonRng;
 
 /// The dungeon RNG state at `GenerateFloor`'s entry for the natural seed:
 /// [`NATURAL_SEED`]'s step-3 state, 11 LCG steps back (the prologue's

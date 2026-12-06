@@ -1,7 +1,6 @@
 use super::*;
 use crate::rng::DungeonRng;
 
-
 use super::grid::{Dir, Floor, Grid, paint_floor, set_bounds};
 
 /// Column boundaries of the two-room grid (`GenerateTwoRoomsWithMonsterHouseFloor`'s
@@ -38,12 +37,11 @@ pub fn place_two_rooms(floor: &mut Floor, rng: &mut DungeonRng) -> Grid {
     grid
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::Dir;
     use super::super::test_support::steps_from;
+    use super::*;
 
     #[test]
     fn two_rooms_stay_in_their_columns_and_link_east() {
@@ -59,7 +57,6 @@ mod tests {
         }
         assert!(grid.cell(0, 0).link(Dir::East) && grid.cell(1, 0).link(Dir::West));
     }
-
 
     #[test]
     fn two_rooms_make_eight_draws_in_room_order() {

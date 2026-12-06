@@ -3,12 +3,7 @@ use crate::rng::DungeonRng;
 
 use rescue_formats::fixedmap::{FixedMapEntry, TileStream};
 
-
-use super::grid::{
-    Floor, Grid, TERRAIN_TYPE_MASK,
-    Tile, open_tile, set_bounds,
-};
-
+use super::grid::{Floor, Grid, TERRAIN_TYPE_MASK, Tile, open_tile, set_bounds};
 
 /// Size of one entry of the `0x10`-`0xDB` tile-code table (`021AC208`).
 pub const FIXED_TILE_ENTRY_SIZE: usize = 16;
@@ -433,12 +428,11 @@ fn stage_fixed_room(
     out.staged = Some(staged);
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::NO_ROOM;
     use super::super::test_support::steps_from;
+    use super::*;
 
     fn setter(code: u8, table: &[u8], spawn_now: bool) -> (Tile, FixedRoomOut) {
         let mut t = Tile::EMPTY;
@@ -824,5 +818,4 @@ mod tests {
         place_fixed_room(&mut other, 3, &one, 0, &[], &mut FixedRoomOut::default());
         assert_eq!(other.tile(2, 5).unwrap().terrain & 3, 3);
     }
-
 }

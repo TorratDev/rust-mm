@@ -3,9 +3,7 @@ use crate::rng::DungeonRng;
 
 use super::features::TERRAIN_MONSTER_HOUSE;
 
-use super::grid::{
-    Floor, HEIGHT, NO_ROOM, TERRAIN_FLOOR, TERRAIN_TYPE_MASK, WIDTH,
-};
+use super::grid::{Floor, HEIGHT, NO_ROOM, TERRAIN_FLOOR, TERRAIN_TYPE_MASK, WIDTH};
 
 /// What `SpawnNonEnemies` reads from the floor properties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -393,10 +391,8 @@ pub fn pick_spawn_tile(
     None
 }
 
-
 #[cfg(test)]
 pub(super) mod tests {
-    use super::*;
     use super::super::cleanup::{
         ensure_impassable_tiles_are_walls, finalize_junctions, reset_inner_boundary_tile_rows,
     };
@@ -404,7 +400,8 @@ pub(super) mod tests {
     use super::super::grid::{spawn_fnv1a, tiles_fnv1a};
     use super::super::hallways::generate_extra_hallways;
     use super::super::secondary_terrain::generate_secondary_terrain;
-    
+    use super::*;
+
     use super::super::test_support::{floor_before_features, one_room_floor, unset_spawn_state};
 
     /// `SpawnNonEnemies` on the retail ROM, from `floor_stages.py` (rows after
@@ -679,7 +676,6 @@ pub(super) mod tests {
         },
     ];
 
-
     /// The floor and RNG of `row` at the entry of `SpawnNonEnemies`.
     pub(in crate::floor) fn floor_at_spawn_non_enemies(row: &SpawnRow) -> (Floor, DungeonRng) {
         let (mut floor, mut grid, mut rng) = floor_before_features(row.grid_y, row.std3, row.std5);
@@ -748,7 +744,6 @@ pub(super) mod tests {
             "{houses} {buried} {traps}"
         );
     }
-
 
     /// Branches the first floor cannot reach, read from the disassembly: with
     /// both pairs set and no counts, the step draws nothing; floor type 2 turns
@@ -895,5 +890,4 @@ pub(super) mod tests {
             4
         );
     }
-
 }

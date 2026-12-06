@@ -1,8 +1,8 @@
-use crate::rng::DungeonRng;
 use super::grid::{Floor, Grid, GridMode, NO_ROOM, grid_bounds, open_tile};
 use super::hallways::{create_hallways, ensure_connected_grid};
 use super::spawns::SpawnState;
 use super::standard::{assign_connections, assign_rooms, place_rooms};
+use crate::rng::DungeonRng;
 
 /// Dungeon RNG states measured on the retail ROM by
 /// `verification/v7-trace/floor_stages.py` on the first floor of a new
@@ -60,7 +60,6 @@ pub(super) fn first_floor_steps(grid_y: usize, std3: u32) -> (u32, u32, Floor, G
     (after_std3, rng.state(), floor, grid)
 }
 
-
 /// Walk length (floor-properties byte `+0x05`) of the first floor, pinned by
 /// the RNG budget: the walk draws two numbers a step and the dead-end pass
 /// draws none on these grids, so 33 steps need 15 walk steps.
@@ -72,9 +71,12 @@ pub(super) const FIRST_FLOOR_WALK_STEPS: u8 = 15;
 /// seeds and 34 for `0xCAFEBABF`.
 pub(super) const STEP6_ENTRY: [u32; 4] = [3_888_478_419, 958_992_781, 96_248_885, 756_241_683];
 
-
 /// Steps 1 to 7 of the first floor from the recorded states.
-pub(super) fn floor_before_features(grid_y: usize, std3: u32, std5: u32) -> (Floor, Grid, DungeonRng) {
+pub(super) fn floor_before_features(
+    grid_y: usize,
+    std3: u32,
+    std5: u32,
+) -> (Floor, Grid, DungeonRng) {
     let (_, _, mut floor, mut grid) = first_floor_steps(grid_y, std3);
     let mut rng = DungeonRng::from_state(std5);
     assign_connections(&mut grid, FIRST_FLOOR_WALK_STEPS, false, &mut rng);
@@ -83,7 +85,6 @@ pub(super) fn floor_before_features(grid_y: usize, std3: u32, std5: u32) -> (Flo
     ensure_connected_grid(&mut floor, &mut grid, &xs, &ys, &mut rng);
     (floor, grid, rng)
 }
-
 
 /// The seed behind row `i` of [`FINISH_ROWS`]: the natural seed, the three
 /// forced seeds, then [`ENSURE_SEEDS`]. Returns the grid height and the
@@ -111,7 +112,6 @@ pub(super) fn unset_spawn_state() -> SpawnState {
     }
 }
 
-
 /// The RNG steps from `from` to `to`.
 pub(super) fn steps_between(from: u32, to: u32) -> usize {
     let mut rng = DungeonRng::from_state(from);
@@ -123,7 +123,6 @@ pub(super) fn steps_between(from: u32, to: u32) -> usize {
     steps
 }
 
-
 /// A floor of one 10 x 6 room (room 3) in an otherwise walled map.
 pub(super) fn one_room_floor() -> Floor {
     let mut floor = Floor::new();
@@ -134,7 +133,6 @@ pub(super) fn one_room_floor() -> Floor {
     }
     floor
 }
-
 
 pub(super) fn steps_from(seed: u32, n: usize) -> DungeonRng {
     let mut expected = DungeonRng::new(seed);
@@ -334,4 +332,3 @@ pub(super) const ENSURE_SEEDS: &[(usize, u32, u32, u32, u64)] = &[
         0xee83_2232_f3d3_0df3,
     ),
 ];
-

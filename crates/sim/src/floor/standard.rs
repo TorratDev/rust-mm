@@ -258,13 +258,12 @@ fn fill_dead_ends(grid: &mut Grid, rng: &mut DungeonRng) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::test_support::{
         FIRST_FLOOR_WALK_STEPS, FORCED_SEEDS, NATURAL_SEED, STEP6_ENTRY, first_floor_steps,
     };
+    use super::*;
 
     #[test]
     fn standard_steps_match_the_retail_rng_budget() {
@@ -277,7 +276,6 @@ mod tests {
             assert_eq!(after_std4, stages.std5, "case {i}, step 4");
         }
     }
-
 
     #[test]
     fn connections_match_the_retail_rng_budget() {
@@ -292,7 +290,6 @@ mod tests {
             assert_eq!(rng.state(), std6, "case {i}, step 6 entry");
         }
     }
-
 
     #[test]
     fn connections_are_symmetric_and_leave_invalid_cells_once() {
@@ -320,7 +317,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn rooms_and_anchors_are_open_floor_inside_their_cells() {
@@ -367,5 +363,4 @@ mod tests {
         assert!(first_pass < 2);
         assert!(rooms >= 1 && rooms <= first_pass + 1, "{rooms}");
     }
-
 }

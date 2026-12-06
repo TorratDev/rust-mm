@@ -4,10 +4,9 @@ use crate::rng::DungeonRng;
 use super::features::{MazeWall, make_maze};
 
 use super::grid::{
-    Floor, Grid, GridCell, NO_ROOM, TERRAIN_FLOOR,
-    make_secondary, make_wall, room_at, span, terrain_type,
+    Floor, Grid, GridCell, NO_ROOM, TERRAIN_FLOOR, make_secondary, make_wall, room_at, span,
+    terrain_type,
 };
-
 
 /// The 8 directions of the game's direction table, starting south and turning
 /// through east, north and west (`dx`, `dy`).
@@ -313,17 +312,16 @@ fn build_structure(
     cell.flag_09 = true;
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::cleanup::{
         ensure_impassable_tiles_are_walls, finalize_junctions, reset_inner_boundary_tile_rows,
     };
     use super::super::features::RoomFeatures;
     use super::super::grid::tiles_fnv1a;
     use super::super::hallways::generate_extra_hallways;
-    
+    use super::*;
+
     use super::super::test_support::{floor_before_features, seed_row};
 
     /// Steps 12 and 13 and the three tile passes on the retail ROM, from
@@ -941,5 +939,4 @@ mod tests {
             "{cut} {built} {finished}"
         );
     }
-
 }

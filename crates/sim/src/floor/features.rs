@@ -73,7 +73,6 @@ fn candidates(grid: &Grid, test: impl Fn(&GridCell) -> bool) -> Vec<(usize, usiz
     found
 }
 
-
 /// How a maze turns its paths into wall: plain wall, or, when the maze belongs
 /// to a secondary structure (step 13), the secondary terrain on the tiles of
 /// the given room (`ov_0001::0214DB18`).
@@ -370,15 +369,14 @@ pub fn generate_monster_house(
     true
 }
 
-
 #[cfg(test)]
 #[path = "features_tests.rs"]
 mod golden_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::test_support::{FORCED_SEEDS, NATURAL_SEED, floor_before_features};
+    use super::*;
 
     #[test]
     fn features_with_zero_chance_draw_nothing() {
@@ -467,5 +465,4 @@ mod tests {
             assert_eq!(rng.state(), one_draw);
         }
     }
-
 }

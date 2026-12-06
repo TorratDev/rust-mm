@@ -5,7 +5,6 @@ use super::grid::{Floor, GridMode, HEIGHT, TERRAIN_FLOOR, TERRAIN_TYPE_MASK, WID
 /// Grid draws allowed before `GenerateFloor` gives up and uses 4 × 4.
 const MAX_GRID_DRAWS: usize = 32;
 
-
 /// Layout attempts (the inner retry loop of `GenerateFloor`) before it falls
 /// back to a one-room monster house.
 pub const MAX_LAYOUT_ATTEMPTS: usize = 10;
@@ -172,13 +171,10 @@ pub fn stairs_check(
     !unset(second) && reachable(second.0, second.1)
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::grid::{ANCHOR_ROOM, open_tile};
-    
-    
+    use super::*;
 
     #[test]
     fn layout_prologue_reaches_standard_floor_entry() {
@@ -318,5 +314,4 @@ mod tests {
         assert!(!stairs_check(set, set, 0, |_, _| false));
         assert!(stairs_check(set, set, 0, |x, y| (x, y) == (5, 6)));
     }
-
 }

@@ -1,12 +1,11 @@
-use super::*;
 use super::grid::{Dir, Grid};
+use super::*;
 
 /// Column boundaries of the cross grid (`GenerateCrossFloor`), 3 columns.
 pub const CROSS_XB: [i32; 4] = [11, 22, 33, 44];
 
 /// Row boundaries of the cross grid, 3 rows.
 pub const CROSS_YB: [i32; 4] = [2, 11, 20, 30];
-
 
 /// The 3 × 3 grid of layout case 7 before its rooms are placed: the four
 /// corners are invalid and every other cell holds a room.
@@ -39,11 +38,9 @@ pub fn link_cross(grid: &mut Grid) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    
 
     #[test]
     fn cross_grid_has_five_rooms_and_eight_links() {
@@ -65,5 +62,4 @@ mod tests {
         assert_eq!((rooms, total), (5, 8));
         assert_eq!(grid.cell(1, 1).link_count(), 4);
     }
-
 }
