@@ -13,6 +13,19 @@ How to build, on your own machine and from your own dump, a Ghidra project with 
 | JDK | 21 (64-bit) | e.g. Eclipse Temurin 21, or `openjdk-21-jdk` on Debian/Ubuntu |
 | Ghidra | 11.4.3 (tested) | [release page](https://github.com/NationalSecurityAgency/ghidra/releases), file `ghidra_11.4.3_PUBLIC_20251203.zip`. Ghidra 12.1.4 also works (retail run, see "Tested so far"). |
 
+### Tool and project paths (Linux and Windows)
+
+Standard locations outside the repository used by scripts and agent prompts:
+
+| Item | Linux | Windows |
+|------|-------|---------|
+| Ghidra install (`GHIDRA_INSTALL_DIR`) | `~/tools/ghidra_11.4.3_PUBLIC` (or `12.1.4_PUBLIC`) | `C:\tools\ghidra_11.4.3_PUBLIC` (or `12.1.4_PUBLIC`) |
+| Extracted code (`RESCUE_CODE`) | `~/rescue-re/code` | `C:\rescue-re\code` (or `%USERPROFILE%\rescue-re\code`) |
+| Ghidra projects & copies (`rescue-arm9*`) | `~/rescue-re/ghidra` | `C:\rescue-re\ghidra` (or `%USERPROFILE%\rescue-re\ghidra`) |
+| ARM9 text export (`RESCUE_EXPORT`) | `~/rescue-re/export` | `C:\rescue-re\export` (or `%USERPROFILE%\rescue-re\export`) |
+| ARM7 text export | `~/rescue-re/export-arm7` | `C:\rescue-re\export-arm7` (or `%USERPROFILE%\rescue-re\export-arm7`) |
+| Python with `py-desmume` (`RESCUE_PY`) | `~/venvs/desmume/bin/python` | `%USERPROFILE%\venvs\desmume\Scripts\python.exe` |
+
 Unzip Ghidra anywhere and set `GHIDRA_INSTALL_DIR` to the folder that holds `ghidraRun` / `ghidraRun.bat`:
 
 ```sh
