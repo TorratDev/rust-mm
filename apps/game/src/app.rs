@@ -35,7 +35,7 @@ use crate::job_board::JobBoardUi;
 use crate::menus::{GiveMenu, ShopConfirm, StairsConfirm, TeamMenu, TeamStep};
 use crate::options::{OptionsMenu, OptionsOutcome};
 use crate::save;
-use crate::scene::{MenuItem, Scene};
+use crate::scene::{DevOption, MenuItem, Scene};
 use crate::text::GameText;
 use crate::title::{self, MenuClock, MenuView, PanelView, TitleArt};
 use crate::walk::Walk;
@@ -308,6 +308,11 @@ impl App {
     /// The number of entries on the main menu.
     pub fn menu_items(&self) -> usize {
         MenuItem::list(self.has_save).len()
+    }
+
+    /// Whether a suspend save is present.
+    pub fn has_save(&self) -> bool {
+        self.has_save
     }
 
     /// Why the last suspend or Continue failed, if it did.
@@ -602,8 +607,34 @@ impl App {
             }
             if matches!(self.scene, Scene::Menu { .. }) && !matches!(next, Scene::Menu { .. }) {
                 self.start_leave(Leave::Scene(next));
+            } else if matches!(self.scene, Scene::DevMenu { .. })
+                && !matches!(next, Scene::DevMenu { .. })
+            {
+                match next {
+                    Scene::Dungeon => {
+                        self.campaign = None;
+                        self.ground = None;
+                        self.scene = Scene::Dungeon;
+                    }
+                    Scene::Ground => {
+                        self.leave_dungeon();
+                        self.ground = None;
+                        self.campaign = Some(CampaignState::new_ground_hub(self.config.seed));
+                        self.scene = Scene::Ground;
+                        return Flow::Continue;
+                    }
+                    Scene::Cutscene => {
+                        self.campaign = None;
+                        self.start_story_loop();
+                        return Flow::Continue;
+                    }
+                    other => self.scene = other,
+                }
             } else {
                 self.scene = next;
+                if self.scene == Scene::Quiz && self.campaign.is_none() {
+                    self.start_campaign();
+                }
             }
         }
         self.track_menu();
@@ -647,7 +678,12 @@ impl App {
         if done {
             self.clock = None;
             match self.leave.take() {
-                Some(Leave::Scene(s)) => self.scene = s,
+                Some(Leave::Scene(s)) => {
+                    self.scene = s;
+                    if self.scene == Scene::Quiz && self.campaign.is_none() {
+                        self.start_campaign();
+                    }
+                }
                 Some(Leave::Continue) => self.continue_run(),
                 None => {}
             }
@@ -667,7 +703,12 @@ impl App {
             }
             // No clock (the scene was set from outside): leave at once.
             None => match leave {
-                Leave::Scene(s) => self.scene = s,
+                Leave::Scene(s) => {
+                    self.scene = s;
+                    if self.scene == Scene::Quiz && self.campaign.is_none() {
+                        self.start_campaign();
+                    }
+                }
                 Leave::Continue => self.continue_run(),
             },
         }
@@ -801,6 +842,19 @@ impl App {
                 }))
             }
             (Scene::Options, Screen::Top) => Some(art.menu_top(title::FADE_FRAMES)),
+            (Scene::DevMenu { cursor }, _) => {
+                if screen == Screen::Top {
+                    return Some(art.menu_top(title::FADE_FRAMES));
+                }
+                let lines = [String::from("Dev Tools (Debug Only)")];
+                let choices: Vec<&str> = DevOption::ALL.iter().map(|o| o.label()).collect();
+                Some(art.panel_bottom(&PanelView {
+                    backdrop: self.backdrop,
+                    lines: &lines,
+                    choices: &choices,
+                    cursor,
+                }))
+            }
             _ => None,
         }
     }
@@ -1055,11 +1109,48 @@ impl App {
                     .ok()
             });
         }
-        let mut leader = leader_monster(leader, species);
+        let leader_pos = leader;
+        let mut leader = leader_monster(leader_pos, species);
         if let Some(mv) = self.tables.as_ref().and_then(|t| t.moves.get(START_MOVE)) {
             leader.info.moves[0] = MoveSlot::new(mv);
         }
-        let team = vec![leader];
+        let mut team = vec![leader];
+        if let Some(camp) = &self.campaign {
+            let active = camp.prog.active_team();
+            if let Some(hero_member) = active.first() {
+                team[0].info.level = hero_member.level;
+                team[0].info.iq = hero_member.iq;
+            }
+            if let Some(partner_member) = active.get(1) {
+                let adj = [
+                    (0, 1),
+                    (1, 0),
+                    (0, -1),
+                    (-1, 0),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                ];
+                let partner_pos = adj
+                    .iter()
+                    .map(|&(dx, dy)| (leader_pos.0 + dx, leader_pos.1 + dy))
+                    .find(|&(x, y)| {
+                        map.tile(i32::from(x), i32::from(y))
+                            .is_some_and(|t| (t.terrain & 3) == 1)
+                    });
+                if let Some(p_pos) = partner_pos {
+                    let mut partner = leader_monster(p_pos, partner_member.species);
+                    partner.info.is_team_leader = false;
+                    partner.info.level = partner_member.level;
+                    partner.info.iq = partner_member.iq;
+                    if let Some(mv) = self.tables.as_ref().and_then(|t| t.moves.get(START_MOVE)) {
+                        partner.info.moves[0] = MoveSlot::new(mv);
+                    }
+                    team.push(partner);
+                }
+            }
+        }
         let seed = self.config.seed;
         let Some(mut game) = start_run(seed, (map, team, speed), (wild, sleep), floors) else {
             return self.back_to_menu();
@@ -2616,8 +2707,18 @@ mod tests {
         assert_eq!(app.scene, Scene::Menu { cursor: 1 });
         choose(&mut app, DsButton::Up);
         choose(&mut app, DsButton::A);
+        assert_eq!(app.scene, Scene::Quiz);
+        // Complete 8 quiz questions + gender + reveal + partner + 4 tutorial dialogue lines.
+        for _ in 0..15 {
+            tap(&mut app, DsButton::A);
+        }
         assert_eq!(app.scene, Scene::Dungeon);
         assert!(app.dungeon().is_some(), "entering builds the floor");
+        assert_eq!(
+            app.game.as_ref().unwrap().dungeon().unwrap().team().len(),
+            2,
+            "hero and partner spawn in Tiny Woods"
+        );
         // B is run, not back: the dungeon stays up until the stairs clear it.
         tap(&mut app, DsButton::B);
         assert_eq!(app.scene, Scene::Dungeon);
@@ -2629,7 +2730,7 @@ mod tests {
         app.scene = Scene::Title;
         tap(&mut app, DsButton::Start);
         assert_eq!(app.scene, Scene::Menu { cursor: 0 });
-        for _ in 0..crate::title::FADE_FRAMES {
+        for _ in 0..crate::title::FADE_FRAMES / 2 {
             app.tick(held(DsButton::Down));
             app.tick(ButtonState::default());
         }
@@ -2658,7 +2759,7 @@ mod tests {
         }
         app.tick(ButtonState::default());
         app.tick(ButtonState::default());
-        assert_eq!(app.scene, Scene::Dungeon);
+        assert_eq!(app.scene, Scene::Quiz);
     }
 
     #[test]
@@ -2669,7 +2770,8 @@ mod tests {
         tap(&mut app, DsButton::Start);
         assert_eq!(app.backdrop, title::backdrop_from(rng.next_u32()));
         choose(&mut app, DsButton::A);
-        assert_eq!(app.scene, Scene::Dungeon);
+        assert_eq!(app.scene, Scene::Quiz);
+        app.campaign = None;
         app.back_to_menu();
         app.tick(ButtonState::default());
         assert_eq!(app.backdrop, title::backdrop_from(rng.next_u32()));
@@ -2925,7 +3027,11 @@ mod tests {
         assert_eq!(app.scene, Scene::Title);
         assert!(app.game.is_none(), "suspend drops the run");
         assert!(path.is_file());
-        assert_eq!(app.menu_items(), 6, "the save menu is offered");
+        assert_eq!(
+            app.menu_items(),
+            MenuItem::list(true).len(),
+            "the save menu is offered"
+        );
 
         continue_from_title(&mut app);
         assert_eq!(app.scene, Scene::Dungeon);
@@ -2944,10 +3050,10 @@ mod tests {
     fn a_fresh_boot_has_no_continue_and_a_new_app_sees_an_existing_save() {
         let path = scratch("exists");
         let mut app = saving_app(&path);
-        assert_eq!(app.menu_items(), 2);
+        assert_eq!(app.menu_items(), MenuItem::list(false).len());
         suspend_from_menu(&mut app);
         let again = App::new(&ready(), None, RUN, false).with_save_path(Some(path.clone()));
-        assert_eq!(again.menu_items(), 6);
+        assert_eq!(again.menu_items(), MenuItem::list(true).len());
         let _ = std::fs::remove_dir_all(path.parent().expect("a dir"));
     }
 
@@ -2976,10 +3082,14 @@ mod tests {
         tap(&mut app, DsButton::A);
         assert_eq!(app.scene, Scene::Menu { cursor: 0 });
         assert!(!path.exists(), "the save is gone");
-        assert_eq!(app.menu_items(), 2, "the fresh-boot menu");
+        assert_eq!(
+            app.menu_items(),
+            MenuItem::list(false).len(),
+            "the fresh-boot menu"
+        );
         fade(&mut app);
         choose(&mut app, DsButton::A);
-        assert_eq!(app.scene, Scene::Dungeon, "row 0 is New Game again");
+        assert_eq!(app.scene, Scene::Quiz, "row 0 is New Game again");
         let _ = std::fs::remove_dir_all(path.parent().expect("a dir"));
     }
 
@@ -2993,7 +3103,7 @@ mod tests {
             tap(&mut app, answer);
             assert_eq!(app.scene, Scene::Menu { cursor: 1 });
             assert!(path.is_file());
-            assert_eq!(app.menu_items(), 6);
+            assert_eq!(app.menu_items(), MenuItem::list(true).len());
             let _ = std::fs::remove_dir_all(path.parent().expect("a dir"));
         }
     }
@@ -3095,15 +3205,29 @@ mod tests {
         assert!(app.campaign_frame(Screen::Top).is_some());
         assert!(app.campaign_frame(Screen::Bottom).is_some());
 
-        // Complete 3 quiz questions and 2 opening script dialogues.
-        for _ in 0..5 {
+        // Complete 8 quiz questions + gender + reveal + partner (11 A) and 4 tutorial lines (4 A).
+        for _ in 0..15 {
             tap(&mut app, DsButton::A);
         }
+        assert_eq!(app.scene, Scene::Dungeon);
+        assert!(app.game.is_some());
+        assert_eq!(
+            app.game.as_ref().unwrap().dungeon().unwrap().team().len(),
+            2
+        );
+
+        // Clearing Tiny Woods (Ch 0) advances to Chapter 1 in Ground mode (TeamBase).
+        walk_onto_the_stairs(&mut app);
         assert_eq!(app.scene, Scene::Ground);
+        assert_eq!(app.campaign.as_ref().unwrap().chapter, 1);
         assert_eq!(
             app.campaign.as_ref().unwrap().ground.map,
             crate::campaign::GroundMap::TeamBase
         );
+        // Dismiss Butterfree/Partner celebration lines.
+        while app.campaign.as_ref().unwrap().script.is_some() {
+            tap(&mut app, DsButton::A);
+        }
 
         // Exit TeamBase -> BaseOutside, talk to Dungeon Trail, confirm entry -> Scene::Dungeon.
         {
@@ -3122,14 +3246,31 @@ mod tests {
             camp.ground.player_y = 96;
         }
         tap(&mut app, DsButton::A); // Talk to AdventureExit -> prompt
-        tap(&mut app, DsButton::A); // Confirm -> enters Chapter 0 dungeon (Tiny Woods)
+        tap(&mut app, DsButton::A); // Confirm -> enters Chapter 1 dungeon (Thunderwave Cave)
         assert_eq!(app.scene, Scene::Dungeon);
         assert!(app.game.is_some());
 
-        // Clearing the dungeon syncs progression back and advances campaign chapter in Ground mode.
+        // Clearing Thunderwave Cave advances to chapter 2 in Ground mode.
         walk_onto_the_stairs(&mut app);
         assert_eq!(app.scene, Scene::Ground);
-        assert_eq!(app.campaign.as_ref().unwrap().chapter, 1);
+        assert_eq!(app.campaign.as_ref().unwrap().chapter, 2);
+    }
+
+    #[test]
+    fn dev_menu_quick_dungeon_and_ground_hub_skip_quiz() {
+        let mut app = App::new(&ready(), None, RUN, false);
+        app.scene = Scene::DevMenu { cursor: 0 };
+        tap(&mut app, DsButton::A);
+        assert_eq!(app.scene, Scene::Dungeon);
+        assert!(app.campaign.is_none());
+        assert!(app.game.is_some());
+
+        app.leave_dungeon();
+        app.scene = Scene::DevMenu { cursor: 1 };
+        tap(&mut app, DsButton::A);
+        assert_eq!(app.scene, Scene::Ground);
+        assert!(app.campaign.is_some());
+        assert!(app.campaign.as_ref().unwrap().quiz.is_none());
     }
 
     #[test]

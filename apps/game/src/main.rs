@@ -250,6 +250,7 @@ impl Game for App {
             dungeon: self.dungeon(),
             menu: self.menu(),
             menu_items: self.menu_items(),
+            has_save: self.has_save(),
             notice: self.notice().is_some(),
             title: title.as_ref(),
             text: Some(self.text()),

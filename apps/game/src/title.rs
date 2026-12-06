@@ -62,19 +62,20 @@ const DESC_CANVAS: (usize, usize) = (216, 24);
 /// 2267 and 2268 are `[blue-verified]`; Delete Save Data's 2269 and 2270 are `[hypothesis]`
 /// (the findings say "2269..", not checked). The three DS entries' descriptions are not
 /// known, so none is shown.
-fn text_ids(item: MenuItem) -> (u32, &'static [u32]) {
+fn text_ids(item: MenuItem) -> Option<(u32, &'static [u32])> {
     match item {
-        MenuItem::Continue => (2240, &[2267, 2268]),
-        MenuItem::NewGame => (2238, &[2261, 2262]),
-        MenuItem::DeleteSave => (2241, &[2269, 2270]),
-        MenuItem::AdventureLog => (2239, &[2263, 2264]),
-        MenuItem::FriendRescue => (2242, &[]),
-        MenuItem::TradeItems => (2243, &[]),
-        MenuItem::WonderMail => (2247, &[]),
+        MenuItem::Continue => Some((2240, &[2267, 2268])),
+        MenuItem::NewGame => Some((2238, &[2261, 2262])),
+        MenuItem::DeleteSave => Some((2241, &[2269, 2270])),
+        MenuItem::AdventureLog => Some((2239, &[2263, 2264])),
+        MenuItem::FriendRescue => Some((2242, &[])),
+        MenuItem::TradeItems => Some((2243, &[])),
+        MenuItem::WonderMail => Some((2247, &[])),
+        MenuItem::DevTools => None,
     }
 }
 
-const ITEMS: [MenuItem; 7] = [
+const ITEMS: [MenuItem; 8] = [
     MenuItem::Continue,
     MenuItem::NewGame,
     MenuItem::DeleteSave,
@@ -82,6 +83,7 @@ const ITEMS: [MenuItem; 7] = [
     MenuItem::FriendRescue,
     MenuItem::TradeItems,
     MenuItem::WonderMail,
+    MenuItem::DevTools,
 ];
 
 /// The glyphs of the dialogue font, sorted by character code.
@@ -268,14 +270,26 @@ impl TitleArt {
         };
         let texts = ITEMS
             .iter()
-            .map(|item| {
-                let (name, desc) = text_ids(*item);
-                // A description that is not in the table is left out; the name must be there.
-                let desc: Vec<&[u8]> = desc.iter().filter_map(|id| string(*id).ok()).collect();
-                Ok((
-                    render_lines(&font, &[string(name)?], ITEM_CANVAS),
-                    render_lines(&font, &desc, DESC_CANVAS),
-                ))
+            .map(|item| match text_ids(*item) {
+                Some((name, desc)) => {
+                    // A description that is not in the table is left out; the name must be there.
+                    let desc: Vec<&[u8]> = desc.iter().filter_map(|id| string(*id).ok()).collect();
+                    Ok((
+                        render_lines(&font, &[string(name)?], ITEM_CANVAS),
+                        render_lines(&font, &desc, DESC_CANVAS),
+                    ))
+                }
+                None => Ok((
+                    render_lines(&font, &[b"Dev Tools"], ITEM_CANVAS),
+                    render_lines(
+                        &font,
+                        &[
+                            b"Dev-only test shortcuts:",
+                            b"quick dungeon & ground scenes.",
+                        ],
+                        DESC_CANVAS,
+                    ),
+                )),
             })
             .collect::<Result<Vec<_>, String>>()?;
 
