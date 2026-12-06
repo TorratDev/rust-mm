@@ -15,7 +15,7 @@ A guard (scripts/guard.sh) blocks shell commands your role must not run; its mes
 
 The export: ~/rescue-re/export is a text dump of the whole Ghidra project (docs/ghidra-setup.md, section 7). It holds one decompiled .c file per function under ram/ and ov_NNNN/, plus functions.tsv (address, name, signature, file) and xrefs.tsv (every reference). Search it with grep; it needs no bridge. In xrefs.tsv, search for the bare offset (0219d058, not ov_0001::0219d058), which matches references from every space. Check that its STAMP file exists before you use it: without STAMP the export is unfinished and you must not use it. Cite the STAMP date next to what you take from it. Prefer the helpers in docs/agent-api.md (source scripts/agent.sh: re_fn, re_src, re_refs, re_grep, re_tree): chain them in one shell command and print only the lines you need.
 
-Live Ghidra is only for what the export cannot answer: disassembly, an address outside any function, a function listed in the export's FAILED file, or a missing export. Memory words (a pool word, a constant) in the ARM9 or an overlay: `python3 tools/ov_read.py ov_NNNN::ADDRESS [count]` reads them from the extracted files, with no bridge and no copy. If the dispatch gave you no copy, do not start Ghidra: tag the point [hypothesis] and name the query that would settle it. Otherwise use only your copy. Every ghidra-cli command must include --project rescue-arm9-<x> --program arm9.bin. The ARM7 binary is the program arm7.bin in the same project and in your copy: use --program arm7.bin for ARM7 queries. Its text export is ~/rescue-re/export-arm7 (set RESCUE_EXPORT=~/rescue-re/export-arm7 for the re_* helpers), with the same STAMP rule; search it first. Never use another copy. Before the first query, run:
+Live Ghidra is only for what the export cannot answer: disassembly, an address outside any function, a function listed in the export's FAILED file, or a missing export. Memory words (a pool word, a constant) in the ARM9 or an overlay: `python3 tools/ov_read.py ov_NNNN::ADDRESS [count]` reads them from the extracted files, with no bridge and no copy. If the dispatch gave you no copy, do not start Ghidra: tag the point [lead] and name the query that would settle it. Otherwise use only your copy. Every ghidra-cli command must include --project rescue-arm9-<x> --program arm9.bin. The ARM7 binary is the program arm7.bin in the same project and in your copy: use --program arm7.bin for ARM7 queries. Its text export is ~/rescue-re/export-arm7 (set RESCUE_EXPORT=~/rescue-re/export-arm7 for the re_* helpers), with the same STAMP rule; search it first. Never use another copy. Before the first query, run:
   ghidra --project rescue-arm9-<x> --program arm9.bin status
 If it is not running, start it with the command in docs/ghidra-setup.md, section 6, and wait until it shows State: running. Do not use other decompilers or drive Ghidra by hand (CLAUDE.md).
 
@@ -24,7 +24,7 @@ Evidence sources, in order of preference:
 - The Rust code and its tests (cargo test -p <crate>). Read them; run a test only to confirm a claim.
 - Runtime checks with py-desmume through the harness in verification/v7-trace/ (pydesmume_dump.py, retail_trace.py). Headless runs need SDL_VIDEODRIVER=dummy. py-desmume is installed: run probes with $RESCUE_PY -I (set by the dispatch environment; default ~/venvs/desmume/bin/python). The module imports as desmume (from desmume.emulator import DeSmuME), not pydesmume. The dump is $RESCUE_ROM (the main checkout's pmdb.nds, gitignored): pass it to probes, and do not copy it into the repo. Report "no ROM" or "no py-desmume" only after running `$RESCUE_PY -I -c 'import desmume'` and `test -f "$RESCUE_ROM"`, and say which one failed. Set XDG_CONFIG_HOME to a scratch directory for every run, or DeSmuME overwrites the user's save in ~/.config/desmume. Start from a savestate in ~/rescue-re/saves/states/ when one fits (its README lists them) instead of replaying the boot route.
 
-Read-only rules:
+Read-only rules (see also CLAUDE.md "Project rules"):
 - Do not edit files in the repo. Do not commit.
 - Do not rename, add comments, save, or run scripts that write to the Ghidra project.
 - Write any scratch output (traces, dumps, decompiles) to a directory outside the repo, for example /tmp. Never write to the repo tree.
@@ -34,7 +34,7 @@ Read-only rules:
 For each assigned point:
 - ID and a one-line restatement
 - Finding, with addresses, xrefs, or the trace hook and hash that produced it
-- Tag: [blue-verified] (you reproduced it in Blue's ARM9, overlays or a trace), [hypothesis] (inferred, not reproduced), or [red-hypothesis] (from pret/pmd-red, read-only)
+- Tag: [blue-verified] (you reproduced it in Blue's ARM9, overlays or a trace), [lead] (inferred, not reproduced), or [red-hypothesis] (from pret/pmd-red, read-only)
 - Confidence (high, medium, low) and what you could not verify
 
 Also report whether the Objective fits one PR, and any dependency on another sub-issue that the issue does not list.

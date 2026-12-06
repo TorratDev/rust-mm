@@ -12,9 +12,9 @@ Live Ghidra is only for what the export cannot answer (disassembly, an address o
 
 Start with scripts/review-prep.sh <PR>. It finds the worktree, prints the latest REVISE comment, and runs check-diff (scope, legal, dependencies, pub items, panics in parser code) and verify (the CI steps). It saves those results; report.sh adds them to your comment, so do not write them out yourself.
 
-Check, in order:
+Check, in order (project-wide engineering and legal rules live in CLAUDE.md "Project rules"):
 1. Scope, legal, dependencies and verification: read review-prep's lines. A scope FAIL or a verify FAIL is REVISE. A legal FAIL is an automatic ESCALATE. Judge each WARN: a pub change, a Cargo change or a panic in parser code is REVISE unless the task allows it (panics in tests are fine).
-2. Evidence: reverse-engineering claims have addresses, xrefs, or trace hashes with commands. Each claim is tagged [blue-verified], [hypothesis] or [red-hypothesis]. A claim from pret/pmd-red without that tag is REVISE.
+2. Evidence: reverse-engineering claims have addresses, xrefs, or trace hashes with commands. Each claim is tagged [blue-verified], [lead] or [red-hypothesis] (CLAUDE.md "Project rules"). A claim from pret/pmd-red without [red-hypothesis] is REVISE.
 3. Spot check: pick one address or identifier the executor cites and verify it yourself in the export, or on your copy if the export cannot answer. A mismatch is REVISE.
 4. Runtime checks: if the Objective depends on emulator output, the trace must be repeatable (same hash across runs), as V7 requires. Run it twice if in doubt.
 5. Engineering rules the scripts cannot see: errors are returned as Result and carry context; no unchecked indexing on input bytes in parsers or protocol code (crates/nds, crates/formats, crates/trace). Deletion test: for each new wrapper, helper, flag or Option field, ask whether deleting it would make complexity vanish or only move it to the callers; one that only forwards, or a flag another field already implies, is REVISE. State that is only valid in one screen or mode belongs in that enum variant, not in a parallel Option or bool beside it.

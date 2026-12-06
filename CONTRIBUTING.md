@@ -11,19 +11,8 @@ Plans and decisions live in [`docs/roadmap.md`](docs/roadmap.md), with larger pl
 - New plans start from [`docs/templates/plan.md`](docs/templates/plan.md); new RE findings from [`docs/templates/re-finding.md`](docs/templates/re-finding.md). Insert them with the Templates plugin.
 - The shared settings in `docs/.obsidian/` are committed. Workspace layout and caches are not.
 
-## Legal hygiene policy
+## Project rules
 
-The full policy is [`docs/legal.md`](docs/legal.md). Every contribution must follow it. In short:
-
-- **Dumps are identified by SHA-1.** Tools accept only supported dumps and refuse others.
-- **Fixtures are generated at test time** from the user's dump. Tests skip cleanly when no dump is configured.
-  Configure your dump as described in [`docs/supported-dumps.md`](docs/supported-dumps.md); writing and running ROM-gated tests is in [`docs/rom-tests.md`](docs/rom-tests.md).
-- **Release binaries and CI artifacts contain no ROM data.**
-- **Use the neutral name.** Crates, binaries and packages use the `rescue` prefix. No "Pokémon" or Nintendo trademarks in names.
-- **`pmd-red` is read-only.** Read and cite it; do not copy its code or data. Fetch it with `tools/fetch_pmd_red.sh`.
+Engineering, legal hygiene, docs style, and evidence-tag rules live in one place: [`CLAUDE.md` ("Project rules")](CLAUDE.md#project-rules). The full legal policy is [`docs/legal.md`](docs/legal.md).
 
 Before committing, check `git status` and the diff for anything the `.gitignore` rules might miss. If ROM data was committed by mistake, tell the maintainer instead of deleting it in a follow-up commit.
-
-## Evidence
-
-Mark facts as verified in Blue or as hypotheses (for example, anything taken from Red or Explorers). Record how a fact was confirmed: address, file, trace, or command.
