@@ -10,11 +10,11 @@ How a subsystem note in `docs/re/` gets written: where each claim comes from, wh
 
 ## Status tags
 
-Every claim in a note has one of three statuses.
+Every claim in a note has one of three statuses (also written `[blue-verified]`, `[red-hypothesis]`, `[lead]` in [`CLAUDE.md`](../../CLAUDE.md#project-rules)):
 
 - **blue-verified**: read in Blue's ARM9 or overlays, or confirmed by an emulator check on the retail ROM. The evidence must give an address and a routine reference or a trace reference.
 - **red-hypothesis**: a fact from `pmd-red` (or from Explorers, which is out of scope) that is not yet checked in Blue. It is a guess until it has Blue evidence.
-- **lead**: a pointer from an investigator's findings to something to look into. It is not a fact and has no conclusion attached.
+- **lead**: a pointer from an investigator's findings to something to look into, or an inferred claim not yet reproduced. It is not a fact and has no conclusion attached.
 
 Anything without evidence is not a fact. Open questions go in the note's "Open questions" section, not in the status column.
 
