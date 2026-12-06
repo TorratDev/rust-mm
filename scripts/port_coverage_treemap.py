@@ -43,7 +43,7 @@ def load_functions():
 
 
 def ported_addresses():
-    text = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in SIM_SRC.glob("*.rs"))
+    text = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in SIM_SRC.rglob("*.rs"))
     return set(ADDR.findall(text))
 
 
