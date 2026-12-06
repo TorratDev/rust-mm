@@ -275,7 +275,11 @@ impl Scene {
                         cursor: (cursor + n - 1) % n,
                     }
                 } else if confirm {
-                    match DevOption::ALL.get(cursor).copied().unwrap_or(DevOption::Back) {
+                    match DevOption::ALL
+                        .get(cursor)
+                        .copied()
+                        .unwrap_or(DevOption::Back)
+                    {
                         DevOption::QuickDungeon => Scene::Dungeon,
                         DevOption::GroundHub => Scene::Ground,
                         DevOption::OpeningCutscene => Scene::Cutscene,

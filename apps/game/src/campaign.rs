@@ -1529,27 +1529,12 @@ impl CampaignState {
                 } => {
                     let q = &QUIZ_POOL[order[*step]];
                     let hdr = format!("Question {}/8: {}", *step + 1, q.prompt);
-                    let lines = [
-                        hdr.as_str(),
-                        q.answers[0],
-                        q.answers[1],
-                        q.answers[2],
-                    ];
-                    text.render_box(
-                        &mut frame,
-                        (12, 32, 232, 112),
-                        &lines,
-                        Some(*cursor + 1),
-                    );
+                    let lines = [hdr.as_str(), q.answers[0], q.answers[1], q.answers[2]];
+                    text.render_box(&mut frame, (12, 32, 232, 112), &lines, Some(*cursor + 1));
                 }
                 QuizPhase::Gender { cursor, .. } => {
                     let lines = ["Are you a boy or a girl?", "Boy", "Girl"];
-                    text.render_box(
-                        &mut frame,
-                        (12, 40, 232, 96),
-                        &lines,
-                        Some(*cursor + 1),
-                    );
+                    text.render_box(&mut frame, (12, 40, 232, 96), &lines, Some(*cursor + 1));
                 }
                 QuizPhase::Reveal {
                     nature,
@@ -1567,12 +1552,7 @@ impl CampaignState {
                         l2.as_str(),
                         "No, choose another hero",
                     ];
-                    text.render_box(
-                        &mut frame,
-                        (12, 32, 232, 116),
-                        &lines,
-                        Some(*cursor + 2),
-                    );
+                    text.render_box(&mut frame, (12, 32, 232, 116), &lines, Some(*cursor + 2));
                 }
                 QuizPhase::ChooseHero { cursor, .. } => {
                     const WINDOW: usize = 5;
@@ -1596,7 +1576,9 @@ impl CampaignState {
                     candidates, cursor, ..
                 } => {
                     const WINDOW: usize = 5;
-                    let start = cursor.saturating_sub(WINDOW / 2).min(candidates.len().saturating_sub(WINDOW));
+                    let start = cursor
+                        .saturating_sub(WINDOW / 2)
+                        .min(candidates.len().saturating_sub(WINDOW));
                     let end = (start + WINDOW).min(candidates.len());
                     let mut rows = vec![String::from("Pick your Rescue Team partner:")];
                     for c in &candidates[start..end] {
@@ -1793,13 +1775,21 @@ mod tests {
         let pikachu = starter_for(0, 1); // Pikachu (Electric)
         assert_eq!(pikachu.id, 25);
         let list = eligible_partners(pikachu);
-        assert!(!list.iter().any(|c| c.id == 25 || c.primary_type == StarterType::Electric));
+        assert!(
+            !list
+                .iter()
+                .any(|c| c.id == 25 || c.primary_type == StarterType::Electric)
+        );
         assert_eq!(list.len(), 9);
 
         let charmander = starter_for(0, 0); // Charmander (Fire)
         assert_eq!(charmander.id, 4);
         let fire_filtered = eligible_partners(charmander);
-        assert!(!fire_filtered.iter().any(|c| c.primary_type == StarterType::Fire));
+        assert!(
+            !fire_filtered
+                .iter()
+                .any(|c| c.primary_type == StarterType::Fire)
+        );
         assert_eq!(fire_filtered.len(), 7);
     }
 

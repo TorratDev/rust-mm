@@ -283,7 +283,10 @@ impl TitleArt {
                     render_lines(&font, &[b"Dev Tools"], ITEM_CANVAS),
                     render_lines(
                         &font,
-                        &[b"Dev-only test shortcuts:", b"quick dungeon & ground scenes."],
+                        &[
+                            b"Dev-only test shortcuts:",
+                            b"quick dungeon & ground scenes.",
+                        ],
                         DESC_CANVAS,
                     ),
                 )),
