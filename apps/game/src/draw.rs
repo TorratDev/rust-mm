@@ -6,7 +6,7 @@ use rescue_render::bg::Frame;
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 use crate::dungeon::Dungeon;
-use crate::scene::{SPLASH_TICKS, Scene};
+use crate::scene::{DevOption, MenuItem, SPLASH_TICKS, Scene};
 use crate::text::GameText;
 
 const BACKGROUND: Rgb = Rgb(24, 32, 72);
@@ -28,6 +28,7 @@ pub struct View<'a> {
     pub dungeon: Option<&'a Dungeon>,
     pub menu: Option<usize>,
     pub menu_items: usize,
+    pub has_save: bool,
     pub notice: bool,
     /// The title screens' frame for the screen being drawn, when the art is loaded.
     pub title: Option<&'a Frame>,
@@ -46,6 +47,7 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
         dungeon,
         menu,
         menu_items,
+        has_save,
         notice,
         title,
         text,
@@ -72,7 +74,14 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
         return blit(frame, p);
     }
     match screen {
-        Screen::Top => top(scene, dungeon, (menu_items, notice), text, notice_text, p),
+        Screen::Top => top(
+            scene,
+            dungeon,
+            (menu_items, has_save, notice),
+            text,
+            notice_text,
+            p,
+        ),
         Screen::Bottom if scene == Scene::Dungeon || scene == Scene::Options => {
             if !menu_lines.is_empty()
                 && let Some(t) = text
@@ -130,7 +139,7 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
 fn top(
     scene: Scene,
     dungeon: Option<&Dungeon>,
-    (menu_items, notice): (usize, bool),
+    (menu_items, has_save, notice): (usize, bool, bool),
     text: Option<&GameText>,
     notice_text: Option<&str>,
     p: &mut Painter<'_>,
@@ -171,14 +180,13 @@ fn top(
         Scene::Menu { cursor } => {
             if let Some(t) = text {
                 let mut frame = Frame::filled([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 255]);
-                let labels: Vec<&str> = if menu_items >= 4 {
-                    vec!["Continue", "New Game", "Adventure Log", "Delete Save"]
-                } else {
-                    vec!["New Game", "Adventure Log", "Delete Save"]
-                };
+                let labels: Vec<&str> = MenuItem::list(has_save)
+                    .iter()
+                    .map(|item| item.name())
+                    .collect();
                 t.render_box(
                     &mut frame,
-                    (40, 48, 176, 84),
+                    (40, 36, 176, 112),
                     &labels[..menu_items.min(labels.len())],
                     Some(cursor),
                 );
@@ -202,6 +210,18 @@ fn top(
                     REFUSED,
                 )?;
             }
+        }
+        Scene::DevMenu { cursor } => {
+            if let Some(t) = text {
+                let mut frame = Frame::filled([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 255]);
+                let mut lines = vec!["Dev Tools (Debug Only)"];
+                for opt in DevOption::ALL {
+                    lines.push(opt.label());
+                }
+                t.render_box(&mut frame, (20, 44, 216, 96), &lines, Some(cursor + 1));
+                return blit(&frame, p);
+            }
+            p.fill_rect(48, 80, 160, 32, ROW)?;
         }
         Scene::AdventureLog
         | Scene::Options

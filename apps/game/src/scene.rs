@@ -20,6 +20,10 @@ pub const CHOICE_CONTINUE: u8 = 2;
 pub const CHOICE_NEW_GAME: u8 = 3;
 pub const CHOICE_ADVENTURE_LOG: u8 = 4;
 
+/// Whether the dev-only menu section (`Dev Tools`) is shown on the title menu.
+/// Active in debug builds or when the `dev-menu` Cargo feature is enabled.
+pub const DEV_MENU_ENABLED: bool = cfg!(any(debug_assertions, feature = "dev-menu"));
+
 /// Main menu entries, in on-screen order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
@@ -30,10 +34,16 @@ pub enum MenuItem {
     FriendRescue,
     TradeItems,
     WonderMail,
+    DevTools,
 }
 
 impl MenuItem {
     pub const ALL: [MenuItem; 2] = [MenuItem::NewGame, MenuItem::AdventureLog];
+    const ALL_DEV: [MenuItem; 3] = [
+        MenuItem::NewGame,
+        MenuItem::AdventureLog,
+        MenuItem::DevTools,
+    ];
     const WITH_SAVE: [MenuItem; 6] = [
         MenuItem::Continue,
         MenuItem::DeleteSave,
@@ -42,14 +52,30 @@ impl MenuItem {
         MenuItem::TradeItems,
         MenuItem::WonderMail,
     ];
+    const WITH_SAVE_DEV: [MenuItem; 7] = [
+        MenuItem::Continue,
+        MenuItem::DeleteSave,
+        MenuItem::AdventureLog,
+        MenuItem::FriendRescue,
+        MenuItem::TradeItems,
+        MenuItem::WonderMail,
+        MenuItem::DevTools,
+    ];
 
-    /// The entries on screen: Blue's six with a save, else New Game and Adventure Log.
-    pub fn list(has_save: bool) -> &'static [MenuItem] {
-        if has_save {
-            &Self::WITH_SAVE
-        } else {
-            &Self::ALL
+    /// The entries on screen for the given save and dev-menu flags.
+    pub fn list_for(has_save: bool, dev_menu: bool) -> &'static [MenuItem] {
+        match (has_save, dev_menu) {
+            (true, true) => &Self::WITH_SAVE_DEV,
+            (true, false) => &Self::WITH_SAVE,
+            (false, true) => &Self::ALL_DEV,
+            (false, false) => &Self::ALL,
         }
+    }
+
+    /// The entries on screen: Blue's six with a save, else New Game and Adventure Log,
+    /// plus `Dev Tools` when [`DEV_MENU_ENABLED`] is true.
+    pub fn list(has_save: bool) -> &'static [MenuItem] {
+        Self::list_for(has_save, DEV_MENU_ENABLED)
     }
 
     /// Blue's choice number for the entry (2 to 4). `None` for the entries whose number is not
@@ -64,7 +90,7 @@ impl MenuItem {
         }
     }
 
-    /// The English name, for the not-available message.
+    /// The English name, for the not-available message and fallback menu.
     pub fn name(self) -> &'static str {
         match self {
             MenuItem::Continue => "Continue",
@@ -74,6 +100,34 @@ impl MenuItem {
             MenuItem::FriendRescue => "Friend Rescue",
             MenuItem::TradeItems => "Trade Items",
             MenuItem::WonderMail => "Wonder Mail",
+            MenuItem::DevTools => "Dev Tools",
+        }
+    }
+}
+
+/// Dev-only test shortcuts inside [`Scene::DevMenu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevOption {
+    QuickDungeon,
+    GroundHub,
+    OpeningCutscene,
+    Back,
+}
+
+impl DevOption {
+    pub const ALL: [DevOption; 4] = [
+        DevOption::QuickDungeon,
+        DevOption::GroundHub,
+        DevOption::OpeningCutscene,
+        DevOption::Back,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DevOption::QuickDungeon => "Quick Dungeon (Test Floor)",
+            DevOption::GroundHub => "Ground Hub (Skip Quiz)",
+            DevOption::OpeningCutscene => "Opening Cutscene Slice",
+            DevOption::Back => "Back",
         }
     }
 }
@@ -116,6 +170,10 @@ pub enum Scene {
     Ground,
     /// Pelipper Post Office job board / accepted jobs UI (#532).
     JobBoard,
+    /// Dev-only test shortcuts menu (omitted in release builds without `dev-menu`).
+    DevMenu {
+        cursor: usize,
+    },
 }
 
 impl Scene {
@@ -162,9 +220,10 @@ impl Scene {
                     let item = items.get(cursor).copied().unwrap_or(MenuItem::NewGame);
                     match item.choice() {
                         Some(CHOICE_CONTINUE) => self,
-                        Some(CHOICE_NEW_GAME) => Scene::Dungeon,
+                        Some(CHOICE_NEW_GAME) => Scene::Quiz,
                         Some(CHOICE_ADVENTURE_LOG) => Scene::AdventureLog,
                         _ if item == MenuItem::DeleteSave => Scene::ConfirmDelete { yes: false },
+                        _ if item == MenuItem::DevTools => Scene::DevMenu { cursor: 0 },
                         _ => Scene::Unavailable { cursor },
                     }
                 } else {
@@ -201,6 +260,33 @@ impl Scene {
                 }
             }
             Scene::Unavailable { cursor } if confirm || back => Scene::Menu { cursor },
+            Scene::DevMenu { cursor } => {
+                let n = DevOption::ALL.len();
+                if back {
+                    Scene::Menu {
+                        cursor: row_of(items, MenuItem::DevTools),
+                    }
+                } else if pressed.is_held(DsButton::Down) {
+                    Scene::DevMenu {
+                        cursor: (cursor + 1) % n,
+                    }
+                } else if pressed.is_held(DsButton::Up) {
+                    Scene::DevMenu {
+                        cursor: (cursor + n - 1) % n,
+                    }
+                } else if confirm {
+                    match DevOption::ALL.get(cursor).copied().unwrap_or(DevOption::Back) {
+                        DevOption::QuickDungeon => Scene::Dungeon,
+                        DevOption::GroundHub => Scene::Ground,
+                        DevOption::OpeningCutscene => Scene::Cutscene,
+                        DevOption::Back => Scene::Menu {
+                            cursor: row_of(items, MenuItem::DevTools),
+                        },
+                    }
+                } else {
+                    self
+                }
+            }
             _ => self,
         }
     }
@@ -246,19 +332,32 @@ mod tests {
     #[test]
     fn fresh_boot_menu_has_only_new_game_and_adventure_log() {
         assert_eq!(MenuItem::ALL, [MenuItem::NewGame, MenuItem::AdventureLog]);
+        assert_eq!(MenuItem::list_for(false, false), MenuItem::ALL);
     }
 
     #[test]
     fn cursor_wraps_both_ways() {
+        let no_save_len = MenuItem::list(false).len();
         let down = Scene::Menu { cursor: 0 }.step(press(DsButton::Down));
         assert_eq!(down, Scene::Menu { cursor: 1 });
-        assert_eq!(down.step(press(DsButton::Down)), Scene::Menu { cursor: 0 });
+        let mut s = Scene::Menu {
+            cursor: no_save_len - 1,
+        };
+        s = s.step(press(DsButton::Down));
+        assert_eq!(s, Scene::Menu { cursor: 0 });
+
+        let with_save_len = MenuItem::list(true).len();
         assert_eq!(
             Scene::Menu { cursor: 0 }.step_with(press(DsButton::Up), true),
-            Scene::Menu { cursor: 5 }
+            Scene::Menu {
+                cursor: with_save_len - 1
+            }
         );
         assert_eq!(
-            Scene::Menu { cursor: 5 }.step_with(press(DsButton::Down), true),
+            Scene::Menu {
+                cursor: with_save_len - 1
+            }
+            .step_with(press(DsButton::Down), true),
             Scene::Menu { cursor: 0 }
         );
     }
@@ -267,7 +366,7 @@ mod tests {
     fn menu_entries_open_their_screens_and_b_returns() {
         assert_eq!(
             Scene::Menu { cursor: 0 }.step(press(DsButton::A)),
-            Scene::Dungeon
+            Scene::Quiz
         );
         assert_eq!(
             Scene::Menu { cursor: 1 }.step(press(DsButton::Start)),
@@ -288,7 +387,7 @@ mod tests {
     #[test]
     fn the_save_menu_is_blues_order_without_new_game() {
         assert_eq!(
-            MenuItem::list(true),
+            MenuItem::list_for(true, false),
             [
                 MenuItem::Continue,
                 MenuItem::DeleteSave,
@@ -298,7 +397,46 @@ mod tests {
                 MenuItem::WonderMail
             ]
         );
-        assert_eq!(MenuItem::list(false), MenuItem::ALL);
+        assert_eq!(MenuItem::list_for(false, false), MenuItem::ALL);
+        assert_eq!(
+            MenuItem::list_for(false, true),
+            [
+                MenuItem::NewGame,
+                MenuItem::AdventureLog,
+                MenuItem::DevTools
+            ]
+        );
+        assert_eq!(
+            MenuItem::list_for(true, true),
+            [
+                MenuItem::Continue,
+                MenuItem::DeleteSave,
+                MenuItem::AdventureLog,
+                MenuItem::FriendRescue,
+                MenuItem::TradeItems,
+                MenuItem::WonderMail,
+                MenuItem::DevTools,
+            ]
+        );
+    }
+
+    #[test]
+    fn dev_menu_navigation_and_transitions() {
+        let mut s = Scene::DevMenu { cursor: 0 };
+        assert_eq!(s.step(press(DsButton::A)), Scene::Dungeon);
+        s = s.step(press(DsButton::Down));
+        assert_eq!(s, Scene::DevMenu { cursor: 1 });
+        assert_eq!(s.step(press(DsButton::A)), Scene::Ground);
+        s = s.step(press(DsButton::Down));
+        assert_eq!(s, Scene::DevMenu { cursor: 2 });
+        assert_eq!(s.step(press(DsButton::A)), Scene::Cutscene);
+        s = s.step(press(DsButton::Down));
+        assert_eq!(s, Scene::DevMenu { cursor: 3 });
+        assert!(matches!(s.step(press(DsButton::A)), Scene::Menu { .. }));
+        assert!(matches!(
+            Scene::DevMenu { cursor: 0 }.step(press(DsButton::B)),
+            Scene::Menu { .. }
+        ));
     }
 
     #[test]

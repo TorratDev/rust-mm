@@ -503,28 +503,329 @@ pub struct FacilityMenu {
     pub status: String,
 }
 
-/// Personality quiz state on New Game (`#695`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct QuizState {
-    pub step: usize,
-    pub scores: [u8; 3],
-    pub cursor: usize,
+/// Minimal primary type for retail partner type-filtering (`0206C978`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StarterType {
+    Normal,
+    Fire,
+    Water,
+    Grass,
+    Electric,
+    Fighting,
+    Ground,
 }
 
-const QUIZ_QUESTIONS: &[(&str, [&str; 3])] = &[
-    (
-        "A test of courage! You find a wallet:",
-        ["Turn it in", "Keep it", "Look inside"],
-    ),
-    (
-        "Before an expedition you check:",
-        ["Every item", "Your courage", "The sky"],
-    ),
-    (
-        "Pick your Rescue Team partner:",
-        ["Bulbasaur (#001)", "Charmander (#004)", "Squirtle (#007)"],
-    ),
+/// Starter / partner species metadata for the personality quiz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeciesInfo {
+    pub id: u16,
+    pub name: &'static str,
+    pub primary_type: StarterType,
+}
+
+/// The 13 personality natures in Blue Rescue Team (`0206C394`, `p7-quiz-and-starter.md`).
+const NATURE_NAMES: [&str; 13] = [
+    "Hardy", "Docile", "Brave", "Jolly", "Impish", "Naive", "Timid", "Hasty", "Sassy", "Calm",
+    "Relaxed", "Lonely", "Quirky",
 ];
+
+const BULBASAUR: SpeciesInfo = SpeciesInfo {
+    id: 1,
+    name: "Bulbasaur",
+    primary_type: StarterType::Grass,
+};
+const CHARMANDER: SpeciesInfo = SpeciesInfo {
+    id: 4,
+    name: "Charmander",
+    primary_type: StarterType::Fire,
+};
+const SQUIRTLE: SpeciesInfo = SpeciesInfo {
+    id: 7,
+    name: "Squirtle",
+    primary_type: StarterType::Water,
+};
+const PIKACHU: SpeciesInfo = SpeciesInfo {
+    id: 25,
+    name: "Pikachu",
+    primary_type: StarterType::Electric,
+};
+const MEOWTH: SpeciesInfo = SpeciesInfo {
+    id: 52,
+    name: "Meowth",
+    primary_type: StarterType::Normal,
+};
+const PSYDUCK: SpeciesInfo = SpeciesInfo {
+    id: 54,
+    name: "Psyduck",
+    primary_type: StarterType::Water,
+};
+const MACHOP: SpeciesInfo = SpeciesInfo {
+    id: 66,
+    name: "Machop",
+    primary_type: StarterType::Fighting,
+};
+const CUBONE: SpeciesInfo = SpeciesInfo {
+    id: 104,
+    name: "Cubone",
+    primary_type: StarterType::Ground,
+};
+const EEVEE: SpeciesInfo = SpeciesInfo {
+    id: 133,
+    name: "Eevee",
+    primary_type: StarterType::Normal,
+};
+const CHIKORITA: SpeciesInfo = SpeciesInfo {
+    id: 152,
+    name: "Chikorita",
+    primary_type: StarterType::Grass,
+};
+const CYNDAQUIL: SpeciesInfo = SpeciesInfo {
+    id: 155,
+    name: "Cyndaquil",
+    primary_type: StarterType::Fire,
+};
+const TOTODILE: SpeciesInfo = SpeciesInfo {
+    id: 158,
+    name: "Totodile",
+    primary_type: StarterType::Water,
+};
+const TREECKO: SpeciesInfo = SpeciesInfo {
+    id: 252,
+    name: "Treecko",
+    primary_type: StarterType::Grass,
+};
+const TORCHIC: SpeciesInfo = SpeciesInfo {
+    id: 255,
+    name: "Torchic",
+    primary_type: StarterType::Fire,
+};
+const MUDKIP: SpeciesInfo = SpeciesInfo {
+    id: 258,
+    name: "Mudkip",
+    primary_type: StarterType::Water,
+};
+const SKITTY: SpeciesInfo = SpeciesInfo {
+    id: 300,
+    name: "Skitty",
+    primary_type: StarterType::Normal,
+};
+
+/// 13 × 2 starter table (`020B96D8 + nature*4 + gender*2`, `p7-quiz-and-starter.md`).
+/// Gender 0 = Boy, 1 = Girl.
+#[must_use]
+pub const fn starter_for(nature: usize, gender: u8) -> SpeciesInfo {
+    let table: [[SpeciesInfo; 2]; 13] = [
+        [CHARMANDER, PIKACHU],  // Hardy
+        [BULBASAUR, CHIKORITA], // Docile
+        [MACHOP, CHARMANDER],   // Brave
+        [SQUIRTLE, TOTODILE],   // Jolly
+        [PIKACHU, CUBONE],      // Impish
+        [TOTODILE, EEVEE],      // Naive
+        [CYNDAQUIL, MUDKIP],    // Timid
+        [TORCHIC, SKITTY],      // Hasty
+        [TREECKO, TORCHIC],     // Sassy
+        [MUDKIP, BULBASAUR],    // Calm
+        [PSYDUCK, SQUIRTLE],    // Relaxed
+        [CUBONE, PSYDUCK],      // Lonely
+        [MEOWTH, TREECKO],      // Quirky
+    ];
+    let idx = if nature < 13 { nature } else { 0 };
+    let g = if gender == 0 { 0 } else { 1 };
+    table[idx][g]
+}
+
+/// The 10 retail partner candidates (`020B993C`).
+const PARTNER_CANDIDATES: [SpeciesInfo; 10] = [
+    BULBASAUR, CHARMANDER, SQUIRTLE, PIKACHU, CHIKORITA, CYNDAQUIL, TOTODILE, TREECKO, TORCHIC,
+    MUDKIP,
+];
+
+/// All 16 hero Pokémon available in Blue Rescue Team, selectable if the player
+/// overrides the quiz suggestion (like later Mystery Dungeon games).
+pub const HERO_CANDIDATES: [SpeciesInfo; 16] = [
+    BULBASAUR, CHARMANDER, SQUIRTLE, PIKACHU, MEOWTH, PSYDUCK, MACHOP, CUBONE, EEVEE, CHIKORITA,
+    CYNDAQUIL, TOTODILE, TREECKO, TORCHIC, MUDKIP, SKITTY,
+];
+
+/// Filters `PARTNER_CANDIDATES` using the retail `0206C978` rule:
+/// excludes the starter itself and any candidate sharing a primary type with `starter`.
+#[must_use]
+pub fn eligible_partners(starter: SpeciesInfo) -> Vec<SpeciesInfo> {
+    PARTNER_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|c| c.id != starter.id && c.primary_type != starter.primary_type)
+        .collect()
+}
+
+struct QuizQuestion {
+    prompt: &'static str,
+    answers: [&'static str; 3],
+    effects: [[u32; 13]; 3],
+}
+
+/// 12 distinct-category quiz questions; 8 are drawn per New Game via `GlobalRng`.
+const QUIZ_POOL: &[QuizQuestion] = &[
+    QuizQuestion {
+        prompt: "A test! You find a wallet:",
+        answers: ["Turn it in", "Keep it", "Look inside"],
+        effects: [
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "A friend is in trouble! You:",
+        answers: ["Rush to help", "Make a plan", "Call for backup"],
+        effects: [
+            [2, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+            [0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0],
+        ],
+    },
+    QuizQuestion {
+        prompt: "Before an expedition you check:",
+        answers: ["Every item", "Your courage", "The sky"],
+        effects: [
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            [2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 2, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "You hear a strange noise at night:",
+        answers: ["Investigate!", "Hide under covers", "Ignore and sleep"],
+        effects: [
+            [2, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+        ],
+    },
+    QuizQuestion {
+        prompt: "Someone bumps into you. You say:",
+        answers: ["Are you okay?", "Watch it!", "Nothing at all"],
+        effects: [
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 2, 0],
+        ],
+    },
+    QuizQuestion {
+        prompt: "You're offered a mystery berry:",
+        answers: ["Eat it at once!", "Inspect it first", "Pass it along"],
+        effects: [
+            [0, 0, 0, 2, 0, 2, 0, 2, 0, 0, 0, 0, 0],
+            [2, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            [0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "At a party, where are you?",
+        answers: ["Center of attention", "Chatting quietly", "Near the snacks"],
+        effects: [
+            [0, 0, 0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 2, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "You spot a locked treasure chest:",
+        answers: ["Pry it open!", "Look for a key", "Leave it be"],
+        effects: [
+            [0, 0, 2, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0],
+            [2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            [0, 0, 0, 0, 0, 0, 2, 0, 2, 2, 2, 0, 0],
+        ],
+    },
+    QuizQuestion {
+        prompt: "How do you spend a rainy day?",
+        answers: ["Training hard", "Reading indoors", "Napping soundly"],
+        effects: [
+            [2, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "A quiz question stumps you:",
+        answers: ["Guess boldly!", "Think it through", "Skip and move on"],
+        effects: [
+            [0, 0, 2, 2, 0, 2, 0, 2, 0, 0, 0, 0, 0],
+            [2, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 2, 0, 2],
+        ],
+    },
+    QuizQuestion {
+        prompt: "Your favorite kind of terrain:",
+        answers: ["Open plains", "Quiet forest", "Deep cavern"],
+        effects: [
+            [0, 0, 0, 2, 0, 2, 0, 2, 0, 0, 0, 0, 0],
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+            [2, 0, 2, 0, 0, 0, 2, 0, 2, 0, 0, 2, 0],
+        ],
+    },
+    QuizQuestion {
+        prompt: "A rival challenges you to race:",
+        answers: ["Accept right away!", "Pace yourself", "Decline politely"],
+        effects: [
+            [2, 0, 2, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+            [0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2],
+        ],
+    },
+];
+
+/// Personality quiz state machine on New Game (`docs/re/progression/p7-quiz-and-starter.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuizPhase {
+    Questions {
+        order: [usize; 8],
+        step: usize,
+        totals: [u32; 13],
+        cursor: usize,
+    },
+    Gender {
+        totals: [u32; 13],
+        cursor: usize,
+    },
+    Reveal {
+        nature: usize,
+        gender: u8,
+        starter: SpeciesInfo,
+        cursor: usize,
+    },
+    ChooseHero {
+        nature: usize,
+        gender: u8,
+        suggested: SpeciesInfo,
+        cursor: usize,
+    },
+    Partner {
+        starter: SpeciesInfo,
+        candidates: Vec<SpeciesInfo>,
+        cursor: usize,
+    },
+}
+
+/// Personality quiz state wrapper on New Game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuizState {
+    pub phase: QuizPhase,
+}
+
+impl QuizState {
+    fn new(order: [usize; 8]) -> Self {
+        Self {
+            phase: QuizPhase::Questions {
+                order,
+                step: 0,
+                totals: [0; 13],
+                cursor: 0,
+            },
+        }
+    }
+}
 
 /// Outcome of ticking campaign mode for one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,20 +851,43 @@ pub struct CampaignState {
 }
 
 impl CampaignState {
-    /// Starts a fresh campaign at the Personality Quiz.
+    /// Starts a fresh campaign at the 8-question Personality Quiz.
     #[must_use]
     pub fn new_game(seed: u32) -> Self {
+        let mut rng = GlobalRng::from_state(seed);
+        let mut used = [false; 12];
+        let mut order = [0usize; 8];
+        for slot in &mut order {
+            let mut pick = (rng.int(QUIZ_POOL.len() as i32) as usize) % QUIZ_POOL.len();
+            while used[pick] {
+                pick = (pick + 1) % QUIZ_POOL.len();
+            }
+            used[pick] = true;
+            *slot = pick;
+        }
         Self {
             prog: Progression::new(),
             bag: Bag::default(),
-            rng: GlobalRng::from_state(seed),
+            rng,
             chapter: 0,
-            quiz: Some(QuizState::default()),
+            quiz: Some(QuizState::new(order)),
             ground: GroundWorld::default(),
             script: None,
             facility: None,
             notice: None,
         }
+    }
+
+    /// Starts directly in the Ground Mode hub (`TeamBase`), skipping the quiz and tutorial
+    /// (used by the dev-only menu).
+    #[must_use]
+    pub fn new_ground_hub(seed: u32) -> Self {
+        let mut camp = Self::new_game(seed);
+        camp.init_team(PIKACHU, CHARMANDER);
+        camp.quiz = None;
+        camp.script = None;
+        camp.ground = GroundWorld::default();
+        camp
     }
 
     #[must_use]
@@ -574,28 +898,19 @@ impl CampaignState {
             .unwrap_or(CAMPAIGN_CHAPTERS[0])
     }
 
-    /// Completes the Personality Quiz and runs the Chapter 1 opening script.
-    fn finish_quiz(&mut self, quiz: QuizState) {
-        let starter_species: u16 = match quiz.scores[0] {
-            0 => 25, // Pikachu
-            1 => 4,  // Charmander
-            _ => 1,  // Bulbasaur
-        };
-        let partner_species: u16 = match quiz.scores[2] {
-            0 => 1,
-            1 => 4,
-            _ => 7,
-        };
+    /// Initializes the hero and partner at Level 1, IQ 1 (`p7-quiz-and-starter.md` P7.2).
+    fn init_team(&mut self, starter_info: SpeciesInfo, partner_info: SpeciesInfo) {
         self.prog.set_friend_area(0, true);
         self.prog.team_name = String::from("Rescue");
         self.prog.set_story_var_u8(0x10, 1);
         let starter = RosterMember {
-            species: starter_species,
-            level: 5,
-            hp: 30,
-            max_hp: 30,
-            attack: [12, 12],
-            defence: [10, 10],
+            species: starter_info.id,
+            level: 1,
+            iq: 1,
+            hp: 20,
+            max_hp: 20,
+            attack: [8, 8],
+            defence: [7, 7],
             moves: [
                 MoveSlot {
                     flags: MoveSlot::HOLDS_MOVE,
@@ -616,12 +931,13 @@ impl CampaignState {
             ..RosterMember::default()
         };
         let partner = RosterMember {
-            species: partner_species,
-            level: 5,
-            hp: 28,
-            max_hp: 28,
-            attack: [11, 11],
-            defence: [9, 9],
+            species: partner_info.id,
+            level: 1,
+            iq: 1,
+            hp: 18,
+            max_hp: 18,
+            attack: [8, 8],
+            defence: [7, 7],
             moves: [
                 MoveSlot {
                     flags: MoveSlot::HOLDS_MOVE,
@@ -656,16 +972,31 @@ impl CampaignState {
         self.prog
             .missions
             .generate_pelipper_jobs(&mut self.rng, &unlocked);
+    }
 
-        let ch = self.current_chapter();
+    /// Completes the Personality Quiz and runs the Tiny Woods opening tutorial script.
+    fn finish_quiz(&mut self, starter_info: SpeciesInfo, partner_info: SpeciesInfo) {
+        self.init_team(starter_info, partner_info);
         let mut vm = ScriptVm::new(vec![
             ScriptOp::ShowText {
-                speaker: String::from("Partner"),
-                text: format!("Let's form Rescue Team {}!", self.prog.team_name),
+                speaker: String::from("Narrator"),
+                text: String::from("You awaken in a forest clearing..."),
             },
             ScriptOp::ShowText {
                 speaker: String::from("Partner"),
-                text: format!("Head out to {}!", ch.title),
+                text: format!("Whoa! Are you okay? You're a {}!", starter_info.name),
+            },
+            ScriptOp::ShowText {
+                speaker: String::from("Butterfree"),
+                text: String::from("Please help! My Caterpie fell into Tiny Woods!"),
+            },
+            ScriptOp::ShowText {
+                speaker: String::from("Partner"),
+                text: String::from("Let's save Caterpie! Arrows move, X attacks, reach stairs!"),
+            },
+            ScriptOp::EnterDungeon {
+                dungeon_id: 0,
+                floor: 1,
             },
             ScriptOp::End,
         ]);
@@ -700,10 +1031,24 @@ impl CampaignState {
             ops.push(ScriptOp::AdvanceStory {
                 chapter: next_chapter,
             });
-            ops.push(ScriptOp::ShowText {
-                speaker: String::from("Narrator"),
-                text: format!("Cleared {}!", cur.title),
-            });
+            if cur.chapter == 0 {
+                ops.push(ScriptOp::ShowText {
+                    speaker: String::from("Butterfree"),
+                    text: String::from("Thank you for rescuing Caterpie!"),
+                });
+                ops.push(ScriptOp::ShowText {
+                    speaker: String::from("Partner"),
+                    text: format!(
+                        "Let's form Rescue Team {} at our base!",
+                        self.prog.team_name
+                    ),
+                });
+            } else {
+                ops.push(ScriptOp::ShowText {
+                    speaker: String::from("Narrator"),
+                    text: format!("Cleared {}!", cur.title),
+                });
+            }
             if cur.triggers_credits {
                 ops.push(ScriptOp::ShowCredits);
             }
@@ -722,17 +1067,131 @@ impl CampaignState {
     /// Steps quiz, script cutscene, town facility menu, or Ground Mode movement/interaction.
     pub fn tick(&mut self, held: ButtonState, pressed: ButtonState) -> CampaignOutcome {
         if let Some(mut quiz) = self.quiz.take() {
-            if pressed.is_held(DsButton::Down) {
-                quiz.cursor = (quiz.cursor + 1) % 3;
-            } else if pressed.is_held(DsButton::Up) {
-                quiz.cursor = (quiz.cursor + 2) % 3;
-            } else if pressed.is_held(DsButton::A) {
-                quiz.scores[quiz.step] = quiz.cursor as u8;
-                quiz.step += 1;
-                quiz.cursor = 0;
-                if quiz.step >= QUIZ_QUESTIONS.len() {
-                    self.finish_quiz(quiz);
-                    return CampaignOutcome::Stay;
+            match &mut quiz.phase {
+                QuizPhase::Questions {
+                    order,
+                    step,
+                    totals,
+                    cursor,
+                } => {
+                    if pressed.is_held(DsButton::Down) {
+                        *cursor = (*cursor + 1) % 3;
+                    } else if pressed.is_held(DsButton::Up) {
+                        *cursor = (*cursor + 2) % 3;
+                    } else if pressed.is_held(DsButton::A) {
+                        let q = &QUIZ_POOL[order[*step]];
+                        let delta = q.effects[*cursor];
+                        for (t, d) in totals.iter_mut().zip(delta.iter()) {
+                            *t += *d;
+                        }
+                        *step += 1;
+                        *cursor = 0;
+                        if *step >= 8 {
+                            quiz.phase = QuizPhase::Gender {
+                                totals: *totals,
+                                cursor: 0,
+                            };
+                        }
+                    }
+                }
+                QuizPhase::Gender { totals, cursor } => {
+                    if pressed.is_held(DsButton::Down) || pressed.is_held(DsButton::Up) {
+                        *cursor = (*cursor + 1) % 2;
+                    } else if pressed.is_held(DsButton::A) {
+                        let gender = *cursor as u8;
+                        // Retail `0206C394`: random start + 12 strict `<` steps for tie-break.
+                        let mut n = (self.rng.int(13) as usize) % 13;
+                        let mut u = n;
+                        for _ in 0..12 {
+                            u = (u + 1) % 13;
+                            if totals[n] < totals[u] {
+                                n = u;
+                            }
+                        }
+                        let starter = starter_for(n, gender);
+                        quiz.phase = QuizPhase::Reveal {
+                            nature: n,
+                            gender,
+                            starter,
+                            cursor: 0,
+                        };
+                    }
+                }
+                QuizPhase::Reveal {
+                    nature,
+                    gender,
+                    starter,
+                    cursor,
+                } => {
+                    if pressed.is_held(DsButton::Down) || pressed.is_held(DsButton::Up) {
+                        *cursor = (*cursor + 1) % 2;
+                    } else if pressed.is_held(DsButton::A) {
+                        let starter = *starter;
+                        if *cursor == 0 {
+                            let candidates = eligible_partners(starter);
+                            quiz.phase = QuizPhase::Partner {
+                                starter,
+                                candidates,
+                                cursor: 0,
+                            };
+                        } else {
+                            let idx = HERO_CANDIDATES
+                                .iter()
+                                .position(|c| c.id == starter.id)
+                                .unwrap_or(0);
+                            quiz.phase = QuizPhase::ChooseHero {
+                                nature: *nature,
+                                gender: *gender,
+                                suggested: starter,
+                                cursor: idx,
+                            };
+                        }
+                    }
+                }
+                QuizPhase::ChooseHero {
+                    nature,
+                    gender,
+                    suggested,
+                    cursor,
+                } => {
+                    let len = HERO_CANDIDATES.len();
+                    if pressed.is_held(DsButton::Down) {
+                        *cursor = (*cursor + 1) % len;
+                    } else if pressed.is_held(DsButton::Up) {
+                        *cursor = (*cursor + len - 1) % len;
+                    } else if pressed.is_held(DsButton::B) {
+                        quiz.phase = QuizPhase::Reveal {
+                            nature: *nature,
+                            gender: *gender,
+                            starter: *suggested,
+                            cursor: 1,
+                        };
+                    } else if pressed.is_held(DsButton::A) {
+                        let chosen = HERO_CANDIDATES[*cursor];
+                        let candidates = eligible_partners(chosen);
+                        quiz.phase = QuizPhase::Partner {
+                            starter: chosen,
+                            candidates,
+                            cursor: 0,
+                        };
+                    }
+                }
+                QuizPhase::Partner {
+                    starter,
+                    candidates,
+                    cursor,
+                } => {
+                    let len = candidates.len().max(1);
+                    if pressed.is_held(DsButton::Down) {
+                        *cursor = (*cursor + 1) % len;
+                    } else if pressed.is_held(DsButton::Up) {
+                        *cursor = (*cursor + len - 1) % len;
+                    } else if pressed.is_held(DsButton::A) {
+                        let partner = candidates[*cursor];
+                        let starter = *starter;
+                        self.finish_quiz(starter, partner);
+                        return CampaignOutcome::Stay;
+                    }
                 }
             }
             self.quiz = Some(quiz);
@@ -1061,14 +1520,97 @@ impl CampaignState {
     pub fn render_top(&self, text: &GameText) -> Frame {
         if let Some(quiz) = &self.quiz {
             let mut frame = Frame::filled([20, 32, 68, 255]);
-            let (q, choices) = QUIZ_QUESTIONS[quiz.step.min(QUIZ_QUESTIONS.len() - 1)];
-            let lines = [q, choices[0], choices[1], choices[2]];
-            text.render_box(
-                &mut frame,
-                (12, 32, 232, 112),
-                &lines,
-                Some(quiz.cursor + 1),
-            );
+            match &quiz.phase {
+                QuizPhase::Questions {
+                    order,
+                    step,
+                    cursor,
+                    ..
+                } => {
+                    let q = &QUIZ_POOL[order[*step]];
+                    let hdr = format!("Question {}/8: {}", *step + 1, q.prompt);
+                    let lines = [
+                        hdr.as_str(),
+                        q.answers[0],
+                        q.answers[1],
+                        q.answers[2],
+                    ];
+                    text.render_box(
+                        &mut frame,
+                        (12, 32, 232, 112),
+                        &lines,
+                        Some(*cursor + 1),
+                    );
+                }
+                QuizPhase::Gender { cursor, .. } => {
+                    let lines = ["Are you a boy or a girl?", "Boy", "Girl"];
+                    text.render_box(
+                        &mut frame,
+                        (12, 40, 232, 96),
+                        &lines,
+                        Some(*cursor + 1),
+                    );
+                }
+                QuizPhase::Reveal {
+                    nature,
+                    gender,
+                    starter,
+                    cursor,
+                } => {
+                    let g_str = if *gender == 0 { "Boy" } else { "Girl" };
+                    let l0 = format!("You seem to be {}! ({g_str})", NATURE_NAMES[*nature]);
+                    let l1 = format!("You match {} (#{:03})!", starter.name, starter.id);
+                    let l2 = format!("Yes, play as {}", starter.name);
+                    let lines = [
+                        l0.as_str(),
+                        l1.as_str(),
+                        l2.as_str(),
+                        "No, choose another hero",
+                    ];
+                    text.render_box(
+                        &mut frame,
+                        (12, 32, 232, 116),
+                        &lines,
+                        Some(*cursor + 2),
+                    );
+                }
+                QuizPhase::ChooseHero { cursor, .. } => {
+                    const WINDOW: usize = 5;
+                    let start = cursor
+                        .saturating_sub(WINDOW / 2)
+                        .min(HERO_CANDIDATES.len().saturating_sub(WINDOW));
+                    let end = (start + WINDOW).min(HERO_CANDIDATES.len());
+                    let mut rows = vec![String::from("Choose your hero Pokemon:")];
+                    for c in &HERO_CANDIDATES[start..end] {
+                        rows.push(format!("{} (#{:03})", c.name, c.id));
+                    }
+                    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+                    text.render_box(
+                        &mut frame,
+                        (12, 20, 232, 148),
+                        &refs,
+                        Some(*cursor - start + 1),
+                    );
+                }
+                QuizPhase::Partner {
+                    candidates, cursor, ..
+                } => {
+                    const WINDOW: usize = 5;
+                    let start = cursor.saturating_sub(WINDOW / 2).min(candidates.len().saturating_sub(WINDOW));
+                    let end = (start + WINDOW).min(candidates.len());
+                    let mut rows = vec![String::from("Pick your Rescue Team partner:")];
+                    for c in &candidates[start..end] {
+                        rows.push(format!("{} (#{:03})", c.name, c.id));
+                    }
+                    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+                    text.render_box(
+                        &mut frame,
+                        (12, 20, 232, 148),
+                        &refs,
+                        Some(*cursor - start + 1),
+                    );
+                }
+            }
             return frame;
         }
         let mut frame = Frame::filled([28, 64, 44, 255]);
@@ -1197,10 +1739,75 @@ mod tests {
     }
 
     #[test]
+    fn player_can_override_quiz_starter_and_choose_any_hero() {
+        let mut camp = CampaignState::new_game(0x1234_5678);
+        // 8 questions + gender -> Reveal.
+        for _ in 0..9 {
+            camp.tick(ButtonState::default(), btn(DsButton::A));
+        }
+        let suggested = match &camp.quiz.as_ref().unwrap().phase {
+            QuizPhase::Reveal { starter, .. } => *starter,
+            other => panic!("expected Reveal phase, got {other:?}"),
+        };
+
+        // Pick "No, choose another hero" -> ChooseHero.
+        camp.tick(ButtonState::default(), btn(DsButton::Down));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        let chosen = match &camp.quiz.as_ref().unwrap().phase {
+            QuizPhase::ChooseHero { cursor, .. } => {
+                assert_eq!(HERO_CANDIDATES[*cursor], suggested);
+                HERO_CANDIDATES[(*cursor + 1) % HERO_CANDIDATES.len()]
+            }
+            other => panic!("expected ChooseHero phase, got {other:?}"),
+        };
+        assert_ne!(chosen.id, suggested.id);
+
+        // Move to next hero and confirm -> Partner phase with chosen hero and filtered partners.
+        camp.tick(ButtonState::default(), btn(DsButton::Down));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        match &camp.quiz.as_ref().unwrap().phase {
+            QuizPhase::Partner {
+                starter,
+                candidates,
+                ..
+            } => {
+                assert_eq!(*starter, chosen);
+                assert!(
+                    !candidates
+                        .iter()
+                        .any(|c| c.id == chosen.id || c.primary_type == chosen.primary_type)
+                );
+            }
+            other => panic!("expected Partner phase, got {other:?}"),
+        }
+
+        // Confirm partner -> roster[0] has chosen hero at Level 1.
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert!(camp.quiz.is_none());
+        assert_eq!(camp.prog.roster[0].species, chosen.id);
+        assert_eq!(camp.prog.roster[0].level, 1);
+    }
+
+    #[test]
+    fn partner_filtering_excludes_starter_and_same_type() {
+        let pikachu = starter_for(0, 1); // Pikachu (Electric)
+        assert_eq!(pikachu.id, 25);
+        let list = eligible_partners(pikachu);
+        assert!(!list.iter().any(|c| c.id == 25 || c.primary_type == StarterType::Electric));
+        assert_eq!(list.len(), 9);
+
+        let charmander = starter_for(0, 0); // Charmander (Fire)
+        assert_eq!(charmander.id, 4);
+        let fire_filtered = eligible_partners(charmander);
+        assert!(!fire_filtered.iter().any(|c| c.primary_type == StarterType::Fire));
+        assert_eq!(fire_filtered.len(), 7);
+    }
+
+    #[test]
     fn quiz_ground_mode_facilities_and_full_campaign_to_credits_work() {
         let mut camp = CampaignState::new_game(0x9876_5432);
-        // 1. Complete 3-question Personality Quiz.
-        for _ in 0..3 {
+        // 1. Complete 8-question Personality Quiz + Gender + Reveal + Partner.
+        for _ in 0..11 {
             assert_eq!(
                 camp.tick(ButtonState::default(), btn(DsButton::A)),
                 CampaignOutcome::Stay
@@ -1209,18 +1816,33 @@ mod tests {
         assert!(camp.quiz.is_none());
         assert_eq!(camp.prog.roster.len(), 2);
         assert_eq!(camp.prog.active_team().len(), 2);
+        assert_eq!(camp.prog.roster[0].level, 1);
+        assert_eq!(camp.prog.roster[1].level, 1);
+        assert_eq!(camp.prog.roster[0].iq, 1);
         assert!(camp.prog.owns_friend_area(0));
 
-        // Dismiss 2 opening script dialogue lines.
+        // Dismiss 4 opening script dialogue lines -> enters Tiny Woods (dungeon 0, floor 1).
+        for _ in 0..3 {
+            assert_eq!(
+                camp.tick(ButtonState::default(), btn(DsButton::A)),
+                CampaignOutcome::Stay
+            );
+        }
         assert_eq!(
             camp.tick(ButtonState::default(), btn(DsButton::A)),
-            CampaignOutcome::Stay
-        );
-        assert_eq!(
-            camp.tick(ButtonState::default(), btn(DsButton::A)),
-            CampaignOutcome::Stay
+            CampaignOutcome::EnterDungeon {
+                dungeon_id: 0,
+                floor: 1,
+            }
         );
         assert!(camp.script.is_none());
+
+        // Clear Tiny Woods -> Butterfree/Caterpie celebration -> TeamBase.
+        camp.on_dungeon_cleared(0, 3);
+        assert_eq!(camp.chapter, 1);
+        while camp.script.is_some() {
+            camp.tick(ButtonState::default(), btn(DsButton::A));
+        }
 
         // 2. Ground Mode exit transitions: TeamBase -> BaseOutside -> TownSquare.
         assert_eq!(camp.ground.map, GroundMap::TeamBase);
