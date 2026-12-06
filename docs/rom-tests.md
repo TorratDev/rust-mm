@@ -11,7 +11,13 @@ Most parsers can only be checked properly against real game data, but the ROM is
    RESCUE_ROM=~/roms/my-dump.nds cargo nextest run --workspace
    ```
 
-3. To make sure nothing was skipped, add `RESCUE_REQUIRE_ROM=1`: a ROM-gated test then fails if no ROM is configured.
+3. To run the full local gate (fmt, deps, determinism, clippy, tests, doctests) and make sure nothing was skipped, use [`scripts/check.sh`](../scripts/check.sh) with `--require-rom`:
+
+   ```sh
+   scripts/check.sh --require-rom
+   ```
+
+   Or set `RESCUE_REQUIRE_ROM=1` directly when running `cargo`: a ROM-gated test then fails if no ROM is configured.
 
 | Situation | ROM-gated test |
 |-----------|----------------|
