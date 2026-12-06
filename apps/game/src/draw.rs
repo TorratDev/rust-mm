@@ -103,6 +103,12 @@ pub fn screen(view: &View<'_>, screen: Screen, p: &mut Painter<'_>) -> Result<()
                 return Ok(());
             }
             let base = dungeon.and_then(|d| d.minimap.as_ref());
+            if let Some(d) = dungeon
+                && d.has_lower_chrome()
+                && let Some(m) = base
+            {
+                return blit(m, p);
+            }
             if !log.is_empty()
                 && let Some(t) = text
             {

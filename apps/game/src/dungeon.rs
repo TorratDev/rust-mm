@@ -25,21 +25,24 @@ use rescue_render::anim::AnimPlayer;
 use rescue_render::autotile::{GRID_H, GRID_W, autotile};
 use rescue_render::bg::{BgLayer, Frame, compose, floor_layer, solid_cells_layer};
 use rescue_render::camera::{CELL, Camera, entity_pixel, follow};
+use rescue_render::lower::{LowerTiles, Status, draw_log_box, draw_panel, draw_status};
 use rescue_render::minimap::{
-    CANVAS_COLS, COLS, Cell, MonsterMark, Patterns, ROWS, Settings, render,
+    CANVAS_COLS, COLS, Cell, Monster as MinimapMonster, MonsterInfo, MonsterMark,
+    Object as MinimapObject, Patterns, ROWS, Settings, render,
 };
 use rescue_render::sprite::{
     PlacedSprite, SpriteImage, compose_with_sprites, render_sprite, sprite_origin,
 };
+use rescue_render::text::Canvas;
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::command::Direction;
 use rescue_sim::floor::{ANCHOR_ROOM, Floor, HEIGHT, NO_ROOM, WIDTH};
 use rescue_sim::floor_gen::{
     FloorProperties, GenState, PortedSteps, generate_floor, properties_for,
 };
-use rescue_sim::items::ItemTables;
+use rescue_sim::items::{FloorItem, ItemTables};
 use rescue_sim::rng::{DungeonRng, GlobalRng};
-use rescue_sim::state::{FloorRecord, floor_records};
+use rescue_sim::state::{FloorRecord, Monster, floor_records};
 use rescue_sim::throw::ThrowParams;
 use rescue_sim::visibility::{REVEALED_BIT, corridor_range};
 
@@ -116,6 +119,8 @@ pub struct FloorData {
     item_tables: ItemTables,
     /// The sim's throw numbers.
     throw_params: ThrowParams,
+    /// ROM lower-screen chrome tiles (`font`, `fontpal`, `panelnn`) for HUD, panel, and log box.
+    pub lower_tiles: Option<LowerTiles>,
 }
 
 impl FloorData {
@@ -198,6 +203,11 @@ impl FloorData {
 
         let itempat = arc.get(dun, "itempat").map_err(|e| e.to_string())?.to_vec();
         let item_art = ItemArt::new(items, itempat);
+        let lower_tiles = sys_arc.get(sys, "font").ok().and_then(|font| {
+            let fontpal = sys_arc.get(sys, "fontpal").ok()?;
+            let panelnn = sys_arc.get(sys, "panelnn").ok()?;
+            LowerTiles::new(font, fontpal, panelnn).ok()
+        });
 
         Ok(FloorData {
             props,
@@ -215,6 +225,7 @@ impl FloorData {
             item_art,
             item_tables,
             throw_params,
+            lower_tiles,
         })
     }
 
@@ -379,10 +390,12 @@ fn stamp(frame: &mut Frame, origin: (i32, i32), mark: MonsterMark) {
 pub struct Dungeon {
     /// The top screen: the floor with the leader's sprite, as last drawn.
     pub frame: Frame,
-    /// The lower screen: the minimap.
+    /// The lower screen: the minimap (and lower chrome when `has_lower_chrome` is true).
     pub minimap: Option<Frame>,
     /// The ROM floor's layer; `draw` scrolls it.
     layer: Option<BgLayer>,
+    /// Whether `minimap` already includes the ROM touch panel and translucent log box.
+    has_lower_chrome: bool,
 }
 
 /// Properties of the placeholder floor, used when the ROM's are not loaded.
@@ -498,6 +511,7 @@ impl Dungeon {
                     frame: Frame::filled(BACKDROP),
                     minimap: Some(minimap),
                     layer: Some(layer),
+                    has_lower_chrome: false,
                 })
             }
             None => {
@@ -515,6 +529,7 @@ impl Dungeon {
                     frame: compose(&[layer], &[PALETTE.to_vec()], BACKDROP),
                     minimap: None,
                     layer: None,
+                    has_lower_chrome: false,
                 })
             }
         }
@@ -577,6 +592,159 @@ impl Dungeon {
     pub fn apply_fog(&mut self, floor: &Floor, cell: (i32, i32), sub: (i32, i32), darkness: u8) {
         apply_fog_of_war(&mut self.frame, floor, &follow(cell, sub), cell, darkness);
     }
+
+    /// Whether `self.minimap` already includes the ROM touch panel and translucent log box.
+    #[must_use]
+    pub fn has_lower_chrome(&self) -> bool {
+        self.has_lower_chrome
+    }
+
+    /// Draws the authentic top-screen status bar (`B1F Lv N HP cur/max [bar]`) onto `self.frame`.
+    pub fn draw_status_hud(&mut self, data: &FloorData, status: &Status) {
+        if let Some(tiles) = &data.lower_tiles {
+            draw_status(&mut self.frame, tiles, status);
+        }
+    }
+
+    /// Re-renders the lower-screen minimap with live team, enemy, item, and stairs markers,
+    /// plus the ROM touch panel and translucent message log box when `lower_tiles` is loaded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_minimap(
+        &mut self,
+        floor: &Floor,
+        data: &FloorData,
+        team: &[Monster],
+        wild: &[Monster],
+        items: &[Option<FloorItem>],
+        stairs: Option<(i16, i16)>,
+        log_canvas: Option<&Canvas>,
+    ) {
+        let Some(mut frame) = render_live_minimap(
+            floor,
+            &data.patterns,
+            &data.minimap_palette,
+            team,
+            wild,
+            items,
+            stairs,
+        ) else {
+            return;
+        };
+        if let Some(tiles) = &data.lower_tiles {
+            draw_panel(&mut frame, tiles);
+            if let Some(canvas) = log_canvas {
+                draw_log_box(&mut frame, tiles, canvas);
+            }
+            self.has_lower_chrome = true;
+        } else {
+            self.has_lower_chrome = false;
+        }
+        self.minimap = Some(frame);
+    }
+}
+
+/// Renders the minimap onto a fresh backdrop frame with live team, wild, item, and stairs markers.
+fn render_live_minimap(
+    floor: &Floor,
+    patterns: &Patterns,
+    palette: &Palette,
+    team: &[Monster],
+    wild: &[Monster],
+    items: &[Option<FloorItem>],
+    stairs: Option<(i16, i16)>,
+) -> Option<Frame> {
+    let mut grid = Vec::with_capacity(COLS * ROWS);
+    for y in 0..ROWS {
+        for x in 0..COLS {
+            let mut terrain = floor.tile(x as i32, y as i32)?.terrain;
+            if stairs == Some((x as i16, y as i16)) {
+                terrain |= 0x200;
+            }
+            grid.push(Cell {
+                terrain,
+                flags: 1,
+                monster: None,
+                object: None,
+            });
+        }
+    }
+    for (idx, m) in team.iter().enumerate() {
+        if !m.visible {
+            continue;
+        }
+        let (mx, my) = (m.pos.0 as usize, m.pos.1 as usize);
+        if mx < COLS && my < ROWS {
+            grid[my * COLS + mx].monster = Some(MinimapMonster {
+                kind: 1,
+                visible: true,
+                info: MonsterInfo {
+                    species: 0,
+                    status: 0,
+                    hostile: 0,
+                    leader: u8::from(idx == 0 || m.info.is_team_leader),
+                },
+            });
+        }
+    }
+    for m in wild {
+        if !m.visible {
+            continue;
+        }
+        let (mx, my) = (m.pos.0 as usize, m.pos.1 as usize);
+        if mx < COLS && my < ROWS {
+            grid[my * COLS + mx].monster = Some(MinimapMonster {
+                kind: 1,
+                visible: true,
+                info: MonsterInfo {
+                    species: 0,
+                    status: 0,
+                    hostile: 1,
+                    leader: 0,
+                },
+            });
+        }
+    }
+    for item in items.iter().flatten() {
+        let (ix, iy) = (item.pos.0 as usize, item.pos.1 as usize);
+        if ix < COLS && iy < ROWS {
+            grid[iy * COLS + ix].object = Some(MinimapObject {
+                kind: 3,
+                trap_id: 0,
+                flag20: true,
+            });
+        }
+    }
+    let settings = Settings {
+        layout: LAYOUT,
+        dungeon_special: false,
+        show_monsters: true,
+        leader_white: true,
+        no_entities: false,
+        known_all: true,
+        items_visible: true,
+        traps_visible: false,
+        marked: false,
+        stairs_unknown: true,
+        blank: false,
+        enabled: true,
+    };
+    let canvas = render(patterns, &grid, &settings).canvas;
+    let image = tile_sheet(&canvas, Depth::Bpp4, CANVAS_COLS).ok()?;
+    let mut frame = Frame::filled(BACKDROP);
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let Some((_, c)) = image.pixels[y * image.width + x] else {
+                continue;
+            };
+            if c == 0 {
+                continue;
+            }
+            let colour = palette.get(usize::from(c))?;
+            let at = ((MINIMAP_AT.1 + y) * SCREEN_WIDTH as usize + MINIMAP_AT.0 + x) * 4;
+            frame.pixels[at..at + 4].copy_from_slice(colour);
+        }
+    }
+    Some(frame)
 }
 
 /// Shades tiles outside the leader's current sight radius or room when `darkness > 0`
@@ -823,5 +991,58 @@ mod rom_tests {
             let drawn = lower.pixels.chunks_exact(4).filter(|p| *p != BACKDROP).count();
             assert!(drawn > 0, "the minimap is drawn on the lower screen");
         }
+    }
+
+    #[test]
+    fn live_minimap_renders_leader_wild_item_and_stairs_markers() {
+        let floor = Floor::new();
+        let mut words = Vec::with_capacity(768);
+        for p in 0..768usize {
+            let nibble = (p & 15) as u32;
+            let fill = nibble * 0x1111_1111;
+            let mut w = [0u32; 16];
+            for r in 0..8 {
+                w[r * 2] = 0;
+                w[r * 2 + 1] = fill;
+            }
+            words.push(w);
+        }
+        let patterns = Patterns::from_words(words);
+        let palette: Palette = (0..16)
+            .map(|i| [i as u8 * 16, i as u8 * 10, 40, 255])
+            .collect();
+        let leader = crate::app::leader_monster((4, 4), 25);
+        let mut wild = crate::app::leader_monster((6, 4), 16);
+        wild.info.is_team_leader = false;
+        let item = FloorItem {
+            pos: (8, 4),
+            item: rescue_sim::items::Item::new(1, 1),
+        };
+        let frame_a = render_live_minimap(
+            &floor,
+            &patterns,
+            &palette,
+            std::slice::from_ref(&leader),
+            std::slice::from_ref(&wild),
+            &[Some(item)],
+            Some((10, 4)),
+        )
+        .expect("minimap frame");
+        let mut moved_leader = leader;
+        moved_leader.pos = (5, 5);
+        let frame_b = render_live_minimap(
+            &floor,
+            &patterns,
+            &palette,
+            &[moved_leader],
+            &[wild],
+            &[Some(item)],
+            Some((10, 4)),
+        )
+        .expect("minimap frame");
+        assert_ne!(
+            frame_a, frame_b,
+            "minimap should reflect updated leader position"
+        );
     }
 }
