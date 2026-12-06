@@ -10,7 +10,7 @@
 #   names its member issues in the dispatch.
 #   --engine pi (default): pi with Claude models. go: pi with OpenCode Go models (on a Claude
 #   limit). claude: Claude Code.
-#   investigator  --points "P1, P2" [--findings FILE]
+#   investigator  --points "P1, P2" [--notes "docs/re/foo.md ..."] [--findings FILE]
 #   executor      --slug S --objective O --files "F ..." --verify CMD --evidence E
 #                 --link closes|refs [--revise PR | --fix-checks "NAME: OUTPUT" | --resume]
 #   reviewer      --pr PR --slug S --objective O --files "F ..." --executor-line LINE
@@ -78,8 +78,9 @@ case "$role" in
   investigator)
     need points
     findings=${a[findings]:-$(cache_dir findings)/$n-$name.md}
+    notes=${a[notes]:-docs/index.md}
     files=""
-    task="Dispatch: you are investigator ${name#investigator-}. Engine and model: $engine $model. Ghidra copy: $copy. Sub-issue #$n.${members:+ Member issues: $members.} Your points: ${a[points]}. Findings file: $findings. Start now." ;;
+    task="Dispatch: you are investigator ${name#investigator-}. Engine and model: $engine $model. Ghidra copy: $copy. Sub-issue #$n.${members:+ Member issues: $members.} Your points: ${a[points]}. RE notes: $notes. Findings file: $findings. Start now." ;;
   executor)
     need slug objective files verify evidence link
     case "${a[link]}" in closes) link="Closes #$n" ;; refs) link="Refs #$n" ;; *) die "--link closes|refs" ;; esac

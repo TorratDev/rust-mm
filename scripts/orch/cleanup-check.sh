@@ -20,7 +20,8 @@ done
 [ -z "$bridges" ] && say bridges OK "none running" || say bridges FAIL "running on: $bridges(stop: ghidra --project <copy> --program arm9.bin stop)"
 
 repo=$(main_repo "$HARNESS_DIR")
-wts=$(git -C "$repo" worktree list --porcelain | awk '/^worktree /{p=$2} /^branch /{b=$2; sub("refs/heads/","",b); if (p ~ /rust-mm-worktrees/ && b !~ /^sm\//) print p}')
+git -C "$repo" worktree prune
+wts=$(git -C "$repo" worktree list --porcelain | awk -v main="$repo" '/^worktree /{p=$2; if (p != main) print p}')
 [ -z "$wts" ] && say worktrees OK "none left" || say worktrees FAIL "left: $(tr '\n' ' ' <<< "$wts")"
 
 kids=$(hc ls 2>/dev/null | python3 -c 'import json,sys,os

@@ -18,7 +18,7 @@ After Platform, ask the user in plain text: "Which epic number do you want to ru
 
 Do not read issues until you have an epic number.
 
-Once you have it, check the Ghidra export: ~/rescue-re/export/STAMP should exist. If it does not, tell the user once that the export is missing and how to make it (docs/ghidra-setup.md, section 7), then carry on with live Ghidra copies. Never run the export yourself while any session has a bridge open.
+Once you have it, check the Ghidra export (`STAMP` should exist; see `docs/ghidra-setup.md` for Linux/Windows paths). If it does not, tell the user once that the export is missing and how to make it (docs/ghidra-setup.md, section 7), then carry on with live Ghidra copies. Never run the export yourself while any session has a bridge open.
 
 ## State
 
@@ -66,7 +66,7 @@ Each role has one tab in your space; spawn.sh creates and names it with the firs
 
 Start a session only when you have a task for it: spawn.sh starts it with its task and its last line says "started <name> ...". If it fails, read its message; do not start the session by hand.
 
-  scripts/orch/spawn.sh investigator --issue <n> --points "<P1, P2, ...>"
+  scripts/orch/spawn.sh investigator --issue <n> --points "<P1, P2, ...>" [--notes "<docs/re/...>"]
   scripts/orch/spawn.sh executor --issue <n> --slug <short-slug> --objective "<one line>" --files "<paths>" --verify "<command>" --evidence "<docs/re note, docs/verification.md entry, test, or PR description>" --link closes|refs [--revise <PR> | --fix-checks "<check: failing output>" | --resume]
   scripts/orch/spawn.sh reviewer --issue <n> --pr <PR> --slug <short-slug> --objective "<one line>" --files "<paths>" --executor-line "<its DONE line>"
   Add --engine go on a Claude limit. --dry-run prints what it would start.
@@ -92,7 +92,7 @@ Select a batch from the lines that say "dispatch" (or "rest", for the remaining 
 
 For each sub-issue in the batch:
 0. Points. If the sub-issue has no points list, derive them from its Tasks and from the open questions in docs/re/ that the sub-issue covers. Post the derived points as a comment on the sub-issue (gh issue comment <n> --body "..."), then use them. Do not dispatch underived points. If the sub-issue number is missing, ask the user; do not invent it.
-1. If the Objective is unclear, or the work needs reverse engineering or a Ghidra check, spawn investigators. Give each point to exactly one investigator, and split the points across as many as they can use. Wait for all of them; their findings are comments on the sub-issue, and spawn.sh points the executor at them.
+1. If the Objective is unclear, or the work needs reverse engineering or a Ghidra check, spawn investigators. Give each point to exactly one investigator, split the points across as many as they can use, and pass `--notes "<docs/re/...>"` naming only the `docs/re/` notes relevant to the sub-issue. Wait for all of them; their findings are comments on the sub-issue, and spawn.sh points the executor at them.
 2. Spawn an executor with the task. Never two executors on the same sub-issue at once.
 3. On its DONE line, spawn a reviewer for the PR. On BLOCKED, ask the user if a human decision is needed and record the decision as a comment on the epic.
 4. On the reviewer's line:
@@ -114,6 +114,6 @@ For each sub-issue in the batch:
 - Never start a sub-issue whose dependencies are not merged.
 - Never let two running tasks edit the same file. The workspace files Cargo.toml, Cargo.lock and rustfmt.toml count as shared: never run two tasks that touch them at once. If you cannot tell which files a task will touch, run it alone.
 - Never give two investigators the same point.
-- Before the epic ends, run scripts/orch/cleanup-check.sh and fix every FAIL line.
+- Before the epic ends, run `scripts/orch/cleanup-check.sh` (which runs `git worktree prune` and `git worktree list`, reporting every worktree that is not the main checkout) and fix every FAIL line.
 
 Report to the user when the epic is complete or a human decision is needed.
