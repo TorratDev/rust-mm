@@ -2,8 +2,8 @@
 //! boxes, message log windows, and notice banners using [`GameText`].
 
 use rescue_platform::{Painter, PlatformError, Rgb, Screen};
+use rescue_render::SCREEN_WIDTH;
 use rescue_render::bg::Frame;
-use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 use crate::dungeon::Dungeon;
 use crate::scene::{DevOption, MenuItem, SPLASH_TICKS, Scene};
@@ -256,21 +256,9 @@ fn with_notice(frame: &Frame) -> Frame {
     out
 }
 
-/// Copies `frame` to the top screen, one fill per run of equal pixels in a row.
-// shortcut: one fill_rect per run, not a texture upload; upgrade when the platform has one (#60).
+/// Uploads `frame` (256x192 RGBA8) to the active screen via a streaming texture.
 fn blit(frame: &Frame, p: &mut Painter<'_>) -> Result<(), PlatformError> {
-    for y in 0..SCREEN_HEIGHT {
-        let mut x = 0;
-        while x < SCREEN_WIDTH {
-            let c = frame.get(x, y);
-            let start = x;
-            while x < SCREEN_WIDTH && frame.get(x, y) == c {
-                x += 1;
-            }
-            p.fill_rect(start as i32, y as i32, x - start, 1, Rgb(c[0], c[1], c[2]))?;
-        }
-    }
-    Ok(())
+    p.blit_rgba(&frame.pixels)
 }
 
 #[cfg(test)]
