@@ -19,6 +19,7 @@ use rescue_formats::archive::Archive;
 use rescue_formats::graphics::{Depth, Palette, rgbx_palette, rgbx_palettes16, tile_sheet};
 use rescue_formats::sprite::Sprite;
 use rescue_formats::tileset::Tileset;
+use rescue_nds::binary::{overlay_data, read_overlay_tables};
 use rescue_nds::fs::Filesystem;
 use rescue_nds::header::Header;
 use rescue_render::anim::AnimPlayer;
@@ -36,7 +37,7 @@ use rescue_render::sprite::{
 use rescue_render::text::Canvas;
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::command::Direction;
-use rescue_sim::floor::{ANCHOR_ROOM, Floor, HEIGHT, NO_ROOM, WIDTH};
+use rescue_sim::floor::{ANCHOR_ROOM, FIXED_TILE_ENTRY_SIZE, Floor, HEIGHT, NO_ROOM, WIDTH};
 use rescue_sim::floor_gen::{
     FloorProperties, GenState, PortedSteps, generate_floor, properties_for,
 };
@@ -93,12 +94,56 @@ const PALETTE: [[u8; 4]; 4] = [
 ];
 const BACKDROP: [u8; 4] = [16, 16, 24, 255];
 
+/// Tile-code table `021AC208`: 220 entries of 16 bytes (`PortedSteps::fixed_table`).
+const FIXED_TABLE_ADDR: u32 = 0x021A_C208;
+const FIXED_TABLE_ENTRIES: usize = 220;
+
+/// Loads `fixedmap` from `dungeon.sbin` and the 220-entry fixed-room tile table (`0x021AC208`)
+/// from the ARM9 overlay that contains it. Returns `Err` (never panics) on malformed input.
+pub fn load_fixed_room_data(rom: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let header = Header::parse(rom).map_err(|e| e.to_string())?;
+    let fs = Filesystem::parse(rom, &header).map_err(|e| e.to_string())?;
+    let dun_id = fs
+        .get("dungeon.sbin")
+        .ok_or("dungeon.sbin is not in the ROM")?
+        .id;
+    let dun = fs.data(rom, dun_id).map_err(|e| e.to_string())?;
+    let arc = Archive::parse(dun).map_err(|e| e.to_string())?;
+    let fixed_map = arc
+        .get(dun, "fixedmap")
+        .map_err(|e| e.to_string())?
+        .to_vec();
+
+    let (arm9_overlays, _) = read_overlay_tables(rom, &header).map_err(|e| e.to_string())?;
+    let table_len = FIXED_TABLE_ENTRIES * FIXED_TILE_ENTRY_SIZE;
+    for ov in &arm9_overlays {
+        let end = ov.ram_addr.saturating_add(ov.ram_size);
+        if (ov.ram_addr..end).contains(&FIXED_TABLE_ADDR) {
+            let data = overlay_data(rom, &fs, ov).map_err(|e| e.to_string())?;
+            let at = usize::try_from(FIXED_TABLE_ADDR - ov.ram_addr)
+                .map_err(|_| "fixed table offset overflow".to_string())?;
+            let table = data
+                .get(at..at + table_len)
+                .ok_or_else(|| "fixed table out of overlay bounds".to_string())?
+                .to_vec();
+            return Ok((fixed_map, table));
+        }
+    }
+    Err(format!("no ARM9 overlay holds {FIXED_TABLE_ADDR:#x}"))
+}
+
 /// What the scene takes from the ROM for one floor, and for the run's dungeon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloorData {
     props: FloorProperties,
     /// The dungeon's floor records, placeholder first (`floor_records`).
     records: Vec<FloorRecord>,
+    /// Fixed room number for this floor (`record[0x12]`), `0` if procedural.
+    fixed_room: i16,
+    /// `fixedmap` blob from `dungeon.sbin`, empty if unavailable.
+    fixed_map: Vec<u8>,
+    /// 220-entry fixed-room tile table from overlay, empty if unavailable.
+    fixed_table: Vec<u8>,
     /// The floor's monster spawn list (`mapparam`'s list of the floor), for the wild monsters.
     wild: Vec<MonsterSpawn>,
     tileset_no: u8,
@@ -208,10 +253,15 @@ impl FloorData {
             let panelnn = sys_arc.get(sys, "panelnn").ok()?;
             LowerTiles::new(font, fontpal, panelnn).ok()
         });
+        let fixed_room = i16::from(record[0x12]);
+        let (fixed_map, fixed_table) = load_fixed_room_data(rom).unwrap_or_default();
 
         Ok(FloorData {
             props,
             records,
+            fixed_room,
+            fixed_map,
+            fixed_table,
             wild,
             tileset_no,
             tileset,
@@ -232,6 +282,16 @@ impl FloorData {
     /// The dungeon's floor records (see [`FloorData::from_rom`]).
     pub fn records(&self) -> &[FloorRecord] {
         &self.records
+    }
+
+    /// Raw `fixedmap` binary blob from `dungeon.sbin` (empty if unavailable).
+    pub fn fixed_map(&self) -> &[u8] {
+        &self.fixed_map
+    }
+
+    /// Raw fixed-room tile table (empty if unavailable).
+    pub fn fixed_table(&self) -> &[u8] {
+        &self.fixed_table
     }
 
     /// The floor's monster spawn list: the wild monsters of the floor are made from it.
@@ -417,17 +477,22 @@ pub fn first_floor(seed: u32, data: Option<&FloorData>) -> Option<(Floor, (i16, 
     let mut floor = Floor::new();
     let mut rng = DungeonRng::from_state(seed);
     let mut g = GenState::default();
+    let mut steps = PortedSteps::default();
+    if let Some(d) = data
+        && d.fixed_room != 0
+        && !d.fixed_map.is_empty()
+        && !d.fixed_table.is_empty()
+    {
+        g.fixed_room = d.fixed_room;
+        steps.fixed_map = d.fixed_map.clone();
+        steps.fixed_table = d.fixed_table.clone();
+        steps.tileset = d.tileset_no;
+    }
     generate_floor(
-        &props,
-        false,
-        &mut floor,
-        &mut rng,
-        &mut g,
-        &mut PortedSteps::default(),
-        false,
+        &props, false, &mut floor, &mut rng, &mut g, &mut steps, false,
     )
     .ok()?;
-    let leader = leader_cell(g.stairs_a)?;
+    let leader = leader_cell(steps.fixed_out.player_spawn.unwrap_or(g.stairs_a))?;
     Some((floor, leader))
 }
 
@@ -1044,5 +1109,11 @@ mod rom_tests {
             frame_a, frame_b,
             "minimap should reflect updated leader position"
         );
+    }
+
+    #[test]
+    fn load_fixed_room_data_rejects_malformed_rom_without_panicking() {
+        assert!(load_fixed_room_data(&[]).is_err());
+        assert!(load_fixed_room_data(&[0xBB; 512]).is_err());
     }
 }

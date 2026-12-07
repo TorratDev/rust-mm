@@ -310,7 +310,13 @@ impl App {
         let desired_bgm = match self.scene {
             Scene::Title | Scene::Menu { .. } | Scene::Options => Some(BgmId(40)),
             Scene::Dungeon => Some(BgmId(13)),
-            Scene::Ground | Scene::Cutscene => Some(BgmId(1)),
+            Scene::Ground | Scene::Cutscene => {
+                if self.campaign.as_ref().is_some_and(|c| c.script.is_some()) {
+                    self.playing_bgm
+                } else {
+                    Some(BgmId(1))
+                }
+            }
             Scene::JobBoard => Some(BgmId(7)),
             Scene::Refused => None,
             _ => self.playing_bgm,
@@ -389,19 +395,37 @@ impl App {
         };
         if camp.quiz.is_none() {
             art.ensure_map(camp.ground.map);
+            if let Some(map_id) = camp.active_map_id {
+                art.ensure_map_id(map_id);
+            }
         }
         for sp in camp.active_species_ids() {
             art.ensure_species(sp);
         }
     }
 
+    fn drain_campaign_audio(&mut self, camp: &mut CampaignState) {
+        let start = self.audio_queue.len();
+        camp.drain_audio(&mut self.audio_queue);
+        for cmd in &self.audio_queue[start..] {
+            match cmd {
+                AudioCommand::PlayBgm(id) => self.playing_bgm = Some(*id),
+                AudioCommand::StopBgm => self.playing_bgm = None,
+                AudioCommand::PlaySfx(_) | AudioCommand::StopSfx(_) | AudioCommand::StopAllSfx => {}
+            }
+        }
+    }
+
     /// Launches the full campaign loop starting from the Personality Quiz.
     pub fn start_campaign(&mut self) {
         self.leave_dungeon();
-        self.campaign = Some(match self.rom.as_deref() {
+        let mut camp = match self.rom.as_deref() {
             Some(rom) => CampaignState::new_game_with_rom(self.config.seed, rom, &self.text),
             None => CampaignState::new_game(self.config.seed),
-        });
+        }
+        .with_scripts(self.scripts.clone());
+        self.drain_campaign_audio(&mut camp);
+        self.campaign = Some(camp);
         self.sync_campaign_art();
         self.scene = Scene::Quiz;
     }
@@ -581,7 +605,9 @@ impl App {
                 return Flow::Continue;
             }
             if let Some(mut camp) = self.campaign.take() {
-                match camp.tick(buttons, pressed) {
+                let outcome = camp.tick(buttons, pressed);
+                self.drain_campaign_audio(&mut camp);
+                match outcome {
                     CampaignOutcome::Stay => {
                         self.scene = if camp.quiz.is_some() {
                             Scene::Quiz
@@ -1174,6 +1200,19 @@ impl App {
             if let Some(hero_member) = active.first() {
                 team[0].info.level = hero_member.level;
                 team[0].info.iq = hero_member.iq;
+                if hero_member.hp > 0 {
+                    team[0].info.hp = hero_member.hp;
+                    team[0].info.max_hp = hero_member.max_hp.max(hero_member.hp);
+                    team[0].info.attack = hero_member.attack;
+                    team[0].info.defence = hero_member.defence;
+                }
+                if hero_member
+                    .moves
+                    .iter()
+                    .any(|m| (m.flags & MoveSlot::HOLDS_MOVE) != 0)
+                {
+                    team[0].info.moves = hero_member.moves;
+                }
             }
             if let Some(partner_member) = active.get(1) {
                 let adj = [
@@ -1198,7 +1237,21 @@ impl App {
                     partner.info.is_team_leader = false;
                     partner.info.level = partner_member.level;
                     partner.info.iq = partner_member.iq;
-                    if let Some(mv) = self.tables.as_ref().and_then(|t| t.moves.get(START_MOVE)) {
+                    if partner_member.hp > 0 {
+                        partner.info.hp = partner_member.hp;
+                        partner.info.max_hp = partner_member.max_hp.max(partner_member.hp);
+                        partner.info.attack = partner_member.attack;
+                        partner.info.defence = partner_member.defence;
+                    }
+                    if partner_member
+                        .moves
+                        .iter()
+                        .any(|m| (m.flags & MoveSlot::HOLDS_MOVE) != 0)
+                    {
+                        partner.info.moves = partner_member.moves;
+                    } else if let Some(mv) =
+                        self.tables.as_ref().and_then(|t| t.moves.get(START_MOVE))
+                    {
                         partner.info.moves[0] = MoveSlot::new(mv);
                     }
                     team.push(partner);
@@ -1212,11 +1265,26 @@ impl App {
         // shortcut: the sim places the first floor's items as it is entered, before the tables
         // can be given (`with_item_tables`), so that floor's items come from empty tables (all
         // Poke); the tables apply to the pick-ups, uses and throws and to the later floors.
+        let bag_enabled = self
+            .campaign
+            .as_ref()
+            .is_none_or(|camp| camp.story.bag_enabled());
         if let Some(d) = self.data.as_ref() {
-            game = game.with_item_tables(d.item_tables().clone());
+            let mut item_tables = d.item_tables().clone();
+            item_tables.has_inventory = bag_enabled;
+            game = game.with_item_tables(item_tables);
+            if !d.fixed_map().is_empty() && !d.fixed_table().is_empty() {
+                game = game.with_fixed_room_data(d.fixed_map().to_vec(), d.fixed_table().to_vec());
+            }
+        } else if !bag_enabled {
+            let mut item_tables = rescue_sim::items::ItemTables::new();
+            item_tables.has_inventory = false;
+            game = game.with_item_tables(item_tables);
         }
         if let Some(camp) = &self.campaign {
             game = game.with_progression(camp.prog.clone());
+            game = game.with_story(camp.story.clone());
+            game.story_mut().begin_dungeon_entry(self.config.dungeon);
         }
         if let Some(ground) = self.ground.as_ref() {
             game = game.with_story(ground.story.clone());
@@ -1524,6 +1592,10 @@ impl App {
         let Some(run) = self.game.as_ref().and_then(|g| g.dungeon()) else {
             return;
         };
+        if !run.item_tables().has_inventory {
+            self.log_lines(vec![String::from("You don't have a Toolbox yet.")]);
+            return;
+        }
         match ItemMenu::open_list(run) {
             Some(menu) => {
                 self.menu = Some(Overlay::Items(menu));
@@ -2058,10 +2130,13 @@ impl App {
         if let Some(mut camp) = self.campaign.take() {
             if let Some(game) = self.game.as_ref() {
                 camp.prog = game.progression().clone();
+                camp.story = game.story().clone();
                 camp.bag = *game.bag();
             }
             camp.on_dungeon_cleared(self.campaign_dungeon_id, self.floor);
+            self.drain_campaign_audio(&mut camp);
             self.campaign = Some(camp);
+            self.sync_campaign_art();
             self.leave_dungeon();
             self.scene = Scene::Ground;
         } else {
@@ -3403,5 +3478,34 @@ mod tests {
             changed.window.arrangement,
             Some(rescue_render::screens::Arrangement::SideBySide)
         );
+    }
+
+    #[test]
+    fn campaign_dungeon_entry_enforces_bag_gate_and_copies_team_moves() {
+        let mut app = App::new(&ready(), None, RUN, false);
+        app.start_campaign();
+        for _ in 0..17 {
+            tap(&mut app, DsButton::A);
+        }
+        assert_eq!(app.scene, Scene::Dungeon);
+        let game = app.game.as_ref().expect("dungeon game started");
+        let dun = game.dungeon().expect("floor");
+        assert!(!dun.item_tables().has_inventory);
+        assert_ne!(dun.team()[0].info.moves[0].flags & MoveSlot::HOLDS_MOVE, 0);
+        assert_ne!(dun.team()[0].info.moves[1].flags & MoveSlot::HOLDS_MOVE, 0);
+
+        tap(&mut app, DsButton::Y);
+        assert!(app.item_menu().is_none());
+        assert!(app.log().iter().any(|l| l.contains("Toolbox")));
+
+        app.back_after_clear();
+        while app.campaign.as_ref().is_some_and(|c| c.script.is_some()) {
+            tap(&mut app, DsButton::A);
+        }
+        assert!(app.campaign.as_ref().expect("campaign").story.bag_enabled());
+
+        app.enter_dungeon();
+        let game2 = app.game.as_ref().expect("second dungeon started");
+        assert!(game2.dungeon().expect("floor").item_tables().has_inventory);
     }
 }

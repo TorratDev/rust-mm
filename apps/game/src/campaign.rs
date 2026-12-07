@@ -7,20 +7,26 @@
 //! - Town facilities: Kangaskhan Storage, Felicity Bank, Kecleon Shop, Link Shop, Pelipper Post
 //!   Office, Makuhita Dojo, Luminous Cave, and Wigglytuff Friend Areas.
 
+use std::collections::BTreeMap;
+
+use rescue_formats::script::ScriptCommand;
+use rescue_platform::audio::{AudioCommand, BgmId, SfxId};
 use rescue_platform::{ButtonState, DsButton};
 use rescue_render::bg::{Frame, compose};
 use rescue_render::sprite::{PlacedSprite, SpriteImage, compose_with_sprites};
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::campaign_missions::{JobBoard, JobRecord, MailType};
-use rescue_sim::campaign_script::{ScriptOp, ScriptVm, ScriptWait};
 use rescue_sim::items::{BAG_SLOTS, Bag, Item};
 use rescue_sim::progression::{FRIEND_AREA_COUNT, Progression, RosterMember};
 use rescue_sim::rng::GlobalRng;
+use rescue_sim::script::vars::{ComputedVars, VAR_DUNGEON_CLEAR_LIST, VAR_SCENARIO_MAIN};
+use rescue_sim::script::vm::{ScriptEvent, ScriptId, ScriptLibrary, ScriptProgram, ScriptVm};
 use rescue_sim::state::MoveSlot;
+use rescue_sim::story::{DungeonResult, StoryState};
 
-use crate::campaign_art::{CampaignArt, RomQuizData};
+use crate::campaign_art::{CampaignArt, RomQuizData, StarterProfile, load_starter_profile};
 use crate::dungeon::IDLE_GROUP;
-use crate::text::GameText;
+use crate::text::{GameText, TextVars};
 
 /// Campaign story chapter definition (main story 0..13 + post-game 13..).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -876,18 +882,49 @@ pub enum CampaignOutcome {
     ShowCredits,
 }
 
+/// Synthetic script IDs used as fallbacks when no ROM scripts are loaded.
+const SCRIPT_OPENING_FALLBACK: ScriptId = ScriptId::Loader(0xFFF0);
+const SCRIPT_TINY_WOODS_CLEAR: ScriptId = ScriptId::Loader(0xFFF1);
+const SCRIPT_CHAPTER_CLEAR: ScriptId = ScriptId::Loader(0xFFF2);
+const SCRIPT_PARTNER_CHAT: ScriptId = ScriptId::Loader(0xFFF3);
+const SCRIPT_MAILBOX: ScriptId = ScriptId::Loader(0xFFF4);
+const SCRIPT_ADVENTURE_EXIT: ScriptId = ScriptId::Loader(0xFFF5);
+/// Retail ARM9 loader script index for the New Game opening cutscene (`tests/tests/scripts.rs`).
+const ROM_OPENING_LOADER_ID: u16 = 0x0F;
+
+const ALL_STARTER_IDS: [u16; 16] = [
+    1, 4, 7, 25, 52, 54, 66, 104, 133, 152, 155, 158, 252, 255, 258, 300,
+];
+
+fn script_cmd(opcode: u8, arg: u8, param: i16, a: i32, b: i32) -> ScriptCommand {
+    ScriptCommand {
+        opcode,
+        arg,
+        param,
+        a,
+        b,
+        words: [0; 3],
+    }
+}
+
 /// Full campaign controller spanning Quiz, Script Cutscenes, Ground Mode, Town Facilities, and
 /// Dungeon Transitions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CampaignState {
     pub prog: Progression,
+    pub story: StoryState,
+    pub computed: ComputedVars,
     pub bag: Bag,
     pub rng: GlobalRng,
     pub chapter: u8,
     pub quiz: Option<QuizState>,
     pub rom_quiz: Option<RomQuizData>,
+    pub rom_starter_profiles: BTreeMap<u16, StarterProfile>,
     pub ground: GroundWorld,
     pub script: Option<ScriptVm>,
+    pub script_lib: ScriptLibrary,
+    pub active_map_id: Option<i16>,
+    pub pending_audio: Vec<AudioCommand>,
     pub facility: Option<FacilityMenu>,
     pub notice: Option<String>,
 }
@@ -909,13 +946,19 @@ impl CampaignState {
         }
         Self {
             prog: Progression::new(),
+            story: StoryState::new_game(),
+            computed: ComputedVars::default(),
             bag: Bag::default(),
             rng,
             chapter: 0,
             quiz: Some(QuizState::new(order)),
             rom_quiz: None,
+            rom_starter_profiles: BTreeMap::new(),
             ground: GroundWorld::default(),
             script: None,
+            script_lib: ScriptLibrary::new(),
+            active_map_id: None,
+            pending_audio: Vec::new(),
             facility: None,
             notice: None,
         }
@@ -948,18 +991,42 @@ impl CampaignState {
             }
             *slot = pick;
         }
+        let mut rom_starter_profiles = BTreeMap::new();
+        for sp in ALL_STARTER_IDS {
+            if let Ok(profile) = load_starter_profile(rom, sp) {
+                rom_starter_profiles.insert(sp, profile);
+            }
+        }
         Self {
             prog: Progression::new(),
+            story: StoryState::new_game(),
+            computed: ComputedVars::default(),
             bag: Bag::default(),
             rng,
             chapter: 0,
             quiz: Some(QuizState::new(order)),
             rom_quiz: Some(rq),
+            rom_starter_profiles,
             ground: GroundWorld::default(),
             script: None,
+            script_lib: ScriptLibrary::new(),
+            active_map_id: None,
+            pending_audio: Vec::new(),
             facility: None,
             notice: None,
         }
+    }
+
+    /// Attaches a loaded ROM [`ScriptLibrary`] for cutscene execution.
+    #[must_use]
+    pub fn with_scripts(mut self, lib: ScriptLibrary) -> Self {
+        self.script_lib = lib;
+        self
+    }
+
+    /// Drains any BGM/SFX commands emitted by [`ScriptVm`] since the last drain.
+    pub fn drain_audio(&mut self, out: &mut Vec<AudioCommand>) {
+        out.append(&mut self.pending_audio);
     }
 
     /// Starts directly in the Ground Mode hub (`TeamBase`), skipping the quiz and tutorial
@@ -968,6 +1035,8 @@ impl CampaignState {
     pub fn new_ground_hub(seed: u32) -> Self {
         let mut camp = Self::new_game(seed);
         camp.init_team(PIKACHU, CHARMANDER, PIKACHU.name, CHARMANDER.name);
+        camp.story.vars.set_scenario(VAR_SCENARIO_MAIN, 3, 0);
+        camp.bag.add(Item::new(0x46, 1));
         camp.quiz = None;
         camp.script = None;
         camp.ground = GroundWorld::default();
@@ -993,52 +1062,56 @@ impl CampaignState {
         self.prog.set_friend_area(0, true);
         self.prog.team_name = String::from("Rescue");
         self.prog.set_story_var_u8(0x10, 1);
+        let default_hero_moves = [
+            MoveSlot {
+                flags: MoveSlot::HOLDS_MOVE,
+                id: 0x09A,
+                pp: 30,
+                ..MoveSlot::default()
+            },
+            MoveSlot {
+                flags: MoveSlot::HOLDS_MOVE,
+                id: 0x054,
+                pp: 20,
+                ..MoveSlot::default()
+            },
+            MoveSlot::default(),
+            MoveSlot::default(),
+        ];
+        let default_partner_moves = [
+            MoveSlot {
+                flags: MoveSlot::HOLDS_MOVE,
+                id: 0x09A,
+                pp: 30,
+                ..MoveSlot::default()
+            },
+            MoveSlot::default(),
+            MoveSlot::default(),
+            MoveSlot::default(),
+        ];
+        let hero_prof = self.rom_starter_profiles.get(&starter_info.id);
         let starter = RosterMember {
             species: starter_info.id,
             level: 1,
             iq: 1,
-            hp: 20,
-            max_hp: 20,
-            attack: [8, 8],
-            defence: [7, 7],
-            moves: [
-                MoveSlot {
-                    flags: MoveSlot::HOLDS_MOVE,
-                    id: 0x09A,
-                    pp: 30,
-                    ..MoveSlot::default()
-                },
-                MoveSlot {
-                    flags: MoveSlot::HOLDS_MOVE,
-                    id: 0x054,
-                    pp: 20,
-                    ..MoveSlot::default()
-                },
-                MoveSlot::default(),
-                MoveSlot::default(),
-            ],
+            hp: hero_prof.map_or(20, |p| p.hp),
+            max_hp: hero_prof.map_or(20, |p| p.hp),
+            attack: hero_prof.map_or([8, 8], |p| p.attack),
+            defence: hero_prof.map_or([7, 7], |p| p.defence),
+            moves: hero_prof.map_or(default_hero_moves, |p| p.moves),
             nickname: hero_name.to_owned(),
             ..RosterMember::default()
         };
+        let partner_prof = self.rom_starter_profiles.get(&partner_info.id);
         let partner = RosterMember {
             species: partner_info.id,
             level: 1,
             iq: 1,
-            hp: 18,
-            max_hp: 18,
-            attack: [8, 8],
-            defence: [7, 7],
-            moves: [
-                MoveSlot {
-                    flags: MoveSlot::HOLDS_MOVE,
-                    id: 0x09A,
-                    pp: 30,
-                    ..MoveSlot::default()
-                },
-                MoveSlot::default(),
-                MoveSlot::default(),
-                MoveSlot::default(),
-            ],
+            hp: partner_prof.map_or(18, |p| p.hp),
+            max_hp: partner_prof.map_or(18, |p| p.hp),
+            attack: partner_prof.map_or([8, 8], |p| p.attack),
+            defence: partner_prof.map_or([7, 7], |p| p.defence),
+            moves: partner_prof.map_or(default_partner_moves, |p| p.moves),
             nickname: partner_name.to_owned(),
             ..RosterMember::default()
         };
@@ -1056,7 +1129,6 @@ impl CampaignState {
             (0, 0),
         ];
         self.prog.kecleon_wares = [(0x57, 1), (0, 0), (0, 0), (0, 0)];
-        self.bag.add(Item::new(0x46, 1));
         self.bag.add_money(500);
         let unlocked = [0, 1, 2];
         self.prog
@@ -1064,7 +1136,8 @@ impl CampaignState {
             .generate_pelipper_jobs(&mut self.rng, &unlocked);
     }
 
-    /// Completes the Personality Quiz and runs the Tiny Woods opening tutorial script.
+    /// Completes the Personality Quiz and runs the retail opening cutscene / Tiny Woods tutorial
+    /// through [`ScriptVm`].
     fn finish_quiz(
         &mut self,
         starter_info: SpeciesInfo,
@@ -1072,89 +1145,240 @@ impl CampaignState {
         hero_name: &str,
         partner_name: &str,
     ) {
+        self.story = StoryState::new_game();
         self.init_team(starter_info, partner_info, hero_name, partner_name);
-        let mut vm = ScriptVm::new(vec![
-            ScriptOp::ShowText {
-                speaker: String::from("Narrator"),
-                text: String::from("You awaken in a forest clearing..."),
-            },
-            ScriptOp::ShowText {
-                speaker: String::from("Partner"),
-                text: format!("Whoa! Are you okay? You're a {}!", starter_info.name),
-            },
-            ScriptOp::ShowText {
-                speaker: String::from("Butterfree"),
-                text: String::from("Please help! My Caterpie fell into Tiny Woods!"),
-            },
-            ScriptOp::ShowText {
-                speaker: String::from("Partner"),
-                text: String::from("Let's save Caterpie! Arrows move, X attacks, reach stairs!"),
-            },
-            ScriptOp::EnterDungeon {
-                dungeon_id: 0,
-                floor: 1,
-            },
-            ScriptOp::End,
-        ]);
-        let _ = vm.step(&mut self.prog);
-        self.script = Some(vm);
+        self.register_opening_fallback(starter_info.name);
+        let entry_id = if self
+            .script_lib
+            .get(&ScriptId::Loader(ROM_OPENING_LOADER_ID))
+            .is_some()
+        {
+            ScriptId::Loader(ROM_OPENING_LOADER_ID)
+        } else {
+            SCRIPT_OPENING_FALLBACK
+        };
+        let _ = self.start_cutscene_script(entry_id);
         self.quiz = None;
     }
 
-    /// Called when the current campaign dungeon is cleared; updates missions, chapter story, and
-    /// launches the post-dungeon clear script (or Credits on Sky Tower clear).
+    fn register_opening_fallback(&mut self, starter_species_name: &str) {
+        let mut strings = BTreeMap::new();
+        strings.insert(3, String::from("You awaken in a forest clearing..."));
+        strings.insert(
+            6,
+            format!("Whoa! Are you okay? You're a {starter_species_name}!"),
+        );
+        strings.insert(
+            9,
+            String::from("Please help! My Caterpie fell into Tiny Woods!"),
+        );
+        strings.insert(
+            12,
+            String::from("Let's save Caterpie! Arrows move, X attacks, reach stairs!"),
+        );
+        let cmds = vec![
+            script_cmd(0x08, 0, 0, 0, 0),  // Map 0 (forest clearing)
+            script_cmd(0x42, 0, 12, 0, 0), // Fade in
+            script_cmd(0x44, 0, 10, 1, 0), // BGM 1
+            script_cmd(0x37, 0, -1, 0, 0), // Narration [3]
+            script_cmd(0x2D, 4, 0, 1, 0),  // Speaker: Partner
+            script_cmd(0x2E, 0, 0, 0, 0),  // Portrait slot 0
+            script_cmd(0x32, 0, 0, 0, 0),  // Dialogue [6]
+            script_cmd(0x2D, 4, 0, 12, 0), // Speaker: Butterfree
+            script_cmd(0x2E, 0, 0, 0, 0),  // Portrait slot 0
+            script_cmd(0x32, 0, 0, 0, 0),  // Dialogue [9]
+            script_cmd(0x2D, 4, 0, 1, 0),  // Speaker: Partner
+            script_cmd(0x2E, 0, 0, 0, 0),  // Portrait slot 0
+            script_cmd(0x32, 0, 0, 0, 0),  // Dialogue [12]
+            script_cmd(0xA9, 0, VAR_SCENARIO_MAIN as i16, 2, 1), // Tiny Woods tutorial (bag locked)
+            script_cmd(0x02, 0, 0, 0, 0),  // Enter Tiny Woods (dungeon 0)
+            script_cmd(0xEF, 0, 0, 0, 0),  // End
+        ];
+        self.script_lib.insert(
+            SCRIPT_OPENING_FALLBACK,
+            ScriptProgram::with_strings(cmds, strings),
+        );
+    }
+
+    fn start_cutscene_script(&mut self, script_id: ScriptId) -> CampaignOutcome {
+        let mut vm = ScriptVm::new();
+        let hero_idx = vm.ensure_lives(0);
+        vm.lives[hero_idx].pos = (104 << 8, 96 << 8);
+        vm.lives[hero_idx].facing = 0;
+        let partner_idx = vm.ensure_lives(1);
+        vm.lives[partner_idx].pos = (144 << 8, 96 << 8);
+        vm.lives[partner_idx].facing = 0;
+        vm.start_main(script_id, 0, 0);
+        let events = vm.step_frame(
+            &self.script_lib,
+            &mut self.story.vars,
+            &mut self.computed,
+            &mut self.rng,
+            false,
+            0,
+        );
+        if let Some(outcome) = self.process_vm_events(&events) {
+            return outcome;
+        }
+        if !vm.is_idle() {
+            self.script = Some(vm);
+        } else {
+            self.active_map_id = None;
+        }
+        CampaignOutcome::Stay
+    }
+
+    fn process_vm_events(&mut self, events: &[ScriptEvent]) -> Option<CampaignOutcome> {
+        for ev in events {
+            match ev {
+                ScriptEvent::MapChanged { map_id, .. } => {
+                    self.active_map_id = Some(*map_id);
+                    if let Some(gm) = ground_map_from_id(*map_id) {
+                        self.ground.map = gm;
+                    }
+                }
+                ScriptEvent::Bgm { id, stop, .. } => {
+                    if *stop {
+                        self.pending_audio.push(AudioCommand::StopBgm);
+                    } else if *id >= 0 {
+                        self.pending_audio
+                            .push(AudioCommand::PlayBgm(BgmId(*id as u16)));
+                    }
+                }
+                ScriptEvent::DialogueClosed => {
+                    self.pending_audio.push(AudioCommand::PlaySfx(SfxId(302)));
+                }
+                ScriptEvent::RequestDungeonEntry { dungeon, .. } => {
+                    let d_id = (*dungeon).max(0) as u8;
+                    self.story.begin_dungeon_entry(d_id);
+                    self.script = None;
+                    self.active_map_id = None;
+                    return Some(CampaignOutcome::EnterDungeon {
+                        dungeon_id: d_id,
+                        floor: 1,
+                    });
+                }
+                ScriptEvent::ModeTransition { mode: 12, .. } => {
+                    self.script = None;
+                    self.active_map_id = None;
+                    return Some(CampaignOutcome::ShowCredits);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Called when the current campaign dungeon is cleared; updates missions, story state, and
+    /// launches the post-dungeon clear cutscene (or Credits on Sky Tower clear) via [`ScriptVm`].
     pub fn on_dungeon_cleared(&mut self, dungeon_id: u8, max_floor_reached: u8) {
         let done = self
             .prog
             .missions
             .mark_dungeon_complete(dungeon_id, max_floor_reached);
         let rewards = self.prog.claim_mission_rewards(&mut self.bag);
+        let _ = self.story.apply_dungeon_result(
+            dungeon_id,
+            DungeonResult::Clear,
+            &mut self.bag,
+            &mut self.rng,
+        );
+        let mut dummy_l = [0i16; 4];
+        let mut dummy_c = ComputedVars::default();
+        self.story.vars.set_elem(
+            VAR_DUNGEON_CLEAR_LIST,
+            usize::from(dungeon_id),
+            1,
+            &mut dummy_l,
+            &mut dummy_c,
+        );
 
         let cur = self.current_chapter();
         let cleared_story = dungeon_id == cur.dungeon_id;
-        let mut ops = Vec::new();
-        if done > 0 {
+        let mission_line = (done > 0).then(|| {
             let pts: i32 = rewards.iter().map(|r| r.rank_points).sum();
-            ops.push(ScriptOp::ShowText {
-                speaker: String::from("Pelipper"),
-                text: format!("Cleared {done} mission(s) (+{pts} pts)!"),
-            });
-        }
+            format!("Cleared {done} mission(s) (+{pts} pts)!")
+        });
+
         if cleared_story {
             let next_chapter =
                 (usize::from(self.chapter) + 1).min(CAMPAIGN_CHAPTERS.len() - 1) as u8;
             self.chapter = next_chapter;
-            ops.push(ScriptOp::AdvanceStory {
-                chapter: next_chapter,
-            });
             if cur.chapter == 0 {
-                ops.push(ScriptOp::ShowText {
-                    speaker: String::from("Butterfree"),
-                    text: String::from("Thank you for rescuing Caterpie!"),
-                });
-                ops.push(ScriptOp::ShowText {
-                    speaker: String::from("Partner"),
-                    text: format!(
-                        "Let's form Rescue Team {} at our base!",
-                        self.prog.team_name
-                    ),
-                });
+                if !self.bag.slots.iter().any(|s| s.exists()) {
+                    self.bag.add(Item::new(0x46, 1));
+                }
+                let mut cmds = Vec::new();
+                let mut strings = BTreeMap::new();
+                cmds.push(script_cmd(0x08, 0, 0, 0, 0));
+                cmds.push(script_cmd(0x42, 0, 12, 0, 0));
+                cmds.push(script_cmd(0x44, 0, 10, 1, 0));
+                cmds.push(script_cmd(0xA9, 0, VAR_SCENARIO_MAIN as i16, 2, 2));
+                if let Some(line) = mission_line {
+                    cmds.push(script_cmd(0x2D, 4, 0, 304, 0));
+                    cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+                    strings.insert(cmds.len(), line);
+                    cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+                }
+                cmds.push(script_cmd(0x2D, 4, 0, 12, 0));
+                cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+                strings.insert(cmds.len(), String::from("Thank you for rescuing Caterpie!"));
+                cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+                cmds.push(script_cmd(0x2D, 4, 0, 10, 0));
+                cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+                strings.insert(cmds.len(), String::from("Thank you so much, $m0 and $m1!"));
+                cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+                cmds.push(script_cmd(0x2D, 4, 0, 1, 0));
+                cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+                strings.insert(
+                    cmds.len(),
+                    String::from("Let's form Rescue Team $t at our base!"),
+                );
+                cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+                cmds.push(script_cmd(0xA9, 0, VAR_SCENARIO_MAIN as i16, 3, 0));
+                cmds.push(script_cmd(0x08, 0, 0, 13, 0));
+                cmds.push(script_cmd(0xEF, 0, 0, 0, 0));
+                self.script_lib.insert(
+                    SCRIPT_TINY_WOODS_CLEAR,
+                    ScriptProgram::with_strings(cmds, strings),
+                );
+                let _ = self.start_cutscene_script(SCRIPT_TINY_WOODS_CLEAR);
             } else {
-                ops.push(ScriptOp::ShowText {
-                    speaker: String::from("Narrator"),
-                    text: format!("Cleared {}!", cur.title),
-                });
+                let mut cmds = Vec::new();
+                let mut strings = BTreeMap::new();
+                if let Some(line) = mission_line {
+                    cmds.push(script_cmd(0x2D, 4, 0, 304, 0));
+                    cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+                    strings.insert(cmds.len(), line);
+                    cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+                }
+                strings.insert(cmds.len(), format!("Cleared {}!", cur.title));
+                cmds.push(script_cmd(0x37, 0, -1, 0, 0));
+                if cur.triggers_credits {
+                    cmds.push(script_cmd(0x01, 0, 0, 12, 0));
+                }
+                cmds.push(script_cmd(0xEF, 0, 0, 0, 0));
+                self.script_lib.insert(
+                    SCRIPT_CHAPTER_CLEAR,
+                    ScriptProgram::with_strings(cmds, strings),
+                );
+                let _ = self.start_cutscene_script(SCRIPT_CHAPTER_CLEAR);
             }
-            if cur.triggers_credits {
-                ops.push(ScriptOp::ShowCredits);
-            }
+        } else if let Some(line) = mission_line {
+            let mut cmds = Vec::new();
+            let mut strings = BTreeMap::new();
+            cmds.push(script_cmd(0x2D, 4, 0, 304, 0));
+            cmds.push(script_cmd(0x2E, 0, 0, 0, 0));
+            strings.insert(cmds.len(), line);
+            cmds.push(script_cmd(0x32, 0, 0, 0, 0));
+            cmds.push(script_cmd(0xEF, 0, 0, 0, 0));
+            self.script_lib.insert(
+                SCRIPT_CHAPTER_CLEAR,
+                ScriptProgram::with_strings(cmds, strings),
+            );
+            let _ = self.start_cutscene_script(SCRIPT_CHAPTER_CLEAR);
         }
-        ops.push(ScriptOp::End);
-        let mut vm = ScriptVm::new(ops);
-        let _ = vm.step(&mut self.prog);
-        if !vm.is_finished() {
-            self.script = Some(vm);
-        }
+
         self.ground.map = GroundMap::TeamBase;
         self.ground.player_x = 128;
         self.ground.player_y = 96;
@@ -1373,57 +1597,29 @@ impl CampaignState {
         }
 
         if let Some(mut vm) = self.script.take() {
-            match vm.waiting().cloned() {
-                Some(ScriptWait::Text { .. }) => {
-                    if pressed.is_held(DsButton::A) {
-                        vm.advance_text();
-                    }
-                }
-                Some(ScriptWait::YesNo { .. }) => {
-                    if pressed.is_held(DsButton::A) {
-                        vm.answer_yes_no(true);
-                    } else if pressed.is_held(DsButton::B) {
-                        vm.answer_yes_no(false);
-                    }
-                }
-                Some(ScriptWait::Dungeon { dungeon_id, floor }) => {
-                    vm.advance_text();
-                    let _ = vm.step(&mut self.prog);
-                    if !vm.is_finished() {
-                        self.script = Some(vm);
-                    }
-                    return CampaignOutcome::EnterDungeon { dungeon_id, floor };
-                }
-                Some(ScriptWait::Credits) => {
-                    vm.advance_text();
-                    let _ = vm.step(&mut self.prog);
-                    if !vm.is_finished() {
-                        self.script = Some(vm);
-                    }
-                    return CampaignOutcome::ShowCredits;
-                }
-                None => {}
+            let confirm = pressed.is_held(DsButton::A);
+            let choice_delta = if pressed.is_held(DsButton::Down) {
+                1
+            } else if pressed.is_held(DsButton::Up) {
+                -1
+            } else {
+                0
+            };
+            let events = vm.step_frame(
+                &self.script_lib,
+                &mut self.story.vars,
+                &mut self.computed,
+                &mut self.rng,
+                confirm,
+                choice_delta,
+            );
+            if let Some(outcome) = self.process_vm_events(&events) {
+                return outcome;
             }
-            match vm.step(&mut self.prog).cloned() {
-                Some(ScriptWait::Dungeon { dungeon_id, floor }) => {
-                    vm.advance_text();
-                    let _ = vm.step(&mut self.prog);
-                    if !vm.is_finished() {
-                        self.script = Some(vm);
-                    }
-                    return CampaignOutcome::EnterDungeon { dungeon_id, floor };
-                }
-                Some(ScriptWait::Credits) => {
-                    vm.advance_text();
-                    let _ = vm.step(&mut self.prog);
-                    if !vm.is_finished() {
-                        self.script = Some(vm);
-                    }
-                    return CampaignOutcome::ShowCredits;
-                }
-                Some(_) => self.script = Some(vm),
-                None if !vm.is_finished() => self.script = Some(vm),
-                None => {}
+            if !vm.is_idle() {
+                self.script = Some(vm);
+            } else {
+                self.active_map_id = None;
             }
             return CampaignOutcome::Stay;
         }
@@ -1441,48 +1637,55 @@ impl CampaignState {
             match act {
                 NpcAction::PartnerChat => {
                     let ch = self.current_chapter();
-                    let mut vm = ScriptVm::new(vec![
-                        ScriptOp::ShowText {
-                            speaker: String::from("Partner"),
-                            text: format!("Our next goal is {}!", ch.title),
-                        },
-                        ScriptOp::End,
-                    ]);
-                    let _ = vm.step(&mut self.prog);
-                    self.script = Some(vm);
+                    let mut strings = BTreeMap::new();
+                    strings.insert(2, format!("Our next goal is {}!", ch.title));
+                    let cmds = vec![
+                        script_cmd(0x2D, 4, 0, 1, 0),
+                        script_cmd(0x2E, 0, 0, 0, 0),
+                        script_cmd(0x32, 0, 0, 0, 0),
+                        script_cmd(0xEF, 0, 0, 0, 0),
+                    ];
+                    self.script_lib.insert(
+                        SCRIPT_PARTNER_CHAT,
+                        ScriptProgram::with_strings(cmds, strings),
+                    );
+                    let _ = self.start_cutscene_script(SCRIPT_PARTNER_CHAT);
                 }
                 NpcAction::Mailbox => {
                     let rank = JobBoard::rescue_rank(self.prog.rescue_points);
-                    let mut vm = ScriptVm::new(vec![
-                        ScriptOp::ShowText {
-                            speaker: String::from("Mailbox"),
-                            text: format!(
-                                "Team {} | Rank: {} ({} pts)",
-                                self.prog.team_name, rank.1, self.prog.rescue_points
-                            ),
-                        },
-                        ScriptOp::End,
-                    ]);
-                    let _ = vm.step(&mut self.prog);
-                    self.script = Some(vm);
+                    let mut strings = BTreeMap::new();
+                    strings.insert(
+                        0,
+                        format!(
+                            "Team {} | Rank: {} ({} pts)",
+                            self.prog.team_name, rank.1, self.prog.rescue_points
+                        ),
+                    );
+                    let cmds = vec![script_cmd(0x37, 0, -1, 0, 0), script_cmd(0xEF, 0, 0, 0, 0)];
+                    self.script_lib
+                        .insert(SCRIPT_MAILBOX, ScriptProgram::with_strings(cmds, strings));
+                    let _ = self.start_cutscene_script(SCRIPT_MAILBOX);
                 }
                 NpcAction::AdventureExit => {
                     let ch = self.current_chapter();
-                    let mut vm = ScriptVm::new(vec![
-                        ScriptOp::AskYesNo {
-                            prompt: format!("Head to {} (Dungeon {})?", ch.title, ch.dungeon_id),
-                            yes_target: 2,
-                            no_target: 1,
-                        },
-                        ScriptOp::End,
-                        ScriptOp::EnterDungeon {
-                            dungeon_id: ch.dungeon_id,
-                            floor: 1,
-                        },
-                        ScriptOp::End,
-                    ]);
-                    let _ = vm.step(&mut self.prog);
-                    self.script = Some(vm);
+                    let mut strings = BTreeMap::new();
+                    strings.insert(
+                        0,
+                        format!("Head to {} (Dungeon {})?", ch.title, ch.dungeon_id),
+                    );
+                    let cmds = vec![
+                        script_cmd(0x3A, 1, 0, 0, 0),
+                        script_cmd(0xCC, 0, 1, 1, 0),
+                        script_cmd(0xEF, 0, 0, 0, 0),
+                        script_cmd(0xF4, 0, 1, 0, 0),
+                        script_cmd(0x02, 0, 0, i32::from(ch.dungeon_id), 0),
+                        script_cmd(0xEF, 0, 0, 0, 0),
+                    ];
+                    self.script_lib.insert(
+                        SCRIPT_ADVENTURE_EXIT,
+                        ScriptProgram::with_strings(cmds, strings),
+                    );
+                    let _ = self.start_cutscene_script(SCRIPT_ADVENTURE_EXIT);
                 }
                 NpcAction::Facility(kind) => {
                     self.facility = Some(FacilityMenu {
@@ -1728,13 +1931,58 @@ impl CampaignState {
                 ids.push(sp);
             }
         }
-        if let Some(vm) = &self.script
-            && let Some(ScriptWait::Text { speaker, .. }) = vm.waiting()
-            && let Some(sp) = self.speaker_species(speaker)
-        {
-            ids.push(sp);
+        if let Some(vm) = &self.script {
+            for life in &vm.lives {
+                if let Some(sp) = self.actor_species(life.owner_id) {
+                    ids.push(sp);
+                }
+            }
+            if vm.dialogue.open
+                && let (_, Some(sp)) = self.resolve_speaker(&vm.dialogue.speaker_name)
+            {
+                ids.push(sp);
+            }
         }
         ids
+    }
+
+    fn actor_species(&self, owner_id: i16) -> Option<u16> {
+        match owner_id {
+            0 => self.prog.roster.first().map(|m| m.species),
+            1 => self.prog.roster.get(1).map(|m| m.species),
+            id if id > 1 => Some(id as u16),
+            _ => None,
+        }
+    }
+
+    fn resolve_speaker(&self, raw: &str) -> (Option<String>, Option<u16>) {
+        if raw.is_empty() {
+            return (None, None);
+        }
+        let hero_name = self
+            .prog
+            .roster
+            .first()
+            .map_or_else(|| String::from("Hero"), |m| m.nickname.clone());
+        let partner_name = self
+            .prog
+            .roster
+            .get(1)
+            .map_or_else(|| String::from("Partner"), |m| m.nickname.clone());
+        let hero_sp = self.prog.roster.first().map(|m| m.species);
+        let partner_sp = self.prog.roster.get(1).map(|m| m.species);
+        match raw {
+            "Actor #0" | "Speaker #0" | "Hero" => (Some(hero_name), hero_sp),
+            "Actor #1" | "Speaker #1" | "Partner" => (Some(partner_name), partner_sp),
+            "Actor #10" | "Speaker #10" | "Caterpie" => (Some(String::from("Caterpie")), Some(10)),
+            "Actor #12" | "Speaker #12" | "Butterfree" => {
+                (Some(String::from("Butterfree")), Some(12))
+            }
+            "Actor #304" | "Speaker #304" | "Pelipper" => {
+                (Some(String::from("Pelipper")), Some(304))
+            }
+            other => (Some(other.to_owned()), self.speaker_species(other)),
+        }
     }
 
     fn speaker_species(&self, speaker: &str) -> Option<u16> {
@@ -1840,10 +2088,15 @@ impl CampaignState {
             .iter()
             .filter(|s| s.exists())
             .count();
+        let bag_label = if self.story.bag_enabled() {
+            format!("Bag: {bag_used}/{BAG_SLOTS}")
+        } else {
+            String::from("Bag: Locked")
+        };
         let l0 = format!("Team: {} | Rank: {}", self.prog.team_name, rank.1);
         let l1 = format!(
-            "Money: {}P | Bank: {}P | Bag: {}/{}",
-            self.bag.money, self.prog.savings, bag_used, BAG_SLOTS
+            "Money: {}P | Bank: {}P | {bag_label}",
+            self.bag.money, self.prog.savings
         );
         let l2 = format!(
             "Roster: {} | Friend Areas: {}",
@@ -2002,8 +2255,13 @@ impl CampaignState {
             return frame;
         }
 
+        let active_gmap = art.and_then(|a| {
+            self.active_map_id
+                .and_then(|id| a.map_by_id(id))
+                .or_else(|| a.map(self.ground.map))
+        });
         let mut frame = if let Some(a) = art
-            && let Some(gmap) = a.map(self.ground.map)
+            && let Some(gmap) = active_gmap
         {
             let max_x = (gmap.width_px - SCREEN_WIDTH as i32).max(0);
             let max_y = (gmap.height_px - SCREEN_HEIGHT as i32).max(0);
@@ -2016,26 +2274,45 @@ impl CampaignState {
             }
             let partner_id = self.prog.roster.get(1).map_or(0, |m| m.species);
             let mut actors: Vec<(i32, SpriteImage, (i32, i32))> = Vec::new();
-            if let Some(hero) = self.prog.roster.first()
-                && let Some(sa) = a.sprite(hero.species)
-                && let Some(mut anim) =
-                    sa.anim(IDLE_GROUP, usize::from(self.ground.facing) % 8, true)
+            if let Some(vm) = &self.script
+                && !vm.lives.is_empty()
             {
-                anim.advance(anim_tick);
-                if let Some(img) = sa.image(&anim) {
-                    let sx = self.ground.player_x - cam_x;
-                    let sy = self.ground.player_y - cam_y;
-                    actors.push((self.ground.player_y, img, (sx, sy)));
+                for life in &vm.lives {
+                    if let Some(sp) = self.actor_species(life.owner_id)
+                        && let Some(sa) = a.sprite(sp)
+                        && let Some(mut anim) =
+                            sa.anim(IDLE_GROUP, usize::from(life.facing) % 8, true)
+                    {
+                        anim.advance(anim_tick);
+                        if let Some(img) = sa.image(&anim) {
+                            let ax = life.pos.0 >> 8;
+                            let ay = life.pos.1 >> 8;
+                            actors.push((ay, img, (ax - cam_x, ay - cam_y)));
+                        }
+                    }
                 }
-            }
-            for npc in self.ground.npcs() {
-                if let Some(sp) = npc_species(npc.action, partner_id)
-                    && let Some(sa) = a.sprite(sp)
-                    && let Some(mut anim) = sa.anim(IDLE_GROUP, 0, true)
+            } else {
+                if let Some(hero) = self.prog.roster.first()
+                    && let Some(sa) = a.sprite(hero.species)
+                    && let Some(mut anim) =
+                        sa.anim(IDLE_GROUP, usize::from(self.ground.facing) % 8, true)
                 {
                     anim.advance(anim_tick);
                     if let Some(img) = sa.image(&anim) {
-                        actors.push((npc.y, img, (npc.x - cam_x, npc.y - cam_y)));
+                        let sx = self.ground.player_x - cam_x;
+                        let sy = self.ground.player_y - cam_y;
+                        actors.push((self.ground.player_y, img, (sx, sy)));
+                    }
+                }
+                for npc in self.ground.npcs() {
+                    if let Some(sp) = npc_species(npc.action, partner_id)
+                        && let Some(sa) = a.sprite(sp)
+                        && let Some(mut anim) = sa.anim(IDLE_GROUP, 0, true)
+                    {
+                        anim.advance(anim_tick);
+                        if let Some(img) = sa.image(&anim) {
+                            actors.push((npc.y, img, (npc.x - cam_x, npc.y - cam_y)));
+                        }
                     }
                 }
             }
@@ -2080,29 +2357,69 @@ impl CampaignState {
         };
 
         if let Some(vm) = &self.script {
-            match vm.waiting() {
-                Some(ScriptWait::Text {
-                    speaker,
-                    text: body,
-                }) => {
-                    let por = art.and_then(|a| {
-                        self.speaker_species(speaker)
-                            .and_then(|sp| a.portrait(sp, 0))
-                    });
-                    text.render_dialogue(&mut frame, Some(speaker), body, por, 0);
-                }
-                Some(ScriptWait::YesNo { prompt, .. }) => {
+            if vm.fade.alpha > 0 {
+                apply_screen_fade(&mut frame, vm.fade.alpha, vm.fade.color);
+            }
+            if vm.dialogue.open {
+                let hero_name = self
+                    .prog
+                    .roster
+                    .first()
+                    .map_or("Hero", |m| m.nickname.as_str());
+                let partner_name = self
+                    .prog
+                    .roster
+                    .get(1)
+                    .map_or("Partner", |m| m.nickname.as_str());
+                let vars =
+                    TextVars::with_party(hero_name, partner_name, Some(&self.prog.team_name));
+                let body = vars.expand(&vm.dialogue.text);
+                let (speaker_opt, sp_opt) = self.resolve_speaker(&vm.dialogue.speaker_name);
+                let (slot_pos, expr) = vm.dialogue.portrait_slot.unwrap_or((0, 0));
+                let por = art.and_then(|a| sp_opt.and_then(|sp| a.portrait(sp, expr)));
+                text.render_dialogue(
+                    &mut frame,
+                    speaker_opt.as_deref(),
+                    &body,
+                    por,
+                    usize::from(slot_pos),
+                );
+                if !vm.dialogue.choices.is_empty() {
+                    let labels: Vec<&str> =
+                        vm.dialogue.choices.iter().map(|c| c.0.as_str()).collect();
+                    let box_h = (labels.len() as i32 * 13 + 16).max(36);
                     text.render_box(
                         &mut frame,
-                        (16, 116, 224, 66),
-                        &[prompt, "A: Yes / B: No"],
-                        None,
+                        (160, 128 - box_h, 88, box_h),
+                        &labels,
+                        Some(vm.dialogue.choice_cursor),
                     );
                 }
-                _ => {}
             }
         }
         frame
+    }
+}
+
+fn ground_map_from_id(map_id: i16) -> Option<GroundMap> {
+    match map_id {
+        1 => Some(GroundMap::TownSquare),
+        2 => Some(GroundMap::PelipperPostOffice),
+        9 => Some(GroundMap::BaseOutside),
+        13 => Some(GroundMap::TeamBase),
+        14 => Some(GroundMap::MakuhitaDojo),
+        15 => Some(GroundMap::LuminousCave),
+        _ => None,
+    }
+}
+
+fn apply_screen_fade(frame: &mut Frame, alpha: u8, color: [u8; 3]) {
+    let inv = u16::from(255 - alpha);
+    let a = u16::from(alpha);
+    for px in frame.pixels.chunks_exact_mut(4) {
+        px[0] = ((u16::from(px[0]) * inv + u16::from(color[0]) * a) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * inv + u16::from(color[1]) * a) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * inv + u16::from(color[2]) * a) / 255) as u8;
     }
 }
 
@@ -2458,5 +2775,66 @@ mod tests {
         let text = GameText::fallback();
         let top = camp.render_top(&text, None, 0);
         assert_eq!(top, Frame::filled([16, 24, 56, 255]));
+    }
+
+    #[test]
+    fn opening_cutscene_sets_scenario_and_disables_bag_for_tiny_woods() {
+        let mut camp = CampaignState::new_game(0x1122_3344);
+        for _ in 0..13 {
+            assert_eq!(
+                camp.tick(ButtonState::default(), btn(DsButton::A)),
+                CampaignOutcome::Stay
+            );
+        }
+        assert!(camp.quiz.is_none());
+        assert!(!camp.story.bag_enabled());
+        let mut audio = Vec::new();
+        camp.drain_audio(&mut audio);
+        assert!(
+            audio
+                .iter()
+                .any(|c| matches!(c, AudioCommand::PlayBgm(BgmId(1))))
+        );
+
+        for _ in 0..3 {
+            assert_eq!(
+                camp.tick(ButtonState::default(), btn(DsButton::A)),
+                CampaignOutcome::Stay
+            );
+        }
+        assert_eq!(
+            camp.tick(ButtonState::default(), btn(DsButton::A)),
+            CampaignOutcome::EnterDungeon {
+                dungeon_id: 0,
+                floor: 1,
+            }
+        );
+        assert_eq!(camp.story.vars.get_pair(VAR_SCENARIO_MAIN), (2, 1));
+        assert!(!camp.story.bag_enabled());
+    }
+
+    #[test]
+    fn tiny_woods_clear_runs_caterpie_cutscene_and_enables_bag() {
+        let mut camp = CampaignState::new_game(0x5566_7788);
+        camp.finish_quiz(PIKACHU, CHARMANDER, "Pikachu", "Charmander");
+        while camp.script.is_some() {
+            camp.tick(ButtonState::default(), btn(DsButton::A));
+        }
+        assert!(!camp.story.bag_enabled());
+
+        camp.on_dungeon_cleared(0, 3);
+        assert_eq!(camp.chapter, 1);
+        while camp.script.is_some() {
+            camp.tick(ButtonState::default(), btn(DsButton::A));
+        }
+        assert_eq!(camp.story.vars.get_pair(VAR_SCENARIO_MAIN), (3, 0));
+        assert!(camp.story.bag_enabled());
+        let locals = [0i16; 4];
+        assert_eq!(
+            camp.story
+                .vars
+                .get_elem(VAR_DUNGEON_CLEAR_LIST, 0, &locals, &camp.computed),
+            1
+        );
     }
 }
