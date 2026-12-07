@@ -164,12 +164,10 @@ pub enum Scene {
     Quiz,
     /// Main story ending credits (`#695`).
     Credits,
-    /// Story / event cutscene driven by [`crate::ground::GroundScene`] (#529).
+    /// Story / event cutscene driven by [`crate::campaign::CampaignState`] (#529, #723).
     Cutscene,
     /// Free-movement ground mode (town / Team Base) (#530, `#695`).
     Ground,
-    /// Pelipper Post Office job board / accepted jobs UI (#532).
-    JobBoard,
     /// Dev-only test shortcuts menu (omitted in release builds without `dev-menu`).
     DevMenu {
         cursor: usize,

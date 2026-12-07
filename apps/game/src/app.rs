@@ -22,6 +22,7 @@ use rescue_sim::items::SwapSource;
 use rescue_sim::rng::GlobalRng;
 use rescue_sim::script::vm::ScriptLibrary;
 use rescue_sim::state::{EntityInfo, FloorRecord, GameState, Monster, MoveSlot};
+use rescue_sim::story::DungeonResult;
 use rescue_sim::throw::{ThrowResult, ThrowSource};
 
 use crate::boot::RomCheck;
@@ -29,19 +30,18 @@ use crate::campaign::{CampaignOutcome, CampaignState};
 use crate::campaign_art::CampaignArt;
 use crate::combat::{self, Act, ActKind, LOG_LINES, Tables};
 use crate::dungeon::{self, Dungeon, Figure, FloorData, IDLE_GROUP, MonsterArt, WALK_GROUP};
-use crate::ground::{GroundFlow, GroundScene};
+use crate::game_data::GameData;
 use crate::input::{self, MenuInput};
 use crate::item_menu::{Action, ItemMenu};
 use crate::items::{self, ItemArt};
-use crate::job_board::JobBoardUi;
 use crate::menus::{GiveMenu, ShopConfirm, StairsConfirm, TeamMenu, TeamStep};
 use crate::options::{OptionsMenu, OptionsOutcome};
 use crate::save;
 use crate::scene::{DevOption, MenuItem, Scene};
+use crate::scripts::GroundPlacementLibrary;
 use crate::text::GameText;
 use crate::title::{self, MenuClock, MenuView, PanelView, TitleArt};
 use crate::walk::Walk;
-use rescue_sim::story::DungeonResult;
 
 /// The leader's attack pose: group 2, the close-range strike (docs/formats/sprites.md).
 // shortcut: Regular Attack's own group is `GetMoveAnimId`'s answer for move `0x163`, which is not
@@ -83,12 +83,16 @@ pub struct RunConfig {
 /// A menu open over the dungeon. One enum, so two can never be open at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Overlay {
+    /// The 6-item main dungeon menu (`Moves`, `Items`, `Team`, `Others`, `Ground`, `Quicksave`).
+    Main(usize),
     /// The move menu, with its cursor.
     Moves(usize),
     /// The Items or ground menu (#555).
     Items(ItemMenu),
     /// The Team / Tactics / IQ menu (#696).
     Team(TeamMenu),
+    /// The Others sub-menu (`Message Log`, `Mission Objectives`, `Options`, `Give Up`).
+    Others(usize),
     /// Choosing which team member receives a bag item (#696).
     Give(GiveMenu),
     /// Kecleon shop Buy/Sell confirmation prompt (#696).
@@ -162,16 +166,16 @@ pub struct App {
     rng: GlobalRng,
     /// Loaded ROM dialogue font, palette, and `message_<lang>.str` strings (or fallback).
     text: GameText,
+    /// Loaded ROM `monspara`, `wazapara`, and `itempara` tables (or empty fallback).
+    game_data: GameData,
     /// Loaded ROM ARM9 loader and ground-bank overlay scripts (#722).
     scripts: ScriptLibrary,
+    /// Loaded ROM sector placement lists for ground mode (#724).
+    placements: GroundPlacementLibrary,
     /// Full campaign state (Quiz, Ground Mode, Story, Town Facilities), active when started.
     campaign: Option<CampaignState>,
     campaign_art: Option<CampaignArt>,
     campaign_dungeon_id: u8,
-    /// Ground/cutscene scene state when in [`Scene::Cutscene`] or [`Scene::Ground`].
-    ground: Option<GroundScene>,
-    /// Pelipper job board UI state when in [`Scene::JobBoard`].
-    job_board: Option<JobBoardUi>,
     /// Active user configuration, edited by the in-game options menu.
     user_config: UserConfig,
     /// In-game options menu state when in [`Scene::Options`].
@@ -230,12 +234,12 @@ impl App {
             backdrop: 0,
             rng: GlobalRng::from_state(config.seed),
             text: GameText::fallback(),
+            game_data: GameData::empty(),
             scripts: ScriptLibrary::new(),
+            placements: GroundPlacementLibrary::default(),
             campaign: None,
             campaign_art: None,
             campaign_dungeon_id: 0,
-            ground: None,
-            job_board: None,
             user_config: UserConfig::default(),
             options_menu: None,
             options_return: None,
@@ -253,6 +257,16 @@ impl App {
         {
             app.text = loaded_text;
         }
+        if let Some(rom) = app.rom.as_deref()
+            && let Ok(gd) = GameData::from_rom(rom, app.text.lang())
+        {
+            app.game_data = gd;
+        }
+        if let Some(rom) = app.rom.as_deref()
+            && let Ok(loaded_data) = GameData::from_rom(rom, app.text.lang())
+        {
+            app.game_data = loaded_data;
+        }
         if let Some(rom) = app.rom.as_deref() {
             match crate::scripts::load_rom_scripts(rom, app.text.lang()) {
                 Ok(loaded) => {
@@ -264,9 +278,15 @@ impl App {
                         loaded.inline_string_count,
                     );
                     app.scripts = loaded.library;
+                    app.placements = loaded.placements;
                 }
                 Err(e) => tracing::warn!("no ROM scripts loaded: {e}"),
             }
+        }
+        if let Some(rom) = app.rom.as_deref()
+            && let Ok(loaded_data) = GameData::from_rom(rom, app.text.lang())
+        {
+            app.game_data = loaded_data;
         }
         if let Some(rom) = app.rom.as_deref() {
             app.campaign_art = Some(CampaignArt::from_rom(
@@ -309,7 +329,13 @@ impl App {
     fn sync_scene_audio(&mut self, pressed: &ButtonState) {
         let desired_bgm = match self.scene {
             Scene::Title | Scene::Menu { .. } | Scene::Options => Some(BgmId(40)),
-            Scene::Dungeon => Some(BgmId(13)),
+            Scene::Dungeon => {
+                if self.is_boss_floor() {
+                    Some(BgmId(20))
+                } else {
+                    Some(BgmId(13))
+                }
+            }
             Scene::Ground | Scene::Cutscene => {
                 if self.campaign.as_ref().is_some_and(|c| c.script.is_some()) {
                     self.playing_bgm
@@ -317,7 +343,6 @@ impl App {
                     Some(BgmId(1))
                 }
             }
-            Scene::JobBoard => Some(BgmId(7)),
             Scene::Refused => None,
             _ => self.playing_bgm,
         };
@@ -423,7 +448,9 @@ impl App {
             Some(rom) => CampaignState::new_game_with_rom(self.config.seed, rom, &self.text),
             None => CampaignState::new_game(self.config.seed),
         }
-        .with_scripts(self.scripts.clone());
+        .with_scripts(self.scripts.clone())
+        .with_placements(self.placements.clone())
+        .with_game_data(self.game_data.clone());
         self.drain_campaign_audio(&mut camp);
         self.campaign = Some(camp);
         self.sync_campaign_art();
@@ -456,7 +483,7 @@ impl App {
                 }
                 Some(frame)
             }
-            Scene::Quiz | Scene::Ground => Some(match screen {
+            Scene::Quiz | Scene::Ground | Scene::Cutscene => Some(match screen {
                 Screen::Top => camp.render_top(&self.text, art, self.ticks),
                 Screen::Bottom => camp.render_bottom(&self.text, art, self.ticks),
             }),
@@ -482,6 +509,26 @@ impl App {
         };
         let art = self.item_art();
         match overlay {
+            Overlay::Main(cursor) => (
+                vec![
+                    String::from("Moves"),
+                    String::from("Items"),
+                    String::from("Team"),
+                    String::from("Others"),
+                    String::from("Ground"),
+                    String::from("Quicksave"),
+                ],
+                Some(*cursor),
+            ),
+            Overlay::Others(cursor) => (
+                vec![
+                    String::from("Message Log"),
+                    String::from("Mission Objectives"),
+                    String::from("Options"),
+                    String::from("Give Up"),
+                ],
+                Some(*cursor),
+            ),
             Overlay::Moves(cursor) => {
                 let mut rows: Vec<String> = (0..input::MENU_SLOTS)
                     .map(|slot| {
@@ -498,7 +545,7 @@ impl App {
                                 } else {
                                     ""
                                 };
-                                format!("{link}Move #{:03} PP {}", m.id, m.pp)
+                                format!("{link}{} PP {}", self.game_data.move_name(m.id), m.pp)
                             }
                             _ => String::from("---"),
                         }
@@ -592,8 +639,10 @@ impl App {
                 Flow::Continue
             };
         }
-        if matches!(self.scene, Scene::Quiz | Scene::Ground | Scene::Credits)
-            && (self.campaign.is_some() || self.scene != Scene::Ground)
+        if matches!(
+            self.scene,
+            Scene::Quiz | Scene::Ground | Scene::Cutscene | Scene::Credits
+        ) && self.campaign.is_some()
         {
             self.ticks = self.ticks.wrapping_add(1);
             if self.scene == Scene::Credits {
@@ -688,19 +737,32 @@ impl App {
                 match next {
                     Scene::Dungeon => {
                         self.campaign = None;
-                        self.ground = None;
                         self.scene = Scene::Dungeon;
                     }
                     Scene::Ground => {
                         self.leave_dungeon();
-                        self.ground = None;
-                        self.campaign = Some(CampaignState::new_ground_hub(self.config.seed));
+                        self.campaign = Some(
+                            CampaignState::new_ground_hub(self.config.seed)
+                                .with_scripts(self.scripts.clone())
+                                .with_placements(self.placements.clone())
+                                .with_game_data(self.game_data.clone()),
+                        );
+                        self.sync_campaign_art();
                         self.scene = Scene::Ground;
                         return Flow::Continue;
                     }
                     Scene::Cutscene => {
-                        self.campaign = None;
-                        self.start_story_loop();
+                        self.leave_dungeon();
+                        let mut camp = CampaignState::new_opening_cutscene(
+                            self.config.seed,
+                            self.scripts.clone(),
+                        )
+                        .with_placements(self.placements.clone())
+                        .with_game_data(self.game_data.clone());
+                        self.drain_campaign_audio(&mut camp);
+                        self.campaign = Some(camp);
+                        self.sync_campaign_art();
+                        self.scene = Scene::Cutscene;
                         return Flow::Continue;
                     }
                     other => self.scene = other,
@@ -722,14 +784,6 @@ impl App {
                 if self.scene == Scene::Dungeon {
                     self.step_dungeon(buttons, pressed);
                 }
-            }
-            Scene::Cutscene | Scene::Ground => {
-                self.leave_dungeon();
-                self.step_ground(buttons, pressed);
-            }
-            Scene::JobBoard => {
-                self.leave_dungeon();
-                self.step_job_board(pressed);
             }
             _ => {
                 self.leave_dungeon();
@@ -934,121 +988,14 @@ impl App {
         }
     }
 
-    /// Frame to show for `screen`, covering title/menu scenes as well as cutscene, ground, and
-    /// job board scenes.
+    /// Frame to show for `screen`, covering title/menu scenes.
     pub fn scene_frame(&self, screen: Screen) -> Option<Frame> {
-        match self.scene {
-            Scene::Cutscene | Scene::Ground => {
-                let ground = self.ground.as_ref()?;
-                Some(match screen {
-                    Screen::Top => ground.render_top(),
-                    Screen::Bottom => ground.render_bottom(),
-                })
-            }
-            Scene::JobBoard => {
-                let ui = self.job_board.as_ref()?;
-                let ground = self.ground.as_ref()?;
-                Some(match screen {
-                    Screen::Top => ui.render_top(&ground.story),
-                    Screen::Bottom => ui.render_bottom(&ground.story),
-                })
-            }
-            _ => self.title_frame(screen),
-        }
-    }
-
-    /// Enters the opening cutscene + ground story loop (used by Slice 8 tests and callers).
-    #[allow(dead_code)]
-    pub fn start_story_loop(&mut self) {
-        let mut ground = GroundScene::with_opening_slice(self.config.seed);
-        if !self.scripts.scripts.is_empty() {
-            for (&id, prog) in &self.scripts.scripts {
-                ground.lib.insert(id, prog.clone());
-            }
-        }
-        if let Some(rom) = self.rom.as_deref() {
-            let _ = ground.load_rom_map(rom, "T01P01");
-        }
-        self.ground = Some(ground);
-        self.scene = Scene::Cutscene;
-    }
-
-    /// Enters free-movement ground mode directly.
-    #[allow(dead_code)]
-    pub fn enter_ground(&mut self) {
-        if self.ground.is_none() {
-            let mut g = GroundScene::with_opening_slice(self.config.seed);
-            g.in_cutscene = false;
-            self.ground = Some(g);
-        }
-        self.scene = Scene::Ground;
-    }
-
-    /// Opens the Pelipper Job Board UI over the current ground state.
-    #[allow(dead_code)]
-    pub fn open_job_board(&mut self) {
-        if self.ground.is_none() {
-            self.enter_ground();
-        }
-        self.job_board = Some(JobBoardUi::new());
-        self.scene = Scene::JobBoard;
-    }
-
-    fn step_ground(&mut self, held: ButtonState, pressed: ButtonState) {
-        if self.ground.is_none() {
-            self.start_story_loop();
-        }
-        let Some(ground) = self.ground.as_mut() else {
-            return;
-        };
-        match ground.step(held, pressed) {
-            GroundFlow::Continue => {
-                self.scene = if ground.in_cutscene {
-                    Scene::Cutscene
-                } else {
-                    Scene::Ground
-                };
-            }
-            GroundFlow::OpenJobBoard => {
-                self.job_board = Some(JobBoardUi::new());
-                self.scene = Scene::JobBoard;
-            }
-            GroundFlow::EnterDungeon(dungeon_id) => {
-                self.config.dungeon = dungeon_id;
-                self.config.floor = 1;
-                self.scene = Scene::Dungeon;
-            }
-        }
-    }
-
-    fn step_job_board(&mut self, pressed: ButtonState) {
-        let (Some(ui), Some(ground)) = (self.job_board.as_mut(), self.ground.as_mut()) else {
-            self.scene = Scene::Ground;
-            return;
-        };
-        if !ui.step(pressed, &mut ground.story, &mut ground.rng) {
-            self.job_board = None;
-            self.scene = Scene::Ground;
-        }
+        self.title_frame(screen)
     }
 
     fn finish_dungeon(&mut self, cleared: bool) {
-        if let Some(ground) = self.ground.as_mut() {
-            let mut bag = self.game.as_ref().map(|g| *g.bag()).unwrap_or_default();
-            let result = if cleared {
-                DungeonResult::Clear
-            } else {
-                DungeonResult::Defeat
-            };
-            let _ = ground.story.apply_dungeon_result(
-                self.config.dungeon,
-                result,
-                &mut bag,
-                &mut ground.rng,
-            );
-            ground.in_cutscene = false;
-            self.leave_dungeon();
-            self.scene = Scene::Ground;
+        if cleared && self.campaign.is_some() {
+            self.back_after_clear();
         } else {
             self.back_to_menu();
         }
@@ -1199,6 +1146,7 @@ impl App {
             let active = camp.prog.active_team();
             if let Some(hero_member) = active.first() {
                 team[0].info.level = hero_member.level;
+                team[0].info.exp = hero_member.exp;
                 team[0].info.iq = hero_member.iq;
                 if hero_member.hp > 0 {
                     team[0].info.hp = hero_member.hp;
@@ -1236,6 +1184,7 @@ impl App {
                     let mut partner = leader_monster(p_pos, partner_member.species);
                     partner.info.is_team_leader = false;
                     partner.info.level = partner_member.level;
+                    partner.info.exp = partner_member.exp;
                     partner.info.iq = partner_member.iq;
                     if partner_member.hp > 0 {
                         partner.info.hp = partner_member.hp;
@@ -1285,15 +1234,13 @@ impl App {
             game = game.with_progression(camp.prog.clone());
             game = game.with_story(camp.story.clone());
             game.story_mut().begin_dungeon_entry(self.config.dungeon);
-        }
-        if let Some(ground) = self.ground.as_ref() {
-            game = game.with_story(ground.story.clone());
-            game.story_mut().begin_dungeon_entry(self.config.dungeon);
             game.spawn_taken_mission_targets(self.config.dungeon, floor);
         }
         self.game = Some(game);
         if !self.show_floor() {
             self.back_to_menu();
+        } else {
+            self.announce_boss_floor();
         }
     }
 
@@ -1360,6 +1307,8 @@ impl App {
             && self.hits.is_empty()
             && self.fx.is_empty();
         match self.menu.take() {
+            Some(Overlay::Main(cursor)) => self.main_menu_tick(cursor, pressed),
+            Some(Overlay::Others(cursor)) => self.others_menu_tick(cursor, pressed),
             Some(Overlay::Moves(cursor)) => self.menu_tick(cursor, pressed),
             Some(Overlay::Items(menu)) => {
                 self.menu = Some(Overlay::Items(menu));
@@ -1435,6 +1384,9 @@ impl App {
                     self.log_lines(vec![String::from("Stayed on this floor.")]);
                 }
             },
+            None if idle && pressed.is_held(rescue_platform::DsButton::L) => {
+                self.menu = Some(Overlay::Main(0));
+            }
             None if idle && input::opens_menu(pressed) => {
                 self.menu = Some(Overlay::Moves(0));
             }
@@ -1455,6 +1407,95 @@ impl App {
             None => {}
         }
         self.redraw();
+    }
+
+    fn is_boss_floor(&self) -> bool {
+        self.data.as_ref().is_some_and(FloorData::is_boss_floor)
+            || dungeon::story_boss_info(self.config.dungeon, self.floor).is_some()
+    }
+
+    fn announce_boss_floor(&mut self) {
+        if let Some((_, pre_line, _)) = dungeon::story_boss_info(self.config.dungeon, self.floor) {
+            self.log_lines(vec![String::from(pre_line)]);
+        } else if self.data.as_ref().is_some_and(FloorData::is_boss_floor) {
+            self.log_lines(vec![String::from("A powerful presence blocks the way!")]);
+        }
+    }
+
+    fn main_menu_tick(&mut self, mut cursor: usize, pressed: ButtonState) {
+        const COUNT: usize = 6;
+        if pressed.is_held(rescue_platform::DsButton::B) {
+            return;
+        }
+        if pressed.is_held(rescue_platform::DsButton::Down) {
+            cursor = (cursor + 1) % COUNT;
+            self.menu = Some(Overlay::Main(cursor));
+        } else if pressed.is_held(rescue_platform::DsButton::Up) {
+            cursor = (cursor + COUNT - 1) % COUNT;
+            self.menu = Some(Overlay::Main(cursor));
+        } else if pressed.is_held(rescue_platform::DsButton::A) {
+            match cursor {
+                0 => self.menu = Some(Overlay::Moves(0)),
+                1 => self.open_items(),
+                2 => self.menu = Some(Overlay::Team(TeamMenu::new())),
+                3 => self.menu = Some(Overlay::Others(0)),
+                4 => self.open_ground(),
+                _ => self.suspend(),
+            }
+        } else {
+            self.menu = Some(Overlay::Main(cursor));
+        }
+    }
+
+    fn others_menu_tick(&mut self, mut cursor: usize, pressed: ButtonState) {
+        const COUNT: usize = 4;
+        if pressed.is_held(rescue_platform::DsButton::B) {
+            self.menu = Some(Overlay::Main(3));
+            return;
+        }
+        if pressed.is_held(rescue_platform::DsButton::Down) {
+            cursor = (cursor + 1) % COUNT;
+            self.menu = Some(Overlay::Others(cursor));
+        } else if pressed.is_held(rescue_platform::DsButton::Up) {
+            cursor = (cursor + COUNT - 1) % COUNT;
+            self.menu = Some(Overlay::Others(cursor));
+        } else if pressed.is_held(rescue_platform::DsButton::A) {
+            match cursor {
+                0 => {
+                    let tail: Vec<String> = self.log.iter().rev().take(3).cloned().collect();
+                    if tail.is_empty() {
+                        self.log_lines(vec![String::from("No recent messages.")]);
+                    }
+                }
+                1 => {
+                    let summary = self
+                        .campaign
+                        .as_ref()
+                        .map(|c| {
+                            let active = c
+                                .story
+                                .jobs
+                                .accepted
+                                .iter()
+                                .filter(|j| !j.is_empty())
+                                .count();
+                            format!("Active missions: {active}")
+                        })
+                        .unwrap_or_else(|| String::from("No active missions."));
+                    self.log_lines(vec![summary]);
+                }
+                2 => {
+                    self.options_return = Some(Scene::Dungeon);
+                    self.options_menu = Some(OptionsMenu::open(&self.user_config));
+                    self.scene = Scene::Options;
+                }
+                _ => {
+                    self.back_to_menu();
+                }
+            }
+        } else {
+            self.menu = Some(Overlay::Others(cursor));
+        }
     }
 
     /// The move menu reads this tick's presses: the cursor moves, Select links/unlinks moves, a
@@ -1852,7 +1893,8 @@ impl App {
             .data
             .as_ref()
             .and_then(|d| d.leader_strike(ATTACK_GROUP, dir));
-        let mut lines = combat::attack_messages(before, after);
+        let mut lines =
+            combat::attack_messages_named(before, after, &|sp| self.game_data.species_name(sp));
         if lines.is_empty() {
             // shortcut: a placeholder line, as the ROM's strings are not read (`combat`).
             lines.push(String::from("The attack missed."));
@@ -1882,7 +1924,8 @@ impl App {
     /// Shows what the monsters did in the turn: their walks, strikes and reactions, and the log
     /// lines of their attacks and statuses (`combat::monster_acts`).
     fn show_monsters(&mut self, team: (&[Monster], &[Monster]), wild: (&[Monster], &[Monster])) {
-        let (acts, lines) = combat::monster_acts(team, wild);
+        let (acts, lines) =
+            combat::monster_acts_named(team, wild, &|sp| self.game_data.species_name(sp));
         for Act { species, pos, kind } in acts {
             let (group, dir, looping, walk) = match kind {
                 ActKind::Walk(w) => (WALK_GROUP, w.dir() as usize, true, Some(w)),
@@ -2034,6 +2077,8 @@ impl App {
         self.data = data;
         if !self.show_floor() {
             self.back_to_menu();
+        } else {
+            self.announce_boss_floor();
         }
     }
 
@@ -2125,15 +2170,52 @@ impl App {
         }
     }
 
+    fn sync_dungeon_to_campaign(&mut self, camp: &mut CampaignState, cleared: bool) {
+        let Some(game) = self.game.as_ref() else {
+            return;
+        };
+        camp.prog = game.progression().clone();
+        camp.story = game.story().clone();
+        camp.bag = *game.bag();
+        if let Some(d) = game.dungeon() {
+            for (slot_i, mon) in d.team().iter().enumerate() {
+                if let Some(member) = camp
+                    .prog
+                    .roster
+                    .iter_mut()
+                    .find(|r| r.active_slot == Some(slot_i as u8))
+                {
+                    member.level = mon.info.level;
+                    member.exp = mon.info.exp;
+                    member.iq = mon.info.iq;
+                    member.max_hp = mon.info.max_hp.max(1);
+                    member.hp = member.max_hp;
+                    member.attack = mon.info.attack;
+                    member.defence = mon.info.defence;
+                    member.moves = mon.info.moves;
+                }
+            }
+        }
+        if !cleared {
+            let _ = camp.story.apply_dungeon_result(
+                self.campaign_dungeon_id,
+                DungeonResult::Defeat,
+                &mut camp.bag,
+                &mut camp.rng,
+            );
+        }
+    }
+
     /// Syncs campaign progression after clearing a dungeon, or falls back to the main menu.
     fn back_after_clear(&mut self) {
         if let Some(mut camp) = self.campaign.take() {
-            if let Some(game) = self.game.as_ref() {
-                camp.prog = game.progression().clone();
-                camp.story = game.story().clone();
-                camp.bag = *game.bag();
-            }
+            self.sync_dungeon_to_campaign(&mut camp, true);
             camp.on_dungeon_cleared(self.campaign_dungeon_id, self.floor);
+            if let Some((_, _, post_line)) =
+                dungeon::story_boss_info(self.campaign_dungeon_id, self.floor)
+            {
+                camp.notice = Some(String::from(post_line));
+            }
             self.drain_campaign_audio(&mut camp);
             self.campaign = Some(camp);
             self.sync_campaign_art();
@@ -2146,6 +2228,10 @@ impl App {
 
     /// Drops the run and goes back to the menu's first entry (or Ground mode in a campaign).
     fn back_to_menu(&mut self) {
+        if let Some(mut camp) = self.campaign.take() {
+            self.sync_dungeon_to_campaign(&mut camp, false);
+            self.campaign = Some(camp);
+        }
         self.leave_dungeon();
         self.scene = if self.campaign.is_some() {
             Scene::Ground
@@ -3507,5 +3593,150 @@ mod tests {
         app.enter_dungeon();
         let game2 = app.game.as_ref().expect("second dungeon started");
         assert!(game2.dungeon().expect("floor").item_tables().has_inventory);
+    }
+
+    #[test]
+    fn retail_dungeon_text_boss_floor_roster_persistence_and_main_menu_work() {
+        use rescue_data::moves::Move;
+        use rescue_data::species::Species;
+
+        let mut app = App::new(&ready(), None, RUN, false);
+        let blank_sp = Species {
+            id: 0,
+            name: String::new(),
+            category: String::new(),
+            palette: 0,
+            body_size: 0,
+            movement_speed: 0,
+            portrait_flags: 0,
+            types: [0; 2],
+            movement_type: 0,
+            friend_area: 0,
+            abilities: [0; 2],
+            shadow_size: 0,
+            regen_speed: 0,
+            regen_flag: false,
+            can_move: false,
+            chance_asleep: 0,
+            base_hp: 0,
+            exp_yield: 0,
+            base_attack: [0; 2],
+            base_defense: [0; 2],
+            weight: 0,
+            size: 0,
+            pre_evolution: (-1, 0),
+            evolution_requirement: (0, 0),
+            dex: [0; 2],
+            recruit_rate: 0,
+            alphabet_parent: [0; 2],
+            byte_12: 0,
+            byte_33: 0,
+        };
+        app.game_data.species.resize(17, blank_sp.clone());
+        app.game_data.species[16] = Species {
+            id: 16,
+            name: String::from("Pidgey"),
+            ..blank_sp
+        };
+        let blank_mv = Move {
+            id: 0,
+            name: String::new(),
+            base_power: 0,
+            kind: 0,
+            targeting: [0; 2],
+            base_pp: 10,
+            ai_weight: 0,
+            accuracy: [0; 3],
+            chained_hits: 0,
+            max_upgrade: 0,
+            crit_chance: 0,
+            magic_coat: false,
+            snatchable: false,
+            uses_mouth: false,
+            cannot_hit_frozen: false,
+            ignores_taunted: false,
+            range: 0,
+            description: String::new(),
+            use_text: String::new(),
+        };
+        app.game_data.moves.resize(160, blank_mv.clone());
+        app.game_data.moves[0x09A] = Move {
+            id: 0x09A,
+            name: String::from("Tackle"),
+            base_pp: 35,
+            ..blank_mv
+        };
+
+        // Start a campaign in Ground Hub, set up boss floor (Mt. Steel 9F: dungeon 2, floor 9).
+        app.campaign =
+            Some(CampaignState::new_ground_hub(RUN.seed).with_game_data(app.game_data.clone()));
+        app.config.dungeon = 2;
+        app.config.floor = 9;
+        app.campaign_dungeon_id = 2;
+        app.scene = Scene::Dungeon;
+        app.enter_dungeon();
+
+        // Boss floor logs pre-boss dialogue and requests boss BGM.
+        assert!(app.is_boss_floor());
+        assert!(app.log().iter().any(|l| l.contains("Skarmory")));
+
+        // 6-item main dungeon menu opens on L and lists all 6 entries.
+        tap(&mut app, DsButton::L);
+        let (rows, cursor) = app.menu_display();
+        assert_eq!(
+            rows,
+            vec!["Moves", "Items", "Team", "Others", "Ground", "Quicksave"]
+        );
+        assert_eq!(cursor, Some(0));
+
+        // Open Moves from main menu -> displays real move name from wazapara.
+        tap(&mut app, DsButton::A);
+        let (move_rows, _) = app.menu_display();
+        assert!(move_rows[0].contains("Tackle"));
+        tap(&mut app, DsButton::B); // close Moves
+
+        // Open Main -> Others -> back.
+        tap(&mut app, DsButton::L);
+        for _ in 0..3 {
+            tap(&mut app, DsButton::Down);
+        }
+        tap(&mut app, DsButton::A);
+        let (other_rows, _) = app.menu_display();
+        assert_eq!(
+            other_rows,
+            vec!["Message Log", "Mission Objectives", "Options", "Give Up"]
+        );
+        tap(&mut app, DsButton::B);
+        tap(&mut app, DsButton::B);
+
+        // Retail combat message uses GameData species_name("Pidgey").
+        let before = vec![crate::app::leader_monster((2, 2), 16)];
+        let lines =
+            combat::attack_messages_named(&before, &[], &|sp| app.game_data.species_name(sp));
+        assert_eq!(lines, vec!["Pidgey was defeated!"]);
+
+        // Team roster persistence round-trip: modify leader IQ/EXP in dungeon and clear.
+        if let Some(game) = app.game.as_mut() {
+            let mut snap = game.snapshot();
+            if let Some(d) = snap.dungeon.as_mut() {
+                d.team[0].info.iq = 42;
+                d.team[0].info.exp = 1234;
+            }
+            let prog = game.progression().clone();
+            let story = game.story().clone();
+            *game = GameState::restore(&snap)
+                .expect("restore snapshot")
+                .with_progression(prog)
+                .with_story(story);
+        }
+        app.back_after_clear();
+        let camp = app.campaign.as_ref().expect("campaign");
+        assert_eq!(camp.prog.roster[0].iq, 42);
+        assert_eq!(camp.prog.roster[0].exp, 1234);
+        assert!(
+            camp.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Skarmory"))
+        );
     }
 }

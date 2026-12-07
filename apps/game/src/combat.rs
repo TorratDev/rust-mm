@@ -137,12 +137,19 @@ impl Tables {
 /// The log lines of an attack or turn, from the wild monsters before and after it: each one that
 /// lost HP is hit, each one gone is defeated. Monsters are paired by exact tile first, then by
 /// nearest same-species within `PAIR_RANGE`. Empty when nothing changed.
-// shortcut: the ROM's message strings are not read (their ids are not traced), so the lines
-// are placeholders and a monster is named by its species number.
 pub fn attack_messages(before: &[Monster], after: &[Monster]) -> Vec<String> {
+    attack_messages_named(before, after, &|sp| format!("Monster {sp}"))
+}
+
+/// Like [`attack_messages`], resolving each monster's species name via `species_name`.
+pub fn attack_messages_named(
+    before: &[Monster],
+    after: &[Monster],
+    species_name: &dyn Fn(u16) -> String,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for (m, now) in pair(before, after) {
-        let name = format!("Monster {}", m.info.species);
+        let name = species_name(m.info.species);
         match now {
             None => lines.push(format!("{name} was defeated!")),
             Some(a) if a.info.hp < m.info.hp => {
@@ -315,9 +322,19 @@ fn straight(from: (i16, i16), to: (i16, i16)) -> Option<(Direction, u32)> {
 /// when it stood still facing a monster that was hurt or defeated.
 // shortcut: the sim reports no per-hit events, so an attacker is a monster that stood still
 // facing a hurt neighbour; a move that hurt a monster standing elsewhere is not shown.
+#[cfg(test)]
 pub fn monster_acts(
     team: (&[Monster], &[Monster]),
     wild: (&[Monster], &[Monster]),
+) -> (Vec<Act>, Vec<String>) {
+    monster_acts_named(team, wild, &|sp| format!("Monster {sp}"))
+}
+
+/// Like [`monster_acts`], resolving wild monster species names via `species_name`.
+pub fn monster_acts_named(
+    team: (&[Monster], &[Monster]),
+    wild: (&[Monster], &[Monster]),
+    species_name: &dyn Fn(u16) -> String,
 ) -> (Vec<Act>, Vec<String>) {
     let (mut acts, mut lines) = (Vec::new(), Vec::new());
     let mut hurt = Vec::new();
@@ -328,7 +345,7 @@ pub fn monster_acts(
         seen.push((who.into(), b, a, true, i > 0));
     }
     for (b, a) in pair(wild.0, wild.1) {
-        let who = format!("Monster {}", b.info.species);
+        let who = species_name(b.info.species);
         match a {
             Some(a) => seen.push((who, b, a, false, true)),
             None => hurt.push(b.pos),

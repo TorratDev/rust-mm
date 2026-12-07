@@ -294,6 +294,12 @@ impl FloorData {
         &self.fixed_table
     }
 
+    /// Whether this floor uses a fixed room (`fixed_room != 0`), such as a story boss arena.
+    #[must_use]
+    pub fn is_boss_floor(&self) -> bool {
+        self.fixed_room != 0
+    }
+
     /// The floor's monster spawn list: the wild monsters of the floor are made from it.
     pub fn wild_spawns(&self) -> &[MonsterSpawn] {
         &self.wild
@@ -467,6 +473,54 @@ fn placeholder_props() -> FloorProperties {
 fn leader_cell((x, y): (i16, i16)) -> Option<(i16, i16)> {
     let (xu, yu) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
     (xu < WIDTH && yu < HEIGHT).then_some((x, y))
+}
+
+/// Returns `(species_id, pre_boss_dialogue, post_boss_dialogue)` for story boss floors.
+#[must_use]
+pub fn story_boss_info(dungeon_id: u8, floor: u8) -> Option<(u16, &'static str, &'static str)> {
+    match (dungeon_id, floor) {
+        (2, 9) => Some((
+            227,
+            "Skarmory: Foolish rescue team! You dare enter Mt. Steel's peak?!",
+            "Skarmory retreated, and Diglett was rescued safely!",
+        )),
+        (3, 13) => Some((
+            94,
+            "Team Meanies: Out of our way! This forest's treasure is ours!",
+            "Team Meanies fled! Metapod and the forest are safe.",
+        )),
+        (5, 3) | (6, 3) => Some((
+            145,
+            "Zapdos: The thunderclouds rage! Show me your strength!",
+            "Zapdos acknowledged your courage and released Shiftry!",
+        )),
+        (10, 3) | (11, 3) => Some((
+            146,
+            "Moltres: Flames of Mt. Blaze, test these trespassers!",
+            "Moltres calmed its flames and opened the path ahead!",
+        )),
+        (12, 5) | (13, 5) => Some((
+            144,
+            "Articuno: Frozen winds shall halt your journey here!",
+            "Articuno relented and let your team pass through Frosty Forest!",
+        )),
+        (16, 3) => Some((
+            383,
+            "Groudon: The earth trembles beneath Magma Cavern!",
+            "Groudon's fury subsided, rescuing Alakazam's team!",
+        )),
+        (17, 9) | (17, 34) => Some((
+            384,
+            "Rayquaza: Who dares intrude upon Sky Tower's summit?!",
+            "Rayquaza shattered the falling star and saved the world!",
+        )),
+        (18, 40) => Some((
+            382,
+            "Kyogre: The abyssal sea claims all challengers!",
+            "Kyogre yielded to your team's strength!",
+        )),
+        _ => None,
+    }
 }
 
 /// The first floor of a run, generated from `seed` with the ROM's properties (or the
@@ -1115,5 +1169,14 @@ mod rom_tests {
     fn load_fixed_room_data_rejects_malformed_rom_without_panicking() {
         assert!(load_fixed_room_data(&[]).is_err());
         assert!(load_fixed_room_data(&[0xBB; 512]).is_err());
+    }
+
+    #[test]
+    fn story_boss_info_identifies_story_boss_floors() {
+        let (sp, pre, post) = story_boss_info(17, 34).expect("Sky Tower summit");
+        assert_eq!(sp, 384);
+        assert!(pre.contains("Rayquaza"));
+        assert!(post.contains("Rayquaza"));
+        assert!(story_boss_info(0, 1).is_none());
     }
 }
