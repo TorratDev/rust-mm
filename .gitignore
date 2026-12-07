@@ -52,6 +52,7 @@ roms/
 *.gpr
 *.rep/
 *.gzf
+rescue-re/
 
 # Local read-only reference checkouts (pret/pmd-red, see docs/references.md)
 /reference/

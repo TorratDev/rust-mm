@@ -163,6 +163,24 @@ pub fn read_with_recovery(path: &Path) -> Result<Loaded, String> {
     Err(errors.join("; "))
 }
 
+/// Imports a retail Blue Rescue Team DS `.sav`/`.dsv` image into `camp` via `rescue_save::ds`.
+/// Returns the number of unmapped import gaps reported by `DsSave::to_native`.
+#[allow(dead_code)]
+pub fn apply_ds_save_to_campaign(
+    bytes: &[u8],
+    camp: &mut crate::campaign::CampaignState,
+) -> Result<usize, String> {
+    let ds = rescue_save::ds::read(bytes).map_err(|e| format!("{e:?}"))?;
+    let report = ds.to_native().map_err(|e| e.to_string())?;
+    camp.prog = report.state.progression().clone();
+    camp.story = report.state.story().clone();
+    camp.bag = *report.state.bag();
+    camp.sync_chapter_from_story();
+    camp.quiz = None;
+    camp.script = None;
+    Ok(report.gaps.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +289,12 @@ mod tests {
         assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), b"bad1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds_save_import_rejects_malformed_bytes_without_panicking() {
+        let mut camp = crate::campaign::CampaignState::new_game(0x1234);
+        assert!(apply_ds_save_to_campaign(&[], &mut camp).is_err());
+        assert!(apply_ds_save_to_campaign(&[0xFF; 512], &mut camp).is_err());
     }
 }

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use rescue_formats::script::{
-    MAX_SCRIPT_COMMANDS, ScriptCommand, parse_bank_root, parse_bank_table, parse_loader_table,
-    parse_script_commands_until_end, read_inline_bytes,
+    MAX_SCRIPT_COMMANDS, ScriptCommand, SectorActor, SectorEvent, SectorObject, parse_bank_root,
+    parse_bank_table, parse_loader_table, parse_script_commands_until_end, read_inline_bytes,
 };
 use rescue_nds::binary::{binary_bytes, overlay_data, read_overlay_tables};
 use rescue_nds::blz;
@@ -15,10 +15,36 @@ use rescue_sim::script::vm::{ScriptId, ScriptLibrary, ScriptProgram};
 
 use crate::text::GameText;
 
-/// Loaded ground-mode script library and summary counts.
+/// Parsed placement lists (actors, objects, events) for one `(bank, group, sector)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectorPlacement {
+    pub actors: Vec<SectorActor>,
+    pub objects: Vec<SectorObject>,
+    pub events: Vec<SectorEvent>,
+}
+
+/// Library of sector placement lists keyed by `(bank, group, sector)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroundPlacementLibrary {
+    pub sectors: BTreeMap<(u16, u16, u8), SectorPlacement>,
+}
+
+impl GroundPlacementLibrary {
+    #[must_use]
+    pub fn get(&self, bank: u16, group: u16, sector: u8) -> Option<&SectorPlacement> {
+        self.sectors.get(&(bank, group, sector))
+    }
+
+    pub fn insert(&mut self, bank: u16, group: u16, sector: u8, placement: SectorPlacement) {
+        self.sectors.insert((bank, group, sector), placement);
+    }
+}
+
+/// Loaded ground-mode script library, sector placements, and summary counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedScripts {
     pub library: ScriptLibrary,
+    pub placements: GroundPlacementLibrary,
     pub loader_count: usize,
     pub bank_script_count: usize,
     pub bank_overlay_count: usize,
@@ -118,6 +144,18 @@ where
         let bank_u16 = u16::try_from(bank_idx).unwrap_or(u16::MAX);
         for group in &table.groups {
             for sec in group {
+                if !sec.actors.is_empty() || !sec.objects.is_empty() || !sec.events.is_empty() {
+                    out.placements.insert(
+                        bank_u16,
+                        sec.group,
+                        sec.sector,
+                        SectorPlacement {
+                            actors: sec.actors.clone(),
+                            objects: sec.objects.clone(),
+                            events: sec.events.clone(),
+                        },
+                    );
+                }
                 for (list_idx, &script_ptr) in sec.script_ptrs.iter().enumerate() {
                     if script_ptr < ov_ram {
                         continue;

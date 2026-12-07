@@ -17,6 +17,7 @@ use rescue_render::sprite::{PlacedSprite, SpriteImage, compose_with_sprites};
 use rescue_render::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rescue_sim::campaign_missions::{JobBoard, JobRecord, MailType};
 use rescue_sim::items::{BAG_SLOTS, Bag, Item};
+use rescue_sim::missions::{points_to_next_rank, rank_name, rescue_team_rank};
 use rescue_sim::progression::{FRIEND_AREA_COUNT, Progression, RosterMember};
 use rescue_sim::rng::GlobalRng;
 use rescue_sim::script::vars::{ComputedVars, VAR_DUNGEON_CLEAR_LIST, VAR_SCENARIO_MAIN};
@@ -26,6 +27,8 @@ use rescue_sim::story::{DungeonResult, StoryState};
 
 use crate::campaign_art::{CampaignArt, RomQuizData, StarterProfile, load_starter_profile};
 use crate::dungeon::IDLE_GROUP;
+use crate::game_data::GameData;
+use crate::scripts::GroundPlacementLibrary;
 use crate::text::{GameText, TextVars};
 
 /// Campaign story chapter definition (main story 0..13 + post-game 13..).
@@ -423,9 +426,77 @@ impl GroundWorld {
         }
     }
 
-    /// Moves the player 2 px/frame (walk) or 4 px/frame (B held) and returns triggered exit or
-    /// interacted NPC if A was pressed.
-    pub fn step_input(&mut self, held: ButtonState, pressed: ButtonState) -> Option<NpcAction> {
+    /// Returns NPCs for the current map, preferring ROM sector placements when available.
+    #[must_use]
+    pub fn npcs_for(&self, placements: &GroundPlacementLibrary) -> Vec<GroundNpc> {
+        let fallback = self.npcs();
+        let Some(sec) = placements.get(self.map.id(), 0, 0) else {
+            return fallback;
+        };
+        let mut out = Vec::new();
+        for actor in &sec.actors {
+            if let Some((label, action)) = map_sector_actor_action(self.map, actor.kind) {
+                out.push(GroundNpc {
+                    x: i32::from(actor.x).clamp(24, 232),
+                    y: i32::from(actor.y).clamp(28, 164),
+                    label,
+                    action,
+                });
+            }
+        }
+        for obj in &sec.objects {
+            if let Some((label, action)) = map_sector_object_action(self.map, obj.kind) {
+                out.push(GroundNpc {
+                    x: i32::from(obj.x).clamp(24, 232),
+                    y: i32::from(obj.y).clamp(28, 164),
+                    label,
+                    action,
+                });
+            }
+        }
+        if out.is_empty() { fallback } else { out }
+    }
+
+    /// Returns exits for the current map, preferring ROM sector event regions when available.
+    #[must_use]
+    pub fn exits_for(&self, placements: &GroundPlacementLibrary) -> Vec<GroundExit> {
+        let fallback = self.exits();
+        let Some(sec) = placements.get(self.map.id(), 0, 0) else {
+            return fallback;
+        };
+        let mut out = Vec::new();
+        for ev in &sec.events {
+            if ev.width > 0
+                && ev.height > 0
+                && let Some(target_map) = ground_map_from_id(ev.kind as i16)
+                && target_map != self.map
+            {
+                let x1 = i32::from(ev.x).clamp(8, 240);
+                let y1 = i32::from(ev.y).clamp(16, 176);
+                let x2 = (x1 + i32::from(ev.width) * 8).clamp(x1 + 8, 248);
+                let y2 = (y1 + i32::from(ev.height) * 8).clamp(y1 + 8, 184);
+                out.push(GroundExit {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    target_map,
+                    spawn_x: 128,
+                    spawn_y: 96,
+                });
+            }
+        }
+        if out.is_empty() { fallback } else { out }
+    }
+
+    /// Moves the player 2 px/frame (walk) or 4 px/frame (B held) using ROM sector placements
+    /// when loaded, returning any interacted NPC action.
+    pub fn step_input_with_placements(
+        &mut self,
+        held: ButtonState,
+        pressed: ButtonState,
+        placements: &GroundPlacementLibrary,
+    ) -> Option<NpcAction> {
         let mut dx = 0i32;
         let mut dy = 0i32;
         if held.is_held(DsButton::Left) {
@@ -456,7 +527,7 @@ impl GroundWorld {
             };
         }
 
-        let exits = self.exits();
+        let exits = self.exits_for(placements);
         let hit_exit = exits.iter().position(|e| {
             self.player_x >= e.x1
                 && self.player_x <= e.x2
@@ -478,7 +549,7 @@ impl GroundWorld {
 
         if pressed.is_held(DsButton::A) {
             let mut best: Option<(i32, NpcAction)> = None;
-            for npc in self.npcs() {
+            for npc in self.npcs_for(placements) {
                 let dist = (self.player_x - npc.x).abs() + (self.player_y - npc.y).abs();
                 if dist <= 32 && best.is_none_or(|(d, _)| dist < d) {
                     best = Some((dist, npc.action));
@@ -489,6 +560,55 @@ impl GroundWorld {
             }
         }
         None
+    }
+}
+
+fn map_sector_actor_action(map: GroundMap, kind: i16) -> Option<(&'static str, NpcAction)> {
+    match (map, kind) {
+        (GroundMap::TeamBase, 1 | 2) => Some(("Partner", NpcAction::PartnerChat)),
+        (GroundMap::TownSquare, 115) => Some((
+            "Kangaskhan",
+            NpcAction::Facility(FacilityKind::KangaskhanStorage),
+        )),
+        (GroundMap::TownSquare, 53) => Some((
+            "Persian Bank",
+            NpcAction::Facility(FacilityKind::FelicityBank),
+        )),
+        (GroundMap::TownSquare, 377) => Some((
+            "Kecleon Shop",
+            NpcAction::Facility(FacilityKind::KecleonShop),
+        )),
+        (GroundMap::TownSquare, 341) => {
+            Some(("Gulpin Link", NpcAction::Facility(FacilityKind::LinkShop)))
+        }
+        (GroundMap::TownSquare, 40) => Some((
+            "Wigglytuff",
+            NpcAction::Facility(FacilityKind::WigglytuffClub),
+        )),
+        (GroundMap::PelipperPostOffice, 304) => {
+            Some(("Pelipper", NpcAction::Facility(FacilityKind::PelipperBoard)))
+        }
+        (GroundMap::MakuhitaDojo, 321) => {
+            Some(("Makuhita", NpcAction::Facility(FacilityKind::MakuhitaDojo)))
+        }
+        _ => None,
+    }
+}
+
+fn map_sector_object_action(map: GroundMap, kind: i16) -> Option<(&'static str, NpcAction)> {
+    match (map, kind) {
+        (GroundMap::BaseOutside, 13) => Some(("Mailbox", NpcAction::Mailbox)),
+        (GroundMap::BaseOutside, 14) => Some(("Dungeon Trail", NpcAction::AdventureExit)),
+        (GroundMap::PelipperPostOffice, 15) => Some((
+            "Bulletin Board",
+            NpcAction::Facility(FacilityKind::PelipperBoard),
+        )),
+        (GroundMap::LuminousCave, 16) => Some((
+            "Luminous Cave",
+            NpcAction::Facility(FacilityKind::LuminousCave),
+        )),
+        (GroundMap::FriendArea(_), _) => Some(("Team Roster", NpcAction::TeamRoster)),
+        _ => None,
     }
 }
 
@@ -509,7 +629,22 @@ pub enum FacilityKind {
 pub struct FacilityMenu {
     pub kind: FacilityKind,
     pub cursor: usize,
+    pub sub_mode: u8,
+    pub amount: u32,
     pub status: String,
+}
+
+impl FacilityMenu {
+    #[must_use]
+    pub fn new(kind: FacilityKind) -> Self {
+        Self {
+            kind,
+            cursor: 0,
+            sub_mode: 0,
+            amount: 100,
+            status: String::from("Select an action (A = Confirm, L/R = Mode, B = Exit)"),
+        }
+    }
 }
 
 /// Minimal primary type for retail partner type-filtering (`0206C978`).
@@ -889,6 +1024,7 @@ const SCRIPT_CHAPTER_CLEAR: ScriptId = ScriptId::Loader(0xFFF2);
 const SCRIPT_PARTNER_CHAT: ScriptId = ScriptId::Loader(0xFFF3);
 const SCRIPT_MAILBOX: ScriptId = ScriptId::Loader(0xFFF4);
 const SCRIPT_ADVENTURE_EXIT: ScriptId = ScriptId::Loader(0xFFF5);
+const SCRIPT_MORNING_WAKEUP: ScriptId = ScriptId::Loader(0xFFF6);
 /// Retail ARM9 loader script index for the New Game opening cutscene (`tests/tests/scripts.rs`).
 const ROM_OPENING_LOADER_ID: u16 = 0x0F;
 
@@ -921,6 +1057,9 @@ pub struct CampaignState {
     pub rom_quiz: Option<RomQuizData>,
     pub rom_starter_profiles: BTreeMap<u16, StarterProfile>,
     pub ground: GroundWorld,
+    pub placements: GroundPlacementLibrary,
+    pub game_data: GameData,
+    pub day: u32,
     pub script: Option<ScriptVm>,
     pub script_lib: ScriptLibrary,
     pub active_map_id: Option<i16>,
@@ -955,6 +1094,9 @@ impl CampaignState {
             rom_quiz: None,
             rom_starter_profiles: BTreeMap::new(),
             ground: GroundWorld::default(),
+            placements: GroundPlacementLibrary::default(),
+            game_data: GameData::empty(),
+            day: 1,
             script: None,
             script_lib: ScriptLibrary::new(),
             active_map_id: None,
@@ -1008,6 +1150,9 @@ impl CampaignState {
             rom_quiz: Some(rq),
             rom_starter_profiles,
             ground: GroundWorld::default(),
+            placements: GroundPlacementLibrary::default(),
+            game_data: GameData::empty(),
+            day: 1,
             script: None,
             script_lib: ScriptLibrary::new(),
             active_map_id: None,
@@ -1022,6 +1167,98 @@ impl CampaignState {
     pub fn with_scripts(mut self, lib: ScriptLibrary) -> Self {
         self.script_lib = lib;
         self
+    }
+
+    /// Attaches loaded ROM sector placement lists for ground mode.
+    #[must_use]
+    pub fn with_placements(mut self, placements: GroundPlacementLibrary) -> Self {
+        self.placements = placements;
+        self
+    }
+
+    /// Attaches parsed ROM `monspara`, `wazapara`, and `itempara` tables.
+    #[must_use]
+    pub fn with_game_data(mut self, game_data: GameData) -> Self {
+        self.game_data = game_data;
+        self
+    }
+
+    /// Synchronizes `self.chapter` from `StoryState` (`VAR_SCENARIO_MAIN`).
+    pub fn sync_chapter_from_story(&mut self) {
+        let (stage, _) = self.story.vars.get_pair(VAR_SCENARIO_MAIN);
+        let ch = match stage {
+            0..=2 => 0,
+            3..=14 => stage - 2,
+            _ => (CAMPAIGN_CHAPTERS.len() - 1) as u8,
+        };
+        self.chapter = ch.min((CAMPAIGN_CHAPTERS.len() - 1) as u8);
+    }
+
+    /// Advances to the next morning in Team Base: refreshes Kecleon daily stock,
+    /// generates Pelipper Board jobs and daily mail in `story.jobs`, and triggers
+    /// a morning wake-up cutscene via `ScriptVm`.
+    pub fn start_new_day(&mut self) {
+        self.day = self.day.saturating_add(1);
+        let max_d = self.current_chapter().dungeon_id.clamp(2, 20);
+        let unlocked: Vec<u8> = (0..=max_d).collect();
+        let open_dungeons: Vec<(u8, u8)> = unlocked.iter().map(|&d| (d, 3)).collect();
+        let allowed_species: [u16; 6] = [10, 12, 16, 19, 25, 43];
+        let allowed_items: [u8; 6] = [0x46, 0x52, 0x37, 0x10, 0x45, 0x57];
+        let rank = self.story.rescue_rank();
+
+        // Refresh daily Kecleon Shop stock.
+        const SHOP_POOL: &[u8] = &[0x46, 0x52, 0x37, 0x10, 0x45, 0x57, 0x62, 0x63];
+        for slot in &mut self.prog.kecleon_shop {
+            let pick = (self.rng.int(SHOP_POOL.len() as i32) as usize) % SHOP_POOL.len();
+            *slot = (SHOP_POOL[pick], 1);
+        }
+        const WARES_POOL: &[u8] = &[0x57, 0x58, 0x59, 0x5A];
+        for slot in &mut self.prog.kecleon_wares {
+            let pick = (self.rng.int(WARES_POOL.len() as i32) as usize) % WARES_POOL.len();
+            *slot = (WARES_POOL[pick], 1);
+        }
+
+        // Refresh Pelipper Board jobs in both StoryState::jobs and Progression::missions.
+        self.story.jobs.generate_pelipper_jobs(
+            &mut self.rng,
+            &open_dungeons,
+            &allowed_species,
+            &allowed_items,
+            rank,
+        );
+        self.prog
+            .missions
+            .generate_pelipper_jobs(&mut self.rng, &unlocked);
+
+        // Deliver daily mail / news into StoryState::jobs.mailbox.
+        self.story.jobs.new_mail_pending = true;
+        let _ = self.story.jobs.generate_mailbox(
+            &mut self.rng,
+            &open_dungeons,
+            &allowed_species,
+            &allowed_items,
+            rank,
+            None,
+        );
+
+        // Run morning wake-up cutscene via ScriptVm.
+        let ch = self.current_chapter();
+        let mut strings = BTreeMap::new();
+        strings.insert(
+            2,
+            format!("Good morning! Day {} — next stop: {}!", self.day, ch.title),
+        );
+        let cmds = vec![
+            script_cmd(0x2D, 4, 0, 1, 0),
+            script_cmd(0x2E, 0, 0, 0, 0),
+            script_cmd(0x32, 0, 0, 0, 0),
+            script_cmd(0xEF, 0, 0, 0, 0),
+        ];
+        self.script_lib.insert(
+            SCRIPT_MORNING_WAKEUP,
+            ScriptProgram::with_strings(cmds, strings),
+        );
+        let _ = self.start_cutscene_script(SCRIPT_MORNING_WAKEUP);
     }
 
     /// Drains any BGM/SFX commands emitted by [`ScriptVm`] since the last drain.
@@ -1040,6 +1277,15 @@ impl CampaignState {
         camp.quiz = None;
         camp.script = None;
         camp.ground = GroundWorld::default();
+        camp
+    }
+
+    /// Starts directly at the opening cutscene (`ScriptVm`) with a default team
+    /// (used by the dev-only menu).
+    #[must_use]
+    pub fn new_opening_cutscene(seed: u32, scripts: ScriptLibrary) -> Self {
+        let mut camp = Self::new_game(seed).with_scripts(scripts);
+        camp.finish_quiz(PIKACHU, CHARMANDER, PIKACHU.name, CHARMANDER.name);
         camp
     }
 
@@ -1131,6 +1377,14 @@ impl CampaignState {
         self.prog.kecleon_wares = [(0x57, 1), (0, 0), (0, 0), (0, 0)];
         self.bag.add_money(500);
         let unlocked = [0, 1, 2];
+        let open_dungeons: Vec<(u8, u8)> = unlocked.iter().map(|&d| (d, 3)).collect();
+        self.story.jobs.generate_pelipper_jobs(
+            &mut self.rng,
+            &open_dungeons,
+            &[10, 12, 16, 19, 25, 43],
+            &[0x46, 0x52, 0x37, 0x10],
+            self.story.rescue_rank(),
+        );
         self.prog
             .missions
             .generate_pelipper_jobs(&mut self.rng, &unlocked);
@@ -1277,6 +1531,23 @@ impl CampaignState {
             .missions
             .mark_dungeon_complete(dungeon_id, max_floor_reached);
         let rewards = self.prog.claim_mission_rewards(&mut self.bag);
+        for slot in &mut self.story.jobs.accepted {
+            if !slot.is_empty()
+                && slot.dungeon_id == dungeon_id
+                && slot.floor <= max_floor_reached
+                && matches!(slot.mail_type, rescue_sim::missions::MailType::Taken)
+            {
+                slot.mail_type = rescue_sim::missions::MailType::ReadyForReward;
+            }
+        }
+        let story_rewards = self.story.jobs.claim_ready_rewards(
+            &mut self.bag,
+            &mut self.story.rescue_rank_points,
+            &mut self.rng,
+            &[0x46, 0x52, 0x37, 0x10],
+            1,
+        );
+        let _ = story_rewards;
         let _ = self.story.apply_dungeon_result(
             dungeon_id,
             DungeonResult::Clear,
@@ -1304,6 +1575,14 @@ impl CampaignState {
             let next_chapter =
                 (usize::from(self.chapter) + 1).min(CAMPAIGN_CHAPTERS.len() - 1) as u8;
             self.chapter = next_chapter;
+            let next_stage = if cur.triggers_credits {
+                15
+            } else {
+                next_chapter.saturating_add(2)
+            };
+            self.story
+                .vars
+                .set_scenario(VAR_SCENARIO_MAIN, next_stage, 0);
             if cur.chapter == 0 {
                 if !self.bag.slots.iter().any(|s| s.exists()) {
                     self.bag.add(Item::new(0x46, 1));
@@ -1377,6 +1656,8 @@ impl CampaignState {
                 ScriptProgram::with_strings(cmds, strings),
             );
             let _ = self.start_cutscene_script(SCRIPT_CHAPTER_CLEAR);
+        } else {
+            self.start_new_day();
         }
 
         self.ground.map = GroundMap::TeamBase;
@@ -1629,7 +1910,9 @@ impl CampaignState {
         }
 
         let prev_map = self.ground.map;
-        let action = self.ground.step_input(held, pressed);
+        let action = self
+            .ground
+            .step_input_with_placements(held, pressed, &self.placements);
         if self.ground.map != prev_map {
             self.prog.set_story_var_u16(0x11, self.ground.map.id());
         }
@@ -1652,13 +1935,24 @@ impl CampaignState {
                     let _ = self.start_cutscene_script(SCRIPT_PARTNER_CHAT);
                 }
                 NpcAction::Mailbox => {
-                    let rank = JobBoard::rescue_rank(self.prog.rescue_points);
+                    let rank = rescue_team_rank(self.story.rescue_rank_points);
+                    let rank_label = rank_name(rank);
+                    let mail_count = self
+                        .story
+                        .jobs
+                        .mailbox
+                        .iter()
+                        .filter(|j| !j.is_empty())
+                        .count();
                     let mut strings = BTreeMap::new();
                     strings.insert(
                         0,
                         format!(
-                            "Team {} | Rank: {} ({} pts)",
-                            self.prog.team_name, rank.1, self.prog.rescue_points
+                            "Team {} | Rank: {} ({} pts) | Mail: {}",
+                            self.prog.team_name,
+                            rank_label,
+                            self.story.rescue_rank_points,
+                            mail_count
                         ),
                     );
                     let cmds = vec![script_cmd(0x37, 0, -1, 0, 0), script_cmd(0xEF, 0, 0, 0, 0)];
@@ -1688,11 +1982,7 @@ impl CampaignState {
                     let _ = self.start_cutscene_script(SCRIPT_ADVENTURE_EXIT);
                 }
                 NpcAction::Facility(kind) => {
-                    self.facility = Some(FacilityMenu {
-                        kind,
-                        cursor: 0,
-                        status: String::from("Select an action (A = Confirm, B = Exit)"),
-                    });
+                    self.facility = Some(FacilityMenu::new(kind));
                 }
                 NpcAction::TeamRoster => {
                     if self.prog.roster.len() >= 2 {
@@ -1711,181 +2001,584 @@ impl CampaignState {
         CampaignOutcome::Stay
     }
 
-    fn facility_rows(&self, kind: FacilityKind) -> Vec<String> {
-        match kind {
-            FacilityKind::KangaskhanStorage => vec![
-                String::from("Deposit first Bag item"),
-                String::from("Withdraw first stored item"),
-            ],
+    fn facility_rows(&self, menu: &FacilityMenu) -> Vec<String> {
+        match menu.kind {
+            FacilityKind::KangaskhanStorage => {
+                if menu.sub_mode.is_multiple_of(2) {
+                    let mut rows: Vec<String> = self
+                        .bag
+                        .slots
+                        .iter()
+                        .filter(|s| s.exists())
+                        .map(|s| {
+                            format!(
+                                "[Deposit] {} (x{})",
+                                self.game_data.item_name(s.id),
+                                s.qty.max(1)
+                            )
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Deposit] (Bag is empty)"));
+                    }
+                    rows
+                } else {
+                    let mut rows: Vec<String> = self
+                        .prog
+                        .storage
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &q)| q > 0)
+                        .map(|(id, &q)| {
+                            format!("[Withdraw] {} (x{q})", self.game_data.item_name(id as u8))
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Withdraw] (Storage is empty)"));
+                    }
+                    rows
+                }
+            }
             FacilityKind::FelicityBank => vec![
-                format!("Deposit 100 Poke (Bank: {})", self.prog.savings),
-                format!("Withdraw 100 Poke (Bag: {})", self.bag.money),
+                format!("Deposit {}P (Bank: {}P)", menu.amount, self.prog.savings),
+                format!("Withdraw {}P (Bag: {}P)", menu.amount, self.bag.money),
+                format!("Amount: {}P (L/R: -/+100, A: +1000)", menu.amount),
             ],
-            FacilityKind::KecleonShop => vec![
-                format!("Buy Stock #0 (id {}) [100P]", self.prog.kecleon_shop[0].0),
-                String::from("Sell first Bag item [+50P]"),
-            ],
-            FacilityKind::LinkShop => vec![
-                String::from("Toggle Link on Slot 2 [150P]"),
-                String::from("Toggle Link on Slot 3 [150P]"),
-            ],
-            FacilityKind::PelipperBoard => vec![
-                String::from("Refresh Pelipper Board"),
-                format!(
-                    "Accept Board #0 (Dungeon {})",
-                    self.prog.missions.pelipper_board[0].dungeon_id
-                ),
-                format!(
-                    "Take/Untake Accepted #0 ({:?})",
-                    self.prog.missions.accepted[0].mail_type
-                ),
-            ],
-            FacilityKind::MakuhitaDojo => vec![
-                String::from("Enter Normal Maze (0x4B)"),
-                String::from("Enter Fire Maze (0x4C)"),
-            ],
-            FacilityKind::LuminousCave => vec![String::from("Evolve Leader (+10 HP, +2 Atk)")],
-            FacilityKind::WigglytuffClub => vec![
-                String::from("Unlock Next Friend Area [200P]"),
-                String::from("Visit Friend Area 0"),
-            ],
+            FacilityKind::KecleonShop => {
+                if menu.sub_mode.is_multiple_of(2) {
+                    let mut rows: Vec<String> = self
+                        .kecleon_stock_ids()
+                        .into_iter()
+                        .map(|id| {
+                            format!(
+                                "[Buy] {} [{}P]",
+                                self.game_data.item_name(id),
+                                self.game_data.item_buy_price(id)
+                            )
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Buy] (Sold out)"));
+                    }
+                    rows
+                } else {
+                    let mut rows: Vec<String> = self
+                        .bag
+                        .slots
+                        .iter()
+                        .filter(|s| s.exists())
+                        .map(|s| {
+                            format!(
+                                "[Sell] {} [+{}P]",
+                                self.game_data.item_name(s.id),
+                                self.game_data.item_sell_price(s.id)
+                            )
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Sell] (Bag is empty)"));
+                    }
+                    rows
+                }
+            }
+            FacilityKind::LinkShop => {
+                let mode = menu.sub_mode % 3;
+                let Some(leader) = self.prog.roster.first() else {
+                    return vec![String::from("(No team leader)")];
+                };
+                match mode {
+                    0 => {
+                        let mut rows: Vec<String> = leader
+                            .moves
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, m)| (m.flags & MoveSlot::HOLDS_MOVE) != 0)
+                            .map(|(i, m)| {
+                                let linked = if (m.flags & MoveSlot::LINKED) != 0 {
+                                    " [LINKED]"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "[Link 150P] {}: {} (PP {}){}",
+                                    i + 1,
+                                    self.game_data.move_name(m.id),
+                                    m.pp,
+                                    linked
+                                )
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            rows.push(String::from("[Link] (No moves)"));
+                        }
+                        rows
+                    }
+                    1 => {
+                        let mut rows: Vec<String> = self
+                            .game_data
+                            .learnable_moves(leader.species, leader.level)
+                            .into_iter()
+                            .map(|mv_id| {
+                                format!(
+                                    "[Remember] {} (PP {})",
+                                    self.game_data.move_name(mv_id),
+                                    self.game_data.move_base_pp(mv_id)
+                                )
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            rows.push(String::from("[Remember] (No learnable moves)"));
+                        }
+                        rows
+                    }
+                    _ => {
+                        let mut rows: Vec<String> = leader
+                            .moves
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, m)| (m.flags & MoveSlot::HOLDS_MOVE) != 0)
+                            .map(|(i, m)| {
+                                format!("[Forget] {}: {}", i + 1, self.game_data.move_name(m.id))
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            rows.push(String::from("[Forget] (No moves)"));
+                        }
+                        rows
+                    }
+                }
+            }
+            FacilityKind::PelipperBoard => {
+                let rank = rescue_team_rank(self.story.rescue_rank_points);
+                let to_next = points_to_next_rank(self.story.rescue_rank_points);
+                let header = format!(
+                    "{} ({} pts, next: {})",
+                    rank_name(rank),
+                    self.story.rescue_rank_points,
+                    to_next
+                );
+                match menu.sub_mode % 3 {
+                    0 => {
+                        let mut rows = vec![format!("[Board] Refresh | {header}")];
+                        for (i, job) in self.story.jobs.board.iter().enumerate() {
+                            if !job.is_empty() {
+                                rows.push(format!(
+                                    "Accept #{i}: D{} {}F ({:?})",
+                                    job.dungeon_id, job.floor, job.mission_type
+                                ));
+                            }
+                        }
+                        rows
+                    }
+                    1 => {
+                        let mut rows = Vec::new();
+                        for (i, job) in self.story.jobs.accepted.iter().enumerate() {
+                            if !job.is_empty() {
+                                rows.push(format!(
+                                    "[Accepted] #{i}: D{} {}F ({:?})",
+                                    job.dungeon_id, job.floor, job.mail_type
+                                ));
+                            }
+                        }
+                        if rows.is_empty() {
+                            rows.push(format!("[Accepted] (None) | {header}"));
+                        }
+                        rows
+                    }
+                    _ => {
+                        let mut rows = Vec::new();
+                        for (i, job) in self.story.jobs.mailbox.iter().enumerate() {
+                            if !job.is_empty() {
+                                rows.push(format!(
+                                    "[Mail] #{i}: D{} {}F ({:?})",
+                                    job.dungeon_id, job.floor, job.mail_type
+                                ));
+                            }
+                        }
+                        if rows.is_empty() {
+                            rows.push(format!("[Mail] (Empty) | {header}"));
+                        }
+                        rows
+                    }
+                }
+            }
+            FacilityKind::MakuhitaDojo => DOJO_MAZES
+                .iter()
+                .map(|(name, id)| format!("{name} (0x{id:02X})"))
+                .collect(),
+            FacilityKind::LuminousCave => {
+                let Some(leader) = self.prog.roster.first() else {
+                    return vec![String::from("(No team leader)")];
+                };
+                let evos = self.game_data.evolutions_for(leader.species);
+                if evos.is_empty() {
+                    vec![String::from("No evolutions available for leader.")]
+                } else {
+                    evos.into_iter()
+                        .map(|sp| {
+                            let req = sp.evolution_requirement.0.max(1) as u8;
+                            format!(
+                                "Evolve -> {} (Req Lv.{req})",
+                                self.game_data.species_name(sp.id)
+                            )
+                        })
+                        .collect()
+                }
+            }
+            FacilityKind::WigglytuffClub => {
+                if menu.sub_mode.is_multiple_of(2) {
+                    let mut rows: Vec<String> = (0..FRIEND_AREA_COUNT)
+                        .filter(|&a| !self.prog.owns_friend_area(a))
+                        .map(|a| {
+                            format!("[Buy] {} [{}P]", friend_area_name(a), friend_area_price(a))
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Buy] (All Friend Areas owned)"));
+                    }
+                    rows
+                } else {
+                    let mut rows: Vec<String> = (0..FRIEND_AREA_COUNT)
+                        .filter(|&a| self.prog.owns_friend_area(a))
+                        .map(|a| format!("[Visit] {}", friend_area_name(a)))
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(String::from("[Visit] (No Friend Areas owned)"));
+                    }
+                    rows
+                }
+            }
         }
+    }
+
+    fn kecleon_stock_ids(&self) -> Vec<u8> {
+        self.prog
+            .kecleon_shop
+            .iter()
+            .chain(self.prog.kecleon_wares.iter())
+            .filter_map(|&(id, qty)| (id != 0 && qty > 0).then_some(id))
+            .collect()
     }
 
     fn step_facility(&mut self, mut menu: FacilityMenu, pressed: ButtonState) -> CampaignOutcome {
         if pressed.is_held(DsButton::B) {
             return CampaignOutcome::Stay;
         }
-        let rows = self.facility_rows(menu.kind);
+        if menu.kind == FacilityKind::FelicityBank {
+            if pressed.is_held(DsButton::Right) {
+                menu.amount = menu.amount.saturating_add(100).min(99_999);
+            } else if pressed.is_held(DsButton::Left) {
+                menu.amount = menu.amount.saturating_sub(100).max(1);
+            }
+        } else if pressed.is_held(DsButton::Right) {
+            menu.sub_mode = menu.sub_mode.wrapping_add(1);
+            menu.cursor = 0;
+        } else if pressed.is_held(DsButton::Left) {
+            menu.sub_mode = menu.sub_mode.wrapping_sub(1);
+            menu.cursor = 0;
+        }
+        let rows = self.facility_rows(&menu);
         let len = rows.len().max(1);
+        if menu.cursor >= len {
+            menu.cursor = 0;
+        }
         if pressed.is_held(DsButton::Down) {
             menu.cursor = (menu.cursor + 1) % len;
         } else if pressed.is_held(DsButton::Up) {
             menu.cursor = (menu.cursor + len - 1) % len;
         } else if pressed.is_held(DsButton::A) {
-            match (menu.kind, menu.cursor) {
-                (FacilityKind::KangaskhanStorage, 0) => {
-                    if let Some(slot) = self.bag.slots.iter_mut().find(|s| s.exists()) {
-                        let id = slot.id;
-                        if self.prog.deposit_item(id, 1) == 1 {
-                            *slot = Item::default();
+            match menu.kind {
+                FacilityKind::KangaskhanStorage => {
+                    if menu.sub_mode.is_multiple_of(2) {
+                        let occupied: Vec<usize> = self
+                            .bag
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| s.exists().then_some(i))
+                            .collect();
+                        if let Some(&slot_idx) = occupied.get(menu.cursor) {
+                            let id = self.bag.slots[slot_idx].id;
+                            if self.prog.deposit_item(id, 1) == 1 {
+                                self.bag.slots[slot_idx] = Item::default();
+                                self.bag.compact();
+                                menu.status =
+                                    format!("Deposited {}.", self.game_data.item_name(id));
+                            }
+                        } else {
+                            menu.status = String::from("Bag is empty.");
+                        }
+                    } else {
+                        let stored: Vec<u8> = self
+                            .prog
+                            .storage
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, &q)| (q > 0).then_some(idx as u8))
+                            .collect();
+                        if let Some(&id) = stored.get(menu.cursor) {
+                            if self.bag.slots.iter().any(|s| !s.exists())
+                                && self.prog.withdraw_item(id, 1) == 1
+                            {
+                                self.bag.add(Item::new(id, 1));
+                                menu.status = format!("Withdrew {}.", self.game_data.item_name(id));
+                            } else {
+                                menu.status = String::from("Bag is full.");
+                            }
+                        } else {
+                            menu.status = String::from("Storage is empty.");
+                        }
+                    }
+                }
+                FacilityKind::FelicityBank => match menu.cursor {
+                    0 => {
+                        let moved = self.prog.deposit_money(&mut self.bag, menu.amount as i32);
+                        menu.status = format!("Deposited {moved} Poke.");
+                    }
+                    1 => {
+                        let moved = self.prog.withdraw_money(&mut self.bag, menu.amount as i32);
+                        menu.status = format!("Withdrew {moved} Poke.");
+                    }
+                    _ => {
+                        menu.amount = if menu.amount >= 10_000 {
+                            100
+                        } else {
+                            menu.amount.saturating_add(1000)
+                        };
+                        menu.status = format!("Amount set to {} Poke.", menu.amount);
+                    }
+                },
+                FacilityKind::KecleonShop => {
+                    if menu.sub_mode.is_multiple_of(2) {
+                        let stock = self.kecleon_stock_ids();
+                        if let Some(&id) = stock.get(menu.cursor) {
+                            let price = self.game_data.item_buy_price(id) as i32;
+                            if self.bag.money >= price && self.bag.add(Item::new(id, 1)) {
+                                self.bag.money -= price;
+                                menu.status = format!(
+                                    "Bought {} for {price}P!",
+                                    self.game_data.item_name(id)
+                                );
+                            } else {
+                                menu.status = format!("Need {price}P & bag space.");
+                            }
+                        } else {
+                            menu.status = String::from("Shop is sold out.");
+                        }
+                    } else {
+                        let occupied: Vec<usize> = self
+                            .bag
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| s.exists().then_some(i))
+                            .collect();
+                        if let Some(&slot_idx) = occupied.get(menu.cursor) {
+                            let id = self.bag.slots[slot_idx].id;
+                            let price = self.game_data.item_sell_price(id) as i32;
+                            self.bag.slots[slot_idx] = Item::default();
                             self.bag.compact();
-                            menu.status = format!("Deposited item {id}.");
+                            self.bag.add_money(price);
+                            menu.status =
+                                format!("Sold {} for {price}P.", self.game_data.item_name(id));
+                        } else {
+                            menu.status = String::from("Nothing to sell.");
                         }
-                    } else {
-                        menu.status = String::from("Bag is empty.");
                     }
                 }
-                (FacilityKind::KangaskhanStorage, 1) => {
-                    if let Some((idx, _)) =
-                        self.prog.storage.iter().enumerate().find(|&(_, &q)| q > 0)
-                    {
-                        let id = idx as u8;
-                        if self.bag.slots.iter().any(|s| !s.exists())
-                            && self.prog.withdraw_item(id, 1) == 1
+                FacilityKind::LinkShop => match menu.sub_mode % 3 {
+                    0 => {
+                        let move_idx = menu.cursor;
+                        if move_idx > 0
+                            && move_idx < 4
+                            && let Some(leader) = self.prog.roster.first_mut()
+                            && (leader.moves[move_idx - 1].flags & MoveSlot::HOLDS_MOVE) != 0
+                            && (leader.moves[move_idx].flags & MoveSlot::HOLDS_MOVE) != 0
                         {
-                            self.bag.add(Item::new(id, 1));
-                            menu.status = format!("Withdrew item {id}.");
+                            if self.bag.money >= 150 {
+                                self.bag.money -= 150;
+                                leader.moves[move_idx].flags ^= MoveSlot::LINKED;
+                                let mv_name = self.game_data.move_name(leader.moves[move_idx].id);
+                                menu.status = format!("Toggled link on {mv_name}!");
+                            } else {
+                                menu.status = String::from("Need 150 Poke to link moves.");
+                            }
+                        } else {
+                            menu.status = String::from("Select slot 2–4 with adjacent move.");
                         }
-                    } else {
-                        menu.status = String::from("Storage is empty.");
                     }
-                }
-                (FacilityKind::FelicityBank, 0) => {
-                    let moved = self.prog.deposit_money(&mut self.bag, 100);
-                    menu.status = format!("Deposited {moved} Poke.");
-                }
-                (FacilityKind::FelicityBank, 1) => {
-                    let moved = self.prog.withdraw_money(&mut self.bag, 100);
-                    menu.status = format!("Withdrew {moved} Poke.");
-                }
-                (FacilityKind::KecleonShop, 0) => {
-                    let id = self.prog.kecleon_shop[0].0;
-                    if id != 0 && self.bag.money >= 100 && self.bag.add(Item::new(id, 1)) {
-                        self.bag.money -= 100;
-                        menu.status = format!("Bought item {id}!");
-                    } else {
-                        menu.status = String::from("Cannot buy (need 100P & bag space).");
+                    1 => {
+                        let learnable = self
+                            .prog
+                            .roster
+                            .first()
+                            .map(|l| self.game_data.learnable_moves(l.species, l.level))
+                            .unwrap_or_default();
+                        if let Some(&mv_id) = learnable.get(menu.cursor)
+                            && let Some(leader) = self.prog.roster.first_mut()
+                        {
+                            if let Some(empty) = leader
+                                .moves
+                                .iter_mut()
+                                .find(|m| (m.flags & MoveSlot::HOLDS_MOVE) == 0)
+                            {
+                                *empty = MoveSlot {
+                                    flags: MoveSlot::HOLDS_MOVE,
+                                    id: mv_id,
+                                    pp: self.game_data.move_base_pp(mv_id),
+                                    ..MoveSlot::default()
+                                };
+                                menu.status =
+                                    format!("Remembered {}!", self.game_data.move_name(mv_id));
+                            } else {
+                                menu.status = String::from("Move slots full (forget one first).");
+                            }
+                        } else {
+                            menu.status = String::from("No learnable move selected.");
+                        }
                     }
-                }
-                (FacilityKind::KecleonShop, 1) => {
-                    if let Some(slot) = self.bag.slots.iter_mut().find(|s| s.exists()) {
-                        let id = slot.id;
-                        *slot = Item::default();
-                        self.bag.compact();
-                        self.bag.add_money(50);
-                        menu.status = format!("Sold item {id} for 50 Poke.");
-                    } else {
-                        menu.status = String::from("Nothing to sell.");
+                    _ => {
+                        let idx = menu.cursor;
+                        if let Some(leader) = self.prog.roster.first_mut() {
+                            let held_count = leader
+                                .moves
+                                .iter()
+                                .filter(|m| (m.flags & MoveSlot::HOLDS_MOVE) != 0)
+                                .count();
+                            if held_count > 1
+                                && idx < 4
+                                && (leader.moves[idx].flags & MoveSlot::HOLDS_MOVE) != 0
+                            {
+                                let mv_name = self.game_data.move_name(leader.moves[idx].id);
+                                leader.moves[idx] = MoveSlot::default();
+                                menu.status = format!("Forgot {mv_name}.");
+                            } else {
+                                menu.status = String::from("Cannot forget last move.");
+                            }
+                        }
                     }
-                }
-                (FacilityKind::LinkShop, slot_idx) => {
-                    let move_idx = slot_idx + 1;
-                    if let Some(leader) = self.prog.roster.first_mut()
-                        && (leader.moves[move_idx - 1].flags & MoveSlot::HOLDS_MOVE) != 0
-                        && (leader.moves[move_idx].flags & MoveSlot::HOLDS_MOVE) != 0
-                    {
-                        leader.moves[move_idx].flags ^= MoveSlot::LINKED;
-                        menu.status = format!("Toggled link on move slot {}.", move_idx + 1);
-                    } else {
-                        menu.status = String::from("Need adjacent learned moves.");
+                },
+                FacilityKind::PelipperBoard => match menu.sub_mode % 3 {
+                    0 => {
+                        if menu.cursor == 0 {
+                            let max_d = self.current_chapter().dungeon_id.clamp(2, 20);
+                            let open: Vec<(u8, u8)> = (0..=max_d).map(|d| (d, 3)).collect();
+                            let rank = self.story.rescue_rank();
+                            self.story.jobs.generate_pelipper_jobs(
+                                &mut self.rng,
+                                &open,
+                                &[10, 12, 16, 19, 25, 43],
+                                &[0x46, 0x52, 0x37, 0x10],
+                                rank,
+                            );
+                            let unlocked: Vec<u8> = (0..=max_d).collect();
+                            self.prog
+                                .missions
+                                .generate_pelipper_jobs(&mut self.rng, &unlocked);
+                            menu.status = String::from("Board updated.");
+                        } else {
+                            let slot = menu.cursor - 1;
+                            let ok_story = self.story.jobs.accept_from_board(slot, true).is_ok();
+                            let ok_prog = self.prog.missions.accept_job(slot);
+                            menu.status = if ok_story || ok_prog {
+                                format!("Accepted job #{slot}!")
+                            } else {
+                                String::from("Board slot empty or job list full.")
+                            };
+                        }
                     }
-                }
-                (FacilityKind::PelipperBoard, 0) => {
-                    let max_d = self.current_chapter().dungeon_id.max(2);
-                    let unlocked: Vec<u8> = (0..=max_d.min(20)).collect();
-                    self.prog
-                        .missions
-                        .generate_pelipper_jobs(&mut self.rng, &unlocked);
-                    menu.status = String::from("Board updated.");
-                }
-                (FacilityKind::PelipperBoard, 1) => {
-                    menu.status = if self.prog.missions.accept_job(0) {
-                        String::from("Accepted job #0!")
-                    } else {
-                        String::from("Board or job list full.")
-                    };
-                }
-                (FacilityKind::PelipperBoard, 2) => {
-                    menu.status = if self.prog.missions.take_job(0) {
-                        String::from("Toggled Taken on job #0!")
-                    } else {
-                        String::from("No accepted job #0.")
-                    };
-                }
-                (FacilityKind::MakuhitaDojo, maze_idx) => {
-                    let dungeon_id = 0x4B + maze_idx as u8;
+                    1 => {
+                        let slot = menu.cursor;
+                        let ok_story = if self.story.jobs.accepted.get(slot).is_some_and(|j| {
+                            matches!(j.mail_type, rescue_sim::missions::MailType::Taken)
+                        }) {
+                            self.story.jobs.untake_job(slot).is_ok()
+                        } else {
+                            self.story.jobs.take_job(slot).is_ok()
+                        };
+                        let ok_prog = self.prog.missions.take_job(slot);
+                        menu.status = if ok_story || ok_prog {
+                            format!("Toggled Taken on job #{slot}!")
+                        } else {
+                            String::from("No accepted job in slot.")
+                        };
+                    }
+                    _ => {
+                        let slot = menu.cursor;
+                        menu.status = if let Some(mail) = self.story.jobs.mailbox.get(slot).copied()
+                            && !mail.is_empty()
+                            && let Some(dst) =
+                                self.story.jobs.accepted.iter_mut().find(|j| j.is_empty())
+                        {
+                            *dst = mail;
+                            dst.mail_type = rescue_sim::missions::MailType::Accepted;
+                            self.story.jobs.mailbox[slot] =
+                                rescue_sim::missions::JobRecord::empty();
+                            format!("Accepted mail #{slot}!")
+                        } else {
+                            String::from("Mail cannot be accepted.")
+                        };
+                    }
+                },
+                FacilityKind::MakuhitaDojo => {
+                    let maze_idx = menu.cursor.min(DOJO_MAZES.len() - 1);
+                    let dungeon_id = DOJO_MAZES[maze_idx].1;
                     return CampaignOutcome::EnterDungeon {
                         dungeon_id,
                         floor: 1,
                     };
                 }
-                (FacilityKind::LuminousCave, 0) => {
-                    if !self.prog.roster.is_empty() {
-                        let next_sp = self.prog.roster[0].species + 1;
-                        self.prog.evolve(0, next_sp, 10, [2, 2], [2, 2]);
-                        menu.status = format!("Evolved leader to species #{next_sp}!");
+                FacilityKind::LuminousCave => {
+                    if let Some(leader) = self.prog.roster.first().cloned() {
+                        let evos: Vec<_> = self
+                            .game_data
+                            .evolutions_for(leader.species)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        if let Some(target) = evos.get(menu.cursor) {
+                            let req_lvl = target.evolution_requirement.0.max(1) as u8;
+                            if leader.level >= req_lvl {
+                                let target_name = self.game_data.species_name(target.id);
+                                self.prog.evolve(0, target.id, 10, [2, 2], [2, 2]);
+                                menu.status = format!("Evolved leader into {target_name}!");
+                            } else {
+                                menu.status = format!("Need Lv.{req_lvl} to evolve.");
+                            }
+                        } else {
+                            menu.status = String::from("No evolution available.");
+                        }
                     }
                 }
-                (FacilityKind::WigglytuffClub, 0) => {
-                    if let Some(next_area) =
-                        (0..FRIEND_AREA_COUNT).find(|&a| !self.prog.owns_friend_area(a))
-                        && self.bag.money >= 200
-                    {
-                        self.bag.money -= 200;
-                        self.prog.set_friend_area(next_area, true);
-                        menu.status = format!("Unlocked Friend Area {next_area}!");
+                FacilityKind::WigglytuffClub => {
+                    if menu.sub_mode.is_multiple_of(2) {
+                        let locked: Vec<usize> = (0..FRIEND_AREA_COUNT)
+                            .filter(|&a| !self.prog.owns_friend_area(a))
+                            .collect();
+                        if let Some(&area) = locked.get(menu.cursor) {
+                            let price = friend_area_price(area) as i32;
+                            if self.bag.money >= price {
+                                self.bag.money -= price;
+                                self.prog.set_friend_area(area, true);
+                                menu.status = format!("Unlocked {}!", friend_area_name(area));
+                            } else {
+                                menu.status = format!("Need {price} Poke.");
+                            }
+                        } else {
+                            menu.status = String::from("All Friend Areas unlocked.");
+                        }
                     } else {
-                        menu.status = String::from("Need 200 Poke or all areas unlocked.");
+                        let owned: Vec<usize> = (0..FRIEND_AREA_COUNT)
+                            .filter(|&a| self.prog.owns_friend_area(a))
+                            .collect();
+                        if let Some(&area) = owned.get(menu.cursor) {
+                            self.ground.map = GroundMap::FriendArea(area);
+                            self.ground.player_x = 128;
+                            self.ground.player_y = 120;
+                            return CampaignOutcome::Stay;
+                        }
                     }
                 }
-                (FacilityKind::WigglytuffClub, 1) => {
-                    self.ground.map = GroundMap::FriendArea(0);
-                    self.ground.player_x = 128;
-                    self.ground.player_y = 120;
-                    return CampaignOutcome::Stay;
-                }
-                _ => {}
             }
         }
         self.facility = Some(menu);
@@ -1926,7 +2619,7 @@ impl CampaignState {
             ids.push(member.species);
         }
         let partner_id = self.prog.roster.get(1).map_or(0, |m| m.species);
-        for npc in self.ground.npcs() {
+        for npc in self.ground.npcs_for(&self.placements) {
             if let Some(sp) = npc_species(npc.action, partner_id) {
                 ids.push(sp);
             }
@@ -2067,7 +2760,7 @@ impl CampaignState {
 
         let mut frame = Frame::filled([16, 24, 48, 255]);
         if let Some(menu) = &self.facility {
-            let mut rows = self.facility_rows(menu.kind);
+            let mut rows = self.facility_rows(menu);
             rows.push(menu.status.clone());
             let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
             text.render_box(&mut frame, (12, 16, 232, 152), &refs, Some(menu.cursor));
@@ -2304,7 +2997,7 @@ impl CampaignState {
                         actors.push((self.ground.player_y, img, (sx, sy)));
                     }
                 }
-                for npc in self.ground.npcs() {
+                for npc in self.ground.npcs_for(&self.placements) {
                     if let Some(sp) = npc_species(npc.action, partner_id)
                         && let Some(sa) = a.sprite(sp)
                         && let Some(mut anim) = sa.anim(IDLE_GROUP, 0, true)
@@ -2331,7 +3024,7 @@ impl CampaignState {
             }
         } else {
             let mut f = Frame::filled([28, 64, 44, 255]);
-            for exit in self.ground.exits() {
+            for exit in self.ground.exits_for(&self.placements) {
                 fill_box(
                     &mut f,
                     exit.x1,
@@ -2341,7 +3034,7 @@ impl CampaignState {
                     [200, 168, 56, 255],
                 );
             }
-            for npc in self.ground.npcs() {
+            for npc in self.ground.npcs_for(&self.placements) {
                 fill_box(&mut f, npc.x - 6, npc.y - 6, 12, 12, [96, 210, 240, 255]);
                 text.render_line(&mut f, npc.x - 16, npc.y - 18, npc.label, 7);
             }
@@ -2470,6 +3163,51 @@ fn fill_box(frame: &mut Frame, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
             let idx = ((py as u32 * SCREEN_WIDTH + px as u32) * 4) as usize;
             frame.pixels[idx..idx + 4].copy_from_slice(&c);
         }
+    }
+}
+
+const DOJO_MAZES: &[(&str, u8)] = &[
+    ("Normal Maze", 0x4B),
+    ("Fire Maze", 0x4C),
+    ("Water Maze", 0x4D),
+    ("Grass Maze", 0x4E),
+    ("Electric Maze", 0x4F),
+    ("Ice Maze", 0x50),
+    ("Fighting Maze", 0x51),
+    ("Ground Maze", 0x52),
+    ("Flying Maze", 0x53),
+    ("Psychic Maze", 0x54),
+    ("Poison Maze", 0x55),
+    ("Bug Maze", 0x56),
+    ("Rock Maze", 0x57),
+    ("Ghost Maze", 0x58),
+    ("Dragon Maze", 0x59),
+    ("Dark Maze", 0x5A),
+    ("Steel Maze", 0x5B),
+    ("Team Hydro", 0x5C),
+];
+
+fn friend_area_name(idx: usize) -> String {
+    match idx {
+        0 => String::from("Power Plant"),
+        1 => String::from("Wild Plains"),
+        2 => String::from("Mist-Rise Forest"),
+        3 => String::from("Flyaway Forest"),
+        4 => String::from("Overgrown Forest"),
+        5 => String::from("Energetic Forest"),
+        6 => String::from("Mushroom Forest"),
+        7 => String::from("Healing Forest"),
+        8 => String::from("Transform Forest"),
+        9 => String::from("Secretive Forest"),
+        _ => format!("Friend Area {idx}"),
+    }
+}
+
+fn friend_area_price(idx: usize) -> u32 {
+    match idx {
+        0..=5 => 200,
+        6..=15 => 500,
+        _ => 1000,
     }
 }
 
@@ -2678,11 +3416,7 @@ mod tests {
         assert_eq!(camp.ground.map, GroundMap::TownSquare);
 
         // 3. Test Town Facilities: Bank deposit & withdraw.
-        camp.facility = Some(FacilityMenu {
-            kind: FacilityKind::FelicityBank,
-            cursor: 0,
-            status: String::new(),
-        });
+        camp.facility = Some(FacilityMenu::new(FacilityKind::FelicityBank));
         camp.tick(ButtonState::default(), btn(DsButton::A));
         assert_eq!(camp.prog.savings, 100);
         camp.tick(ButtonState::default(), btn(DsButton::Down));
@@ -2690,46 +3424,28 @@ mod tests {
         assert_eq!(camp.prog.savings, 0);
         camp.tick(ButtonState::default(), btn(DsButton::B));
 
-        // Kangaskhan storage, Kecleon Shop, Link Shop, Luminous Cave, Pelipper Board, Dojo:
-        camp.facility = Some(FacilityMenu {
-            kind: FacilityKind::KangaskhanStorage,
-            cursor: 0,
-            status: String::new(),
-        });
+        // Kangaskhan storage: Deposit (mode 0) -> Right -> Withdraw (mode 1).
+        camp.facility = Some(FacilityMenu::new(FacilityKind::KangaskhanStorage));
         camp.tick(ButtonState::default(), btn(DsButton::A));
         assert_eq!(camp.prog.storage_count(0x46), 1);
-        camp.tick(ButtonState::default(), btn(DsButton::Down));
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
         camp.tick(ButtonState::default(), btn(DsButton::A));
         assert_eq!(camp.prog.storage_count(0x46), 0);
         camp.tick(ButtonState::default(), btn(DsButton::B));
 
-        camp.facility = Some(FacilityMenu {
-            kind: FacilityKind::LinkShop,
-            cursor: 0,
-            status: String::new(),
-        });
+        // Link Shop: cursor down to slot 2 (index 1) and link.
+        camp.facility = Some(FacilityMenu::new(FacilityKind::LinkShop));
+        camp.tick(ButtonState::default(), btn(DsButton::Down));
         camp.tick(ButtonState::default(), btn(DsButton::A));
         assert_ne!(camp.prog.roster[0].moves[1].flags & MoveSlot::LINKED, 0);
         camp.tick(ButtonState::default(), btn(DsButton::B));
 
-        camp.facility = Some(FacilityMenu {
-            kind: FacilityKind::LuminousCave,
-            cursor: 0,
-            status: String::new(),
-        });
-        let old_sp = camp.prog.roster[0].species;
-        camp.tick(ButtonState::default(), btn(DsButton::A));
-        assert_eq!(camp.prog.roster[0].species, old_sp + 1);
-        camp.tick(ButtonState::default(), btn(DsButton::B));
-
         // 4. Pelipper Post Office job board accept + take + dungeon completion + rewards.
-        camp.facility = Some(FacilityMenu {
-            kind: FacilityKind::PelipperBoard,
-            cursor: 1,
-            status: String::new(),
-        });
+        let mut pel = FacilityMenu::new(FacilityKind::PelipperBoard);
+        pel.cursor = 1;
+        camp.facility = Some(pel);
         camp.tick(ButtonState::default(), btn(DsButton::A)); // Accept job #0
-        camp.tick(ButtonState::default(), btn(DsButton::Down));
+        camp.tick(ButtonState::default(), btn(DsButton::Right)); // Switch to Accepted tab
         camp.tick(ButtonState::default(), btn(DsButton::A)); // Take job #0
         camp.tick(ButtonState::default(), btn(DsButton::B));
         let job_d = camp.prog.missions.accepted[0].dungeon_id;
@@ -2836,5 +3552,252 @@ mod tests {
                 .get_elem(VAR_DUNGEON_CLEAR_LIST, 0, &locals, &camp.computed),
             1
         );
+    }
+
+    #[test]
+    fn sector_placements_spawn_npcs_and_exits_and_fallback_when_empty() {
+        use crate::scripts::SectorPlacement;
+        use rescue_formats::script::{SectorActor, SectorEvent, SectorObject};
+
+        let mut placements = GroundPlacementLibrary::default();
+        placements.insert(
+            GroundMap::TownSquare.id(),
+            0,
+            0,
+            SectorPlacement {
+                actors: vec![SectorActor {
+                    kind: 377, // Kecleon
+                    facing: 0,
+                    x: 160,
+                    y: 72,
+                    script_index: 0,
+                }],
+                objects: vec![],
+                events: vec![SectorEvent {
+                    width: 4,
+                    height: 2,
+                    x: 108,
+                    y: 156,
+                    kind: GroundMap::MakuhitaDojo.id(),
+                    script_index: 1,
+                }],
+            },
+        );
+        placements.insert(
+            GroundMap::BaseOutside.id(),
+            0,
+            0,
+            SectorPlacement {
+                actors: vec![],
+                objects: vec![SectorObject {
+                    kind: 13, // Mailbox
+                    facing: 0,
+                    width: 2,
+                    height: 2,
+                    x: 90,
+                    y: 96,
+                    script_index: 0,
+                }],
+                events: vec![],
+            },
+        );
+
+        let mut world = GroundWorld {
+            map: GroundMap::TownSquare,
+            ..GroundWorld::default()
+        };
+        let npcs = world.npcs_for(&placements);
+        assert_eq!(npcs.len(), 1);
+        assert_eq!(
+            npcs[0].action,
+            NpcAction::Facility(FacilityKind::KecleonShop)
+        );
+        assert_eq!(npcs[0].x, 160);
+
+        let exits = world.exits_for(&placements);
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].target_map, GroundMap::MakuhitaDojo);
+
+        // Unmapped FriendArea falls back to built-in layout.
+        world.map = GroundMap::FriendArea(0);
+        assert!(!world.npcs_for(&placements).is_empty());
+        assert!(!world.exits_for(&placements).is_empty());
+    }
+
+    #[test]
+    fn story_progression_and_morning_wakeup_deliver_daily_mail() {
+        let mut camp = CampaignState::new_ground_hub(0x9988_7766);
+        // Simulate clearing Sky Tower (chapter 12, dungeon 17).
+        camp.story.vars.set_scenario(VAR_SCENARIO_MAIN, 14, 0);
+        camp.sync_chapter_from_story();
+        assert_eq!(camp.chapter, 12);
+
+        camp.on_dungeon_cleared(17, 34);
+        assert_eq!(camp.story.vars.get_pair(VAR_SCENARIO_MAIN), (15, 0));
+        camp.sync_chapter_from_story();
+        assert_eq!(camp.chapter, 13);
+
+        // New day delivers daily mail, refreshes jobs, and starts morning wake-up cutscene.
+        camp.script = None;
+        camp.start_new_day();
+        assert_eq!(camp.day, 2);
+        assert!(camp.script.is_some());
+        assert!(camp.story.jobs.mailbox.iter().any(|j| !j.is_empty()));
+    }
+
+    #[test]
+    fn retail_facilities_use_rom_tables_and_job_store() {
+        use rescue_data::item::Item as RomItem;
+        use rescue_data::moves::{Learnset, Move};
+        use rescue_data::species::Species;
+
+        let mut gd = GameData::empty();
+        gd.items.resize(
+            0x50,
+            RomItem {
+                id: 0,
+                name: String::new(),
+                buy_price: 0,
+                sell_price: 0,
+                category: 0,
+                icon: 0,
+                description: String::new(),
+                ai_flags: [false; 3],
+                move_id: 0,
+                order: 0,
+                spawn_amount: [0; 2],
+                palette: 0,
+                action: 0,
+            },
+        );
+        gd.items[0x46] = RomItem {
+            id: 0x46,
+            name: String::from("Oran Berry"),
+            buy_price: 150,
+            sell_price: 75,
+            ..gd.items[0x46].clone()
+        };
+
+        let blank_sp = Species {
+            id: 0,
+            name: String::new(),
+            category: String::new(),
+            palette: 0,
+            body_size: 0,
+            movement_speed: 0,
+            portrait_flags: 0,
+            types: [0; 2],
+            movement_type: 0,
+            friend_area: 0,
+            abilities: [0; 2],
+            shadow_size: 0,
+            regen_speed: 0,
+            regen_flag: false,
+            can_move: false,
+            chance_asleep: 0,
+            base_hp: 0,
+            exp_yield: 0,
+            base_attack: [0; 2],
+            base_defense: [0; 2],
+            weight: 0,
+            size: 0,
+            pre_evolution: (-1, 0),
+            evolution_requirement: (0, 0),
+            dex: [0; 2],
+            recruit_rate: 0,
+            alphabet_parent: [0; 2],
+            byte_12: 0,
+            byte_33: 0,
+        };
+        gd.species.resize(27, blank_sp.clone());
+        gd.species[25] = Species {
+            id: 25,
+            name: String::from("Pikachu"),
+            ..blank_sp.clone()
+        };
+        gd.species[26] = Species {
+            id: 26,
+            name: String::from("Raichu"),
+            pre_evolution: (25, 0),
+            evolution_requirement: (16, 0),
+            ..blank_sp
+        };
+
+        let blank_mv = Move {
+            id: 0,
+            name: String::new(),
+            base_power: 0,
+            kind: 0,
+            targeting: [0; 2],
+            base_pp: 10,
+            ai_weight: 0,
+            accuracy: [0; 3],
+            chained_hits: 0,
+            max_upgrade: 0,
+            crit_chance: 0,
+            magic_coat: false,
+            snatchable: false,
+            uses_mouth: false,
+            cannot_hit_frozen: false,
+            ignores_taunted: false,
+            range: 0,
+            description: String::new(),
+            use_text: String::new(),
+        };
+        gd.moves.resize(160, blank_mv.clone());
+        gd.moves[0x054] = Move {
+            id: 0x054,
+            name: String::from("ThunderShock"),
+            base_pp: 30,
+            ..blank_mv.clone()
+        };
+        gd.moves[0x09A] = Move {
+            id: 0x09A,
+            name: String::from("Growl"),
+            base_pp: 40,
+            ..blank_mv
+        };
+        gd.learnsets.resize(27, Learnset::default());
+        gd.learnsets[25].level_up.push((0x054, 1));
+
+        let mut camp = CampaignState::new_ground_hub(0x1122_3344).with_game_data(gd);
+        camp.bag.money = 500;
+
+        // Kecleon Shop uses real buy/sell prices (150P buy, 75P sell for Oran Berry 0x46).
+        camp.facility = Some(FacilityMenu::new(FacilityKind::KecleonShop));
+        let rows = camp.facility_rows(camp.facility.as_ref().unwrap());
+        assert!(rows[0].contains("Oran Berry"));
+        assert!(rows[0].contains("150P"));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert_eq!(camp.bag.money, 350);
+
+        // Felicity Bank supports arbitrary amounts (+100 via Right -> 200P).
+        camp.facility = Some(FacilityMenu::new(FacilityKind::FelicityBank));
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert_eq!(camp.prog.savings, 200);
+        assert_eq!(camp.bag.money, 150);
+
+        // Gulpin Link Shop Remember mode (sub_mode 1) remembers ThunderShock with real PP 30.
+        let mut link = FacilityMenu::new(FacilityKind::LinkShop);
+        link.sub_mode = 1;
+        camp.facility = Some(link);
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert_eq!(camp.prog.roster[0].moves[2].id, 0x054);
+        assert_eq!(camp.prog.roster[0].moves[2].pp, 30);
+
+        // Luminous Cave checks real evolution table + level requirement.
+        camp.facility = Some(FacilityMenu::new(FacilityKind::LuminousCave));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert_eq!(camp.prog.roster[0].species, 25); // Lv 1 < Lv 16
+        camp.prog.roster[0].level = 16;
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert_eq!(camp.prog.roster[0].species, 26); // Evolved to Raichu
+
+        // Pelipper Board displays Normal..Lucario rank from StoryState::rescue_rank_points.
+        camp.story.rescue_rank_points = 15_000;
+        let pel = FacilityMenu::new(FacilityKind::PelipperBoard);
+        let pel_rows = camp.facility_rows(&pel);
+        assert!(pel_rows[0].contains("Lucario Rank"));
     }
 }

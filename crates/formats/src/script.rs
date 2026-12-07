@@ -35,6 +35,8 @@ pub const MAX_GROUPS: usize = 256;
 pub const MAX_SECTORS: usize = 256;
 /// Defensive cap on script list count per sector when parsing untrusted bytes.
 pub const MAX_LIST_SCRIPTS: usize = 256;
+/// Defensive cap on placement entities (actors/objects/events) per sector.
+pub const MAX_SECTOR_ENTITIES: usize = 256;
 /// Defensive cap on command count when parsing a single script.
 pub const MAX_SCRIPT_COMMANDS: usize = 4096;
 
@@ -85,12 +87,48 @@ pub struct BankEntry {
     pub root_ptr: u32,
 }
 
-/// Parsed script pointers for one sector inside a bank group.
+/// One actor/lives placement entry from a sector record (`+0x00`/`+0x04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectorActor {
+    pub kind: i16,
+    pub facing: u8,
+    pub x: i16,
+    pub y: i16,
+    pub script_index: i16,
+}
+
+/// One object placement entry from a sector record (`+0x08`/`+0x0C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectorObject {
+    pub kind: i16,
+    pub facing: u8,
+    pub width: u8,
+    pub height: u8,
+    pub x: i16,
+    pub y: i16,
+    pub script_index: i16,
+}
+
+/// One step-on / exit event trigger entry from a sector record (`+0x10`/`+0x14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectorEvent {
+    pub width: i16,
+    pub height: i16,
+    pub x: i16,
+    pub y: i16,
+    pub kind: u16,
+    pub script_index: i16,
+}
+
+/// Parsed script pointers and placement lists for one sector inside a bank group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectorScripts {
     pub group: u16,
     pub sector: u8,
     pub script_ptrs: Vec<u32>,
+    pub actors: Vec<SectorActor>,
+    pub objects: Vec<SectorObject>,
+    pub events: Vec<SectorEvent>,
 }
 
 /// Decoded bank root -> groups -> sectors -> script pointer lists.
@@ -242,10 +280,46 @@ pub fn parse_bank_root(overlay: &[u8], overlay_ram_addr: u32, root_ptr: u32) -> 
                         script_ptrs.push(script_ptr);
                     }
                 }
+                let actors =
+                    parse_sector_list(overlay, overlay_ram_addr, sec_off, 0x00, 16, |rec| {
+                        Some(SectorActor {
+                            kind: bytes::i16_at(rec, 0x00, "sector actor").ok()?,
+                            facing: bytes::u8_at(rec, 0x02, "sector actor").ok()?,
+                            x: bytes::i16_at(rec, 0x04, "sector actor").ok()?,
+                            y: bytes::i16_at(rec, 0x06, "sector actor").ok()?,
+                            script_index: bytes::i16_at(rec, 0x08, "sector actor").ok()?,
+                        })
+                    });
+                let objects =
+                    parse_sector_list(overlay, overlay_ram_addr, sec_off, 0x08, 16, |rec| {
+                        Some(SectorObject {
+                            kind: bytes::i16_at(rec, 0x00, "sector object").ok()?,
+                            facing: bytes::u8_at(rec, 0x02, "sector object").ok()?,
+                            width: bytes::u8_at(rec, 0x03, "sector object").ok()?,
+                            height: bytes::u8_at(rec, 0x04, "sector object").ok()?,
+                            x: bytes::i16_at(rec, 0x06, "sector object").ok()?,
+                            y: bytes::i16_at(rec, 0x08, "sector object").ok()?,
+                            script_index: bytes::i16_at(rec, 0x0A, "sector object").ok()?,
+                        })
+                    });
+                let events =
+                    parse_sector_list(overlay, overlay_ram_addr, sec_off, 0x10, 12, |rec| {
+                        Some(SectorEvent {
+                            width: bytes::i16_at(rec, 0x00, "sector event").ok()?,
+                            height: bytes::i16_at(rec, 0x02, "sector event").ok()?,
+                            x: bytes::i16_at(rec, 0x04, "sector event").ok()?,
+                            y: bytes::i16_at(rec, 0x06, "sector event").ok()?,
+                            kind: bytes::u16_at(rec, 0x08, "sector event").ok()?,
+                            script_index: bytes::i16_at(rec, 0x0A, "sector event").ok()?,
+                        })
+                    });
                 sectors.push(SectorScripts {
                     group: u16::try_from(g).unwrap_or(u16::MAX),
                     sector: u8::try_from(s).unwrap_or(u8::MAX),
                     script_ptrs,
+                    actors,
+                    objects,
+                    events,
                 });
             }
         }
@@ -253,6 +327,50 @@ pub fn parse_bank_root(overlay: &[u8], overlay_ram_addr: u32, root_ptr: u32) -> 
     }
 
     Ok(BankTable { groups })
+}
+
+fn parse_sector_list<T, F>(
+    overlay: &[u8],
+    overlay_ram_addr: u32,
+    sec_off: usize,
+    pair_off: usize,
+    entry_len: usize,
+    mut parse_item: F,
+) -> Vec<T>
+where
+    F: FnMut(&[u8]) -> Option<T>,
+{
+    let Ok(raw_count) = bytes::u32_at(overlay, sec_off + pair_off, "sector list count") else {
+        return Vec::new();
+    };
+    let Ok(count) = usize::try_from(raw_count) else {
+        return Vec::new();
+    };
+    if count == 0 || count > MAX_SECTOR_ENTITIES {
+        return Vec::new();
+    }
+    let Ok(ptr) = bytes::u32_at(overlay, sec_off + pair_off + 4, "sector list ptr") else {
+        return Vec::new();
+    };
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let Some(total) = count.checked_mul(entry_len) else {
+        return Vec::new();
+    };
+    let Ok(off) = ptr_to_offset(overlay_ram_addr, ptr, total, "sector list") else {
+        return Vec::new();
+    };
+    let Ok(table) = bytes::slice(overlay, off, total, "sector list") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(count);
+    for rec in table.chunks_exact(entry_len) {
+        if let Some(item) = parse_item(rec) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Parses commands starting at `script_ptr` inside `mem` (loaded at `ram_addr`).
@@ -539,5 +657,95 @@ mod tests {
         assert!(parse_bank_root(&[0u8; 4], 0x0215_D720, 0x0215_D720).is_err());
         assert!(parse_bank_root(&[0u8; 16], 0x0215_D720, 0x0200_0000).is_err());
         assert!(parse_script_commands(&[0u8; 8], 0x0200_0000, 0x0200_0000, 8).is_err());
+    }
+
+    #[test]
+    fn parses_sector_placement_lists_and_ignores_invalid_pointers() {
+        let ram = 0x0215_D720u32;
+        let mut ov = vec![0u8; 0x200];
+        // Root at +0x00: 1 group at +0x10
+        ov[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+        ov[0x04..0x08].copy_from_slice(&(ram + 0x10).to_le_bytes());
+        // Group at +0x10: 1 sector at +0x20
+        ov[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        ov[0x14..0x18].copy_from_slice(&(ram + 0x20).to_le_bytes());
+
+        // Sector at +0x20 (0x28 bytes):
+        // +0x00: 1 actor at +0x80
+        ov[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+        ov[0x24..0x28].copy_from_slice(&(ram + 0x80).to_le_bytes());
+        // +0x08: 1 object at +0x90
+        ov[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
+        ov[0x2C..0x30].copy_from_slice(&(ram + 0x90).to_le_bytes());
+        // +0x10: 1 event at +0xA0
+        ov[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+        ov[0x34..0x38].copy_from_slice(&(ram + 0xA0).to_le_bytes());
+        // +0x20: 0 scripts
+
+        // Actor at +0x80 (16 bytes): kind=12, facing=2, x=104, y=80, script=0
+        ov[0x80..0x82].copy_from_slice(&12i16.to_le_bytes());
+        ov[0x82] = 2;
+        ov[0x84..0x86].copy_from_slice(&104i16.to_le_bytes());
+        ov[0x86..0x88].copy_from_slice(&80i16.to_le_bytes());
+        ov[0x88..0x8A].copy_from_slice(&0i16.to_le_bytes());
+
+        // Object at +0x90 (16 bytes): kind=13, facing=0, w=2, h=2, x=84, y=96, script=1
+        ov[0x90..0x92].copy_from_slice(&13i16.to_le_bytes());
+        ov[0x92] = 0;
+        ov[0x93] = 2;
+        ov[0x94] = 2;
+        ov[0x96..0x98].copy_from_slice(&84i16.to_le_bytes());
+        ov[0x98..0x9A].copy_from_slice(&96i16.to_le_bytes());
+        ov[0x9A..0x9C].copy_from_slice(&1i16.to_le_bytes());
+
+        // Event at +0xA0 (12 bytes): w=4, h=2, x=112, y=156, kind=9, script=2
+        ov[0xA0..0xA2].copy_from_slice(&4i16.to_le_bytes());
+        ov[0xA2..0xA4].copy_from_slice(&2i16.to_le_bytes());
+        ov[0xA4..0xA6].copy_from_slice(&112i16.to_le_bytes());
+        ov[0xA6..0xA8].copy_from_slice(&156i16.to_le_bytes());
+        ov[0xA8..0xAA].copy_from_slice(&9u16.to_le_bytes());
+        ov[0xAA..0xAC].copy_from_slice(&2i16.to_le_bytes());
+
+        let parsed = parse_bank_root(&ov, ram, ram).unwrap();
+        let sec = &parsed.groups[0][0];
+        assert_eq!(
+            sec.actors,
+            vec![SectorActor {
+                kind: 12,
+                facing: 2,
+                x: 104,
+                y: 80,
+                script_index: 0,
+            }]
+        );
+        assert_eq!(
+            sec.objects,
+            vec![SectorObject {
+                kind: 13,
+                facing: 0,
+                width: 2,
+                height: 2,
+                x: 84,
+                y: 96,
+                script_index: 1,
+            }]
+        );
+        assert_eq!(
+            sec.events,
+            vec![SectorEvent {
+                width: 4,
+                height: 2,
+                x: 112,
+                y: 156,
+                kind: 9,
+                script_index: 2,
+            }]
+        );
+
+        // Bad actor pointer should degrade safely to an empty actor list without failing.
+        ov[0x24..0x28].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        let degraded = parse_bank_root(&ov, ram, ram).unwrap();
+        assert!(degraded.groups[0][0].actors.is_empty());
+        assert_eq!(degraded.groups[0][0].objects.len(), 1);
     }
 }
