@@ -20,6 +20,7 @@ use rescue_sim::command::{Command, Direction, Outcome};
 use rescue_sim::floor::Floor;
 use rescue_sim::items::SwapSource;
 use rescue_sim::rng::GlobalRng;
+use rescue_sim::script::vm::ScriptLibrary;
 use rescue_sim::state::{EntityInfo, FloorRecord, GameState, Monster, MoveSlot};
 use rescue_sim::throw::{ThrowResult, ThrowSource};
 
@@ -161,6 +162,8 @@ pub struct App {
     rng: GlobalRng,
     /// Loaded ROM dialogue font, palette, and `message_<lang>.str` strings (or fallback).
     text: GameText,
+    /// Loaded ROM ARM9 loader and ground-bank overlay scripts (#722).
+    scripts: ScriptLibrary,
     /// Full campaign state (Quiz, Ground Mode, Story, Town Facilities), active when started.
     campaign: Option<CampaignState>,
     campaign_art: Option<CampaignArt>,
@@ -227,6 +230,7 @@ impl App {
             backdrop: 0,
             rng: GlobalRng::from_state(config.seed),
             text: GameText::fallback(),
+            scripts: ScriptLibrary::new(),
             campaign: None,
             campaign_art: None,
             campaign_dungeon_id: 0,
@@ -248,6 +252,21 @@ impl App {
             && let Ok(loaded_text) = GameText::from_rom(rom, "e")
         {
             app.text = loaded_text;
+        }
+        if let Some(rom) = app.rom.as_deref() {
+            match crate::scripts::load_rom_scripts(rom, app.text.lang()) {
+                Ok(loaded) => {
+                    tracing::info!(
+                        "loaded {} loader scripts and {} bank scripts ({} overlays, {} inline strings)",
+                        loaded.loader_count,
+                        loaded.bank_script_count,
+                        loaded.bank_overlay_count,
+                        loaded.inline_string_count,
+                    );
+                    app.scripts = loaded.library;
+                }
+                Err(e) => tracing::warn!("no ROM scripts loaded: {e}"),
+            }
         }
         if let Some(rom) = app.rom.as_deref() {
             app.campaign_art = Some(CampaignArt::from_rom(
@@ -916,6 +935,11 @@ impl App {
     #[allow(dead_code)]
     pub fn start_story_loop(&mut self) {
         let mut ground = GroundScene::with_opening_slice(self.config.seed);
+        if !self.scripts.scripts.is_empty() {
+            for (&id, prog) in &self.scripts.scripts {
+                ground.lib.insert(id, prog.clone());
+            }
+        }
         if let Some(rom) = self.rom.as_deref() {
             let _ = ground.load_rom_map(rom, "T01P01");
         }

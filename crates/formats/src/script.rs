@@ -354,20 +354,20 @@ const fn is_label_branch(op: u8) -> bool {
     )
 }
 
-/// Reads an inline NUL-terminated string referenced by a dialogue/menu [`ScriptCommand`]
+/// Reads raw inline NUL-terminated bytes referenced by a dialogue/menu [`ScriptCommand`]
 /// (`FUN_ov_0000__021421A0` in `docs/re/scripts.md`).
 ///
 /// Word 3 (`cmd.words[0]`) is the base string pointer in `mem`; for `lang_index >= 1`,
 /// a `u16` offset is read from words 4–5 (`cmd.words[1..=2]`).
-pub fn read_inline_string(
-    mem: &[u8],
+pub fn read_inline_bytes<'a>(
+    mem: &'a [u8],
     ram_addr: u32,
     cmd: &ScriptCommand,
     lang_index: usize,
-) -> Result<String> {
+) -> Result<&'a [u8]> {
     let base_ptr = cmd.words[0];
     if base_ptr == 0 {
-        return Ok(String::new());
+        return Ok(&[]);
     }
     let extra = if lang_index == 0 {
         0u32
@@ -388,7 +388,21 @@ pub fn read_inline_string(
         .checked_add(extra)
         .ok_or(Error::Malformed("inline string pointer overflow"))?;
     let off = ptr_to_offset(ram_addr, ptr, 1, "inline string")?;
-    let raw = bytes::cstr_at(mem, off, "inline string")?;
+    bytes::cstr_at(mem, off, "inline string")
+}
+
+/// Reads an inline NUL-terminated string referenced by a dialogue/menu [`ScriptCommand`]
+/// (`FUN_ov_0000__021421A0` in `docs/re/scripts.md`).
+///
+/// Word 3 (`cmd.words[0]`) is the base string pointer in `mem`; for `lang_index >= 1`,
+/// a `u16` offset is read from words 4–5 (`cmd.words[1..=2]`).
+pub fn read_inline_string(
+    mem: &[u8],
+    ram_addr: u32,
+    cmd: &ScriptCommand,
+    lang_index: usize,
+) -> Result<String> {
+    let raw = read_inline_bytes(mem, ram_addr, cmd, lang_index)?;
     Ok(String::from_utf8_lossy(raw).into_owned())
 }
 
@@ -474,6 +488,47 @@ mod tests {
         let cmds = parse_script_commands(&ov, ov_ram, script_ptr, 16).unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].opcode, 0xF0);
+    }
+
+    #[test]
+    fn read_inline_bytes_preserves_raw_bytes_and_handles_null_or_oob() {
+        let ram = 0x0200_0000u32;
+        let mut mem = vec![0u8; 0x100];
+        let str_ptr = ram + 0x40;
+        // Latin-1 byte 0xE9 ('é') + ~27 + #C4 + NUL for lang 0; "Caf\xE9" for lang 1.
+        let lang0 = b"Caf\xE9~27s #C4ok#R\0";
+        let lang1 = b"Hallo!\0";
+        mem[0x40..0x40 + lang0.len()].copy_from_slice(lang0);
+        let lang1_off = 0x40 + lang0.len();
+        mem[lang1_off..lang1_off + lang1.len()].copy_from_slice(lang1);
+
+        let cmd = ScriptCommand {
+            opcode: 0x37,
+            arg: 0,
+            param: -1,
+            a: 0,
+            b: 0,
+            words: [str_ptr, lang0.len() as u32, 0],
+        };
+        assert_eq!(
+            read_inline_bytes(&mem, ram, &cmd, 0).unwrap(),
+            &lang0[..lang0.len() - 1]
+        );
+        assert_eq!(
+            read_inline_bytes(&mem, ram, &cmd, 1).unwrap(),
+            &lang1[..lang1.len() - 1]
+        );
+        assert!(read_inline_bytes(&mem, ram, &cmd, 5).is_err());
+
+        let null_cmd = ScriptCommand {
+            opcode: 0x37,
+            arg: 0,
+            param: -1,
+            a: 0,
+            b: 0,
+            words: [0, 0, 0],
+        };
+        assert_eq!(read_inline_bytes(&mem, ram, &null_cmd, 0).unwrap(), b"");
     }
 
     #[test]

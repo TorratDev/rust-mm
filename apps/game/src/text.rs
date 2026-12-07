@@ -42,6 +42,174 @@ const BOX_BORDER_INNER: [u8; 4] = [72, 88, 144, 255];
 const BOX_FILL: [u8; 4] = [20, 28, 64, 255];
 const BOX_CURSOR_BG: [u8; 4] = [44, 68, 124, 255];
 
+/// Runtime variable table for Blue's `$` expander (`FUN_0202df1c`, `docs/formats/text.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextVars {
+    pub monsters: [Option<String>; 10],
+    pub active_monster: Option<String>,
+    pub items: [Option<String>; 10],
+    pub names: [Option<String>; 10],
+    pub team: Option<String>,
+    pub hero: Option<String>,
+    pub numbers: [Option<i32>; 10],
+}
+
+impl TextVars {
+    /// Builds variable slots pre-populated with hero, partner, and optional team name.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn with_party(hero: &str, partner: &str, team: Option<&str>) -> Self {
+        let mut vars = Self::default();
+        vars.set_monster(0, hero);
+        vars.set_monster(1, partner);
+        vars.set_name(0, hero);
+        vars.set_name(1, partner);
+        vars.active_monster = Some(hero.to_string());
+        vars.hero = Some(hero.to_string());
+        vars.team = team.map(str::to_string);
+        vars
+    }
+
+    pub fn set_monster(&mut self, slot: usize, name: &str) {
+        if let Some(entry) = self.monsters.get_mut(slot) {
+            *entry = Some(name.to_string());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_item(&mut self, slot: usize, name: &str) {
+        if let Some(entry) = self.items.get_mut(slot) {
+            *entry = Some(name.to_string());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_name(&mut self, slot: usize, name: &str) {
+        if let Some(entry) = self.names.get_mut(slot) {
+            *entry = Some(name.to_string());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_number(&mut self, slot: usize, val: i32) {
+        if let Some(entry) = self.numbers.get_mut(slot) {
+            *entry = Some(val);
+        }
+    }
+
+    /// Expands `$` placeholders (`$mN`, `$mm`, `$iN`, `$nN`, `$dN`, `$vNW`, `$VNW`, `$t`, `$h`,
+    /// `$$`, `$-`) in a single pass.
+    #[must_use]
+    pub fn expand(&self, template: &str) -> String {
+        let bytes = template.as_bytes();
+        let mut out = String::with_capacity(template.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                let ch = template[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let Some(&next) = bytes.get(i + 1) else {
+                out.push('$');
+                break;
+            };
+            match next {
+                b'$' => {
+                    out.push('$');
+                    i += 2;
+                }
+                b'-' => {
+                    i += 2;
+                }
+                b'm' if bytes.get(i + 2) == Some(&b'm') => {
+                    let val = self
+                        .active_monster
+                        .as_deref()
+                        .or(self.monsters[0].as_deref())
+                        .or(self.hero.as_deref());
+                    match val {
+                        Some(s) => out.push_str(s),
+                        None => out.push_str("$mm"),
+                    }
+                    i += 3;
+                }
+                b'm' | b'i' | b'n' | b'd' => {
+                    if let Some(digit) = bytes.get(i + 2).copied().filter(u8::is_ascii_digit) {
+                        let idx = usize::from(digit - b'0');
+                        let resolved = match next {
+                            b'm' => self.monsters[idx].as_deref().map(str::to_string),
+                            b'i' => self.items[idx].as_deref().map(str::to_string),
+                            b'n' => self.names[idx].as_deref().map(str::to_string),
+                            b'd' => self.numbers[idx].map(|n| n.to_string()),
+                            _ => None,
+                        };
+                        if let Some(s) = resolved {
+                            out.push_str(&s);
+                        } else {
+                            out.push('$');
+                            out.push(char::from(next));
+                            out.push(char::from(digit));
+                        }
+                        i += 3;
+                    } else {
+                        out.push(char::from(next));
+                        i += 2;
+                    }
+                }
+                b'v' | b'V' => {
+                    if let (Some(idx_b), Some(w_b)) = (
+                        bytes.get(i + 2).copied().filter(u8::is_ascii_digit),
+                        bytes.get(i + 3).copied().filter(u8::is_ascii_digit),
+                    ) {
+                        let idx = usize::from(idx_b - b'0');
+                        let width = usize::from(w_b - b'0');
+                        if let Some(val) = self.numbers[idx] {
+                            if next == b'V' {
+                                out.push_str(&format!("{val:0width$}"));
+                            } else {
+                                out.push_str(&format!("{val:width$}"));
+                            }
+                        } else {
+                            out.push('$');
+                            out.push(char::from(next));
+                            out.push(char::from(idx_b));
+                            out.push(char::from(w_b));
+                        }
+                        i += 4;
+                    } else {
+                        out.push(char::from(next));
+                        i += 2;
+                    }
+                }
+                b't' => {
+                    out.push_str(self.team.as_deref().unwrap_or("????"));
+                    i += 2;
+                }
+                b'h' => {
+                    let val = self
+                        .hero
+                        .as_deref()
+                        .or(self.names[0].as_deref())
+                        .or(self.monsters[0].as_deref());
+                    match val {
+                        Some(s) => out.push_str(s),
+                        None => out.push_str("$h"),
+                    }
+                    i += 2;
+                }
+                other => {
+                    // Unrecognized `$` + letter prints the letter without `$` (`FUN_0202df1c`).
+                    out.push(char::from(other));
+                    i += 2;
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Loaded ROM font, dialogue palette, and `message_<lang>.str` string table (or an ASCII fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameText {
@@ -140,7 +308,6 @@ impl GameText {
         })
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub fn lang(&self) -> &str {
         &self.lang
@@ -153,7 +320,6 @@ impl GameText {
     }
 
     /// Returns message `id` from `message_<lang>.str`, if loaded.
-    #[allow(dead_code)]
     #[must_use]
     pub fn message(&self, id: usize) -> Option<&str> {
         self.messages.get(id).map(String::as_str)
@@ -165,7 +331,38 @@ impl GameText {
         self.message_pages.get(id).map(Vec::as_slice)
     }
 
+    /// Decodes raw script/message bytes (Latin-1, `~XX` hex escapes, `#` control codes,
+    /// and `$` placeholders) into a display string.
+    #[must_use]
+    pub fn decode_script_bytes(raw: &[u8]) -> String {
+        plain_message(raw)
+    }
+
+    /// Resolves `message_<lang>.str` entry `id` (0-based) and expands `$` placeholders.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn resolve_message(&self, id: usize, vars: &TextVars) -> Option<String> {
+        self.message(id).map(|m| vars.expand(m))
+    }
+
+    /// Resolves a 1-based retail message ID (`FUN_0201d948`, where 0 reads entry 0)
+    /// and expands `$` placeholders.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn resolve_message_by_id(&self, id: u16, vars: &TextVars) -> Option<String> {
+        self.resolve_message(usize::from(id.saturating_sub(1)), vars)
+    }
+
+    /// Resolves `message_<lang>.str` entry `id` into `#P`/`#p` pages with `$` placeholders expanded.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn resolve_message_pages(&self, id: usize, vars: &TextVars) -> Option<Vec<String>> {
+        self.message_pages(id)
+            .map(|pages| pages.iter().map(|p| vars.expand(p)).collect())
+    }
+
     /// Replaces `$` variable placeholders (`$m0`, `$i0`, `$d0`, `$t`, `$v0`, etc.) in `template`.
+    #[allow(dead_code)]
     #[must_use]
     pub fn format_vars(template: &str, vars: &[(&str, &str)]) -> String {
         let mut out = template.to_owned();
@@ -482,14 +679,19 @@ fn plain_message_pages(raw: &[u8]) -> Vec<String> {
                 current.push(kind);
                 if let Some(idx) = index {
                     current.push(char::from(b'0' + (idx % 10)));
+                } else if kind == 'm' {
+                    current.push('m');
                 }
             }
             Token::Number {
-                zero_pad, index, ..
+                zero_pad,
+                index,
+                width,
             } => {
                 current.push('$');
                 current.push(if zero_pad { 'V' } else { 'v' });
                 current.push(char::from(b'0' + (index % 10)));
+                current.push(char::from(b'0' + (width % 10)));
             }
             _ => {}
         }
@@ -644,15 +846,70 @@ mod tests {
 
     #[test]
     fn plain_message_pages_splits_page_breaks_and_preserves_vars() {
-        let raw = b"Page one\nline two#PPage two for $m0!#pPage three";
+        let raw = b"Page one\nline two#PPage two for $m0!#pPage three $mm $v03 $V12";
         let pages = plain_message_pages(raw);
         assert_eq!(
             pages,
-            vec!["Page one\nline two", "Page two for $m0!", "Page three"]
+            vec![
+                "Page one\nline two",
+                "Page two for $m0!",
+                "Page three $mm $v03 $V12"
+            ]
         );
         assert_eq!(
             plain_message(raw),
-            "Page one\nline two\nPage two for $m0!\nPage three"
+            "Page one\nline two\nPage two for $m0!\nPage three $mm $v03 $V12"
+        );
+    }
+
+    #[test]
+    fn text_vars_expands_all_placeholders_without_double_substitution() {
+        let mut vars = TextVars::with_party("Pikachu", "Charmander", Some("Pokepals"));
+        vars.set_item(0, "Oran Berry");
+        vars.set_number(0, 7);
+        vars.set_number(1, 42);
+
+        let expanded = vars
+            .expand("$m0/$n0 ($mm) & $m1/$n1 of $t used $i0: floor $d0 [$v03|$V14] $$100$-! ($h)");
+        assert_eq!(
+            expanded,
+            "Pikachu/Pikachu (Pikachu) & Charmander/Charmander of Pokepals used Oran Berry: floor 7 [  7|0042] $100! (Pikachu)"
+        );
+
+        let mut empty = TextVars::default();
+        empty.set_monster(0, "$m1");
+        empty.set_monster(1, "Mudkip");
+        assert_eq!(empty.expand("$m0 $t $m9"), "$m1 ???? $m9");
+    }
+
+    #[test]
+    fn decode_script_bytes_and_resolve_message_work() {
+        let decoded = GameText::decode_script_bytes(b"Caf\xE9~27s #C4team $t#R");
+        assert_eq!(decoded, "Café's team $t");
+
+        let mut text = GameText::fallback();
+        text.messages = vec!["First $m0".to_string(), "Second $d0".to_string()];
+        text.message_pages = vec![
+            vec!["First $m0".to_string()],
+            vec!["Second $d0".to_string()],
+        ];
+        let mut vars = TextVars::with_party("Eevee", "Squirtle", None);
+        vars.set_number(0, 5);
+        assert_eq!(
+            text.resolve_message(0, &vars).as_deref(),
+            Some("First Eevee")
+        );
+        assert_eq!(
+            text.resolve_message_by_id(0, &vars).as_deref(),
+            Some("First Eevee")
+        );
+        assert_eq!(
+            text.resolve_message_by_id(2, &vars).as_deref(),
+            Some("Second 5")
+        );
+        assert_eq!(
+            text.resolve_message_pages(1, &vars),
+            Some(vec!["Second 5".to_string()])
         );
     }
 }

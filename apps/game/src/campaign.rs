@@ -1932,7 +1932,9 @@ impl CampaignState {
                         if let Some(p) = desc.get(*page) {
                             p.clone()
                         } else {
-                            GameText::format_vars(&rq.reveal_species_msg, &[("$m0", starter.name)])
+                            let mut vars = crate::text::TextVars::default();
+                            vars.set_monster(0, starter.name);
+                            vars.expand(&rq.reveal_species_msg)
                         }
                     } else {
                         format!(
