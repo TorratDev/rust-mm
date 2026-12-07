@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use rescue_data::moves::parse_moves;
+use rescue_data::species::{parse_level_data, parse_species};
 use rescue_formats::archive::Archive;
 use rescue_formats::graphics::Palette;
 use rescue_formats::ground;
@@ -15,6 +17,7 @@ use rescue_nds::blz;
 use rescue_nds::fs::Filesystem;
 use rescue_nds::header::Header;
 use rescue_render::bg::{BgLayer, Frame, ground_layer};
+use rescue_sim::state::MoveSlot;
 
 use crate::campaign::GroundMap;
 use crate::dungeon::MonsterArt;
@@ -224,6 +227,87 @@ fn read_i32(buf: &[u8], ram_addr: u32, ptr: u32) -> Result<i32, String> {
     read_u32(buf, ram_addr, ptr).map(|v| v as i32)
 }
 
+/// Level-1 stats and learnset moves for a starter or partner loaded from `system.sbin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarterProfile {
+    pub hp: i16,
+    pub attack: [u8; 2],
+    pub defence: [u8; 2],
+    pub moves: [MoveSlot; 4],
+}
+
+/// Loads level-1 stats (`monspara` + `lvmpNNN`) and level-1 learnset moves (`wazapara`) for
+/// `species` from `rom`. Returns `Err` (never panics) on malformed or missing data.
+pub fn load_starter_profile(rom: &[u8], species: u16) -> Result<StarterProfile, String> {
+    let header = Header::parse(rom).map_err(|e| e.to_string())?;
+    let fs = Filesystem::parse(rom, &header).map_err(|e| e.to_string())?;
+    let sys_id = fs.get("system.sbin").ok_or("missing system.sbin")?.id;
+    let sys = fs.data(rom, sys_id).map_err(|e| e.to_string())?;
+    let arc = Archive::parse(sys).map_err(|e| e.to_string())?;
+
+    let wazapara = arc.get(sys, "wazapara").map_err(|e| e.to_string())?;
+    let move_data = parse_moves(wazapara).map_err(|e| e.to_string())?;
+    let monspara = arc.get(sys, "monspara").map_err(|e| e.to_string())?;
+    let species_list = parse_species(monspara).map_err(|e| e.to_string())?;
+    let sp = species_list
+        .get(usize::from(species))
+        .ok_or_else(|| format!("species {species} out of range"))?;
+
+    let lv_bytes = arc
+        .get(sys, &format!("lvmp{species:03}"))
+        .map_err(|e| e.to_string())?;
+    let levels = parse_level_data(lv_bytes).map_err(|e| e.to_string())?;
+    let lv1 = levels.first().copied();
+
+    let hp = lv1
+        .map(|l| i16::try_from(l.hp).unwrap_or(i16::MAX))
+        .filter(|&h| h > 0)
+        .unwrap_or_else(|| i16::try_from(sp.base_hp).unwrap_or(20).max(1));
+    let attack = lv1
+        .map(|l| l.attack)
+        .filter(|a| a[0] > 0 || a[1] > 0)
+        .unwrap_or([
+            u8::try_from(sp.base_attack[0]).unwrap_or(8),
+            u8::try_from(sp.base_attack[1]).unwrap_or(8),
+        ]);
+    let defence = lv1
+        .map(|l| l.defense)
+        .filter(|d| d[0] > 0 || d[1] > 0)
+        .unwrap_or([
+            u8::try_from(sp.base_defense[0]).unwrap_or(7),
+            u8::try_from(sp.base_defense[1]).unwrap_or(7),
+        ]);
+
+    let mut learned: Vec<MoveSlot> = Vec::new();
+    if let Some(ls) = move_data.learnsets.get(usize::from(species)) {
+        for &(mv_id, lv) in &ls.level_up {
+            if lv <= 1
+                && let Some(mv) = move_data.moves.get(usize::from(mv_id))
+            {
+                learned.push(MoveSlot::new(mv));
+            }
+        }
+    }
+    if learned.is_empty()
+        && let Some(tackle) = move_data.moves.get(0x09A)
+    {
+        learned.push(MoveSlot::new(tackle));
+    }
+
+    let mut moves = [MoveSlot::default(); 4];
+    let start = learned.len().saturating_sub(4);
+    for (slot, mv) in moves.iter_mut().zip(learned[start..].iter()) {
+        *slot = *mv;
+    }
+
+    Ok(StarterProfile {
+        hp,
+        attack,
+        defence,
+        moves,
+    })
+}
+
 /// Decoded ground map layers and palettes from `ground.sbin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedGroundMap {
@@ -240,6 +324,7 @@ pub struct CampaignArt {
     pub quiz_bg: Option<Frame>,
     pub quiz_sub: Option<Frame>,
     ground_maps: BTreeMap<GroundMap, Option<CachedGroundMap>>,
+    ground_maps_by_id: BTreeMap<i16, Option<CachedGroundMap>>,
     sprites: BTreeMap<u16, Option<MonsterArt>>,
     portraits: BTreeMap<u16, Option<Vec<Portrait>>>,
 }
@@ -255,6 +340,7 @@ impl CampaignArt {
             quiz_bg,
             quiz_sub,
             ground_maps: BTreeMap::new(),
+            ground_maps_by_id: BTreeMap::new(),
             sprites: BTreeMap::new(),
             portraits: BTreeMap::new(),
         }
@@ -265,7 +351,7 @@ impl CampaignArt {
         if self.ground_maps.contains_key(&map) {
             return;
         }
-        let loaded = load_ground_map(&self.rom, map);
+        let loaded = load_ground_map(&self.rom, map_candidates(map));
         self.ground_maps.insert(map, loaded);
     }
 
@@ -273,6 +359,21 @@ impl CampaignArt {
     #[must_use]
     pub fn map(&self, map: GroundMap) -> Option<&CachedGroundMap> {
         self.ground_maps.get(&map).and_then(Option::as_ref)
+    }
+
+    /// Ensures the `ground.sbin` map for numeric ground `map_id` is loaded and cached.
+    pub fn ensure_map_id(&mut self, map_id: i16) {
+        if self.ground_maps_by_id.contains_key(&map_id) {
+            return;
+        }
+        let loaded = load_ground_map(&self.rom, map_id_candidates(map_id));
+        self.ground_maps_by_id.insert(map_id, loaded);
+    }
+
+    /// Returns the cached `ground.sbin` map for numeric `map_id`, if loaded.
+    #[must_use]
+    pub fn map_by_id(&self, map_id: i16) -> Option<&CachedGroundMap> {
+        self.ground_maps_by_id.get(&map_id).and_then(Option::as_ref)
     }
 
     /// Ensures the sprite (`axXXX`) and portrait (`kaoXXX`) for `species` are cached.
@@ -318,14 +419,27 @@ fn map_candidates(map: GroundMap) -> &'static [&'static str] {
     }
 }
 
-fn load_ground_map(rom: &[u8], map: GroundMap) -> Option<CachedGroundMap> {
+fn map_id_candidates(map_id: i16) -> &'static [&'static str] {
+    match map_id {
+        0 | 16 | 17 => &["S01P01", "S01P01A", "P01P01", "T00P01"],
+        1 => &["T01P01", "T01P00"],
+        2 => &["T01P02", "T01P02A", "T01P01"],
+        9 => &["T00P01", "B01P00A", "B01P01"],
+        13 => &["B01P01A", "B01P01", "B01P02", "T00P01"],
+        14 => &["T01P03", "T01P01"],
+        15 => &["T01P04", "H01P01", "T01P01"],
+        _ => &["T00P01", "B01P01A", "T01P01"],
+    }
+}
+
+fn load_ground_map(rom: &[u8], candidates: &[&str]) -> Option<CachedGroundMap> {
     let header = Header::parse(rom).ok()?;
     let fs = Filesystem::parse(rom, &header).ok()?;
     let entry = fs.get("ground.sbin")?;
     let bytes = fs.data(rom, entry.id).ok()?;
     let arc = Archive::parse(bytes).ok()?;
 
-    for &name in map_candidates(map) {
+    for &name in candidates {
         let Ok(bpl_bytes) = arc.get(bytes, name) else {
             continue;
         };
@@ -390,5 +504,11 @@ mod tests {
         let text = GameText::fallback();
         assert!(RomQuizData::from_rom(&[], &text).is_err());
         assert!(RomQuizData::from_rom(&[0xAA; 512], &text).is_err());
+    }
+
+    #[test]
+    fn load_starter_profile_rejects_malformed_rom_without_panicking() {
+        assert!(load_starter_profile(&[], 25).is_err());
+        assert!(load_starter_profile(&[0x55; 256], 25).is_err());
     }
 }
