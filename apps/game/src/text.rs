@@ -50,6 +50,7 @@ pub struct GameText {
     ui_tiles: Option<TileSet>,
     ui_sprites: Option<TileSet>,
     messages: Vec<String>,
+    message_pages: Vec<Vec<String>>,
     lang: String,
 }
 
@@ -69,6 +70,7 @@ impl GameText {
             ui_tiles: None,
             ui_sprites: None,
             messages: Vec::new(),
+            message_pages: Vec::new(),
             lang: String::from("e"),
         }
     }
@@ -110,12 +112,17 @@ impl GameText {
         let candidates = [lang, "e", "f", "g", "i", "s"];
         let mut chosen_lang = lang.to_string();
         let mut messages = Vec::new();
+        let mut message_pages = Vec::new();
         for code in candidates {
             let path = format!("message_{code}.str");
             if let Some(entry) = fs.get(&path)
                 && let Ok(bytes) = fs.data(rom, entry.id)
                 && let Ok(raw_list) = parse_str(bytes)
             {
+                message_pages = raw_list
+                    .iter()
+                    .map(|raw| plain_message_pages(raw))
+                    .collect();
                 messages = raw_list.into_iter().map(plain_message).collect();
                 chosen_lang = code.to_string();
                 break;
@@ -128,6 +135,7 @@ impl GameText {
             ui_tiles,
             ui_sprites,
             messages,
+            message_pages,
             lang: chosen_lang,
         })
     }
@@ -151,8 +159,13 @@ impl GameText {
         self.messages.get(id).map(String::as_str)
     }
 
+    /// Returns message `id` split into pages on `#P`/`#p` breaks, if loaded.
+    #[must_use]
+    pub fn message_pages(&self, id: usize) -> Option<&[String]> {
+        self.message_pages.get(id).map(Vec::as_slice)
+    }
+
     /// Replaces `$` variable placeholders (`$m0`, `$i0`, `$d0`, `$t`, `$v0`, etc.) in `template`.
-    #[allow(dead_code)]
     #[must_use]
     pub fn format_vars(template: &str, vars: &[(&str, &str)]) -> String {
         let mut out = template.to_owned();
@@ -451,31 +464,40 @@ impl GameText {
 }
 
 fn plain_message(raw: &[u8]) -> String {
-    let mut out = String::new();
+    plain_message_pages(raw).join("\n")
+}
+
+fn plain_message_pages(raw: &[u8]) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut current = String::new();
     for tok in decode(raw) {
         match tok {
-            Token::Text(s) => out.push_str(&s),
-            Token::Newline | Token::LineFeed | Token::PageBreak | Token::PageBreakFlagged => {
-                out.push('\n');
+            Token::Text(s) => current.push_str(&s),
+            Token::Newline | Token::LineFeed => current.push('\n'),
+            Token::PageBreak | Token::PageBreakFlagged => {
+                pages.push(std::mem::take(&mut current));
             }
             Token::Var { kind, index } => {
-                out.push('$');
-                out.push(kind);
+                current.push('$');
+                current.push(kind);
                 if let Some(idx) = index {
-                    out.push(char::from(b'0' + (idx % 10)));
+                    current.push(char::from(b'0' + (idx % 10)));
                 }
             }
             Token::Number {
                 zero_pad, index, ..
             } => {
-                out.push('$');
-                out.push(if zero_pad { 'V' } else { 'v' });
-                out.push(char::from(b'0' + (index % 10)));
+                current.push('$');
+                current.push(if zero_pad { 'V' } else { 'v' });
+                current.push(char::from(b'0' + (index % 10)));
             }
             _ => {}
         }
     }
-    out
+    if !current.is_empty() || pages.is_empty() {
+        pages.push(current);
+    }
+    pages
 }
 
 fn set_pixel(frame: &mut Frame, x: i32, y: i32, c: [u8; 4]) {
@@ -618,5 +640,19 @@ mod tests {
                 text.measure_line(line)
             );
         }
+    }
+
+    #[test]
+    fn plain_message_pages_splits_page_breaks_and_preserves_vars() {
+        let raw = b"Page one\nline two#PPage two for $m0!#pPage three";
+        let pages = plain_message_pages(raw);
+        assert_eq!(
+            pages,
+            vec!["Page one\nline two", "Page two for $m0!", "Page three"]
+        );
+        assert_eq!(
+            plain_message(raw),
+            "Page one\nline two\nPage two for $m0!\nPage three"
+        );
     }
 }

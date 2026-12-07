@@ -2785,8 +2785,8 @@ mod tests {
         choose(&mut app, DsButton::Up);
         choose(&mut app, DsButton::A);
         assert_eq!(app.scene, Scene::Quiz);
-        // Complete 8 quiz questions + gender + reveal + partner + 4 tutorial dialogue lines.
-        for _ in 0..15 {
+        // Complete 8 quiz questions + gender + reveal + partner + 2 naming + 4 tutorial dialogue lines.
+        for _ in 0..17 {
             tap(&mut app, DsButton::A);
         }
         assert_eq!(app.scene, Scene::Dungeon);
@@ -3282,8 +3282,8 @@ mod tests {
         assert!(app.campaign_frame(Screen::Top).is_some());
         assert!(app.campaign_frame(Screen::Bottom).is_some());
 
-        // Complete 8 quiz questions + gender + reveal + partner (11 A) and 4 tutorial lines (4 A).
-        for _ in 0..15 {
+        // Complete 8 quiz questions + gender + reveal + partner + 2 naming (13 A) and 4 tutorial lines (4 A).
+        for _ in 0..17 {
             tap(&mut app, DsButton::A);
         }
         assert_eq!(app.scene, Scene::Dungeon);

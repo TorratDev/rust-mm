@@ -643,13 +643,6 @@ const PARTNER_CANDIDATES: [SpeciesInfo; 10] = [
     MUDKIP,
 ];
 
-/// All 16 hero Pokémon available in Blue Rescue Team, selectable if the player
-/// overrides the quiz suggestion (like later Mystery Dungeon games).
-pub const HERO_CANDIDATES: [SpeciesInfo; 16] = [
-    BULBASAUR, CHARMANDER, SQUIRTLE, PIKACHU, MEOWTH, PSYDUCK, MACHOP, CUBONE, EEVEE, CHIKORITA,
-    CYNDAQUIL, TOTODILE, TREECKO, TORCHIC, MUDKIP, SKITTY,
-];
-
 /// Filters `PARTNER_CANDIDATES` using the retail `0206C978` rule:
 /// excludes the starter itself and any candidate sharing a primary type with `starter`.
 #[must_use]
@@ -779,6 +772,47 @@ const QUIZ_POOL: &[QuizQuestion] = &[
     },
 ];
 
+const NAMING_COLS: usize = 10;
+const NAMING_ROWS: usize = 3;
+const NAMING_CELL_COUNT: usize = NAMING_COLS * NAMING_ROWS;
+const NAMING_CASE_IDX: usize = 26;
+const NAMING_SPACE_IDX: usize = 27;
+const NAMING_DEL_IDX: usize = 28;
+const NAMING_OK_IDX: usize = 29;
+const MAX_NAME_LEN: usize = 10;
+
+/// Which character is being named at the end of the personality quiz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamingTarget {
+    Hero,
+    Partner,
+}
+
+fn default_nickname(species_name: &str) -> String {
+    species_name.chars().take(MAX_NAME_LEN).collect()
+}
+
+fn naming_cell_label(idx: usize, lowercase: bool) -> &'static str {
+    const UPPER: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const LOWER: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    if idx < 26 {
+        if lowercase { LOWER[idx] } else { UPPER[idx] }
+    } else {
+        match idx {
+            NAMING_CASE_IDX => "a/A",
+            NAMING_SPACE_IDX => "SPC",
+            NAMING_DEL_IDX => "DEL",
+            _ => "OK",
+        }
+    }
+}
+
 /// Personality quiz state machine on New Game (`docs/re/progression/p7-quiz-and-starter.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuizPhase {
@@ -794,20 +828,22 @@ pub enum QuizPhase {
     },
     Reveal {
         nature: usize,
-        gender: u8,
         starter: SpeciesInfo,
-        cursor: usize,
-    },
-    ChooseHero {
-        nature: usize,
-        gender: u8,
-        suggested: SpeciesInfo,
-        cursor: usize,
+        page: usize,
     },
     Partner {
         starter: SpeciesInfo,
         candidates: Vec<SpeciesInfo>,
         cursor: usize,
+    },
+    Naming {
+        starter: SpeciesInfo,
+        partner: SpeciesInfo,
+        target: NamingTarget,
+        hero_name: String,
+        buffer: String,
+        cursor: usize,
+        lowercase: bool,
     },
 }
 
@@ -931,7 +967,7 @@ impl CampaignState {
     #[must_use]
     pub fn new_ground_hub(seed: u32) -> Self {
         let mut camp = Self::new_game(seed);
-        camp.init_team(PIKACHU, CHARMANDER);
+        camp.init_team(PIKACHU, CHARMANDER, PIKACHU.name, CHARMANDER.name);
         camp.quiz = None;
         camp.script = None;
         camp.ground = GroundWorld::default();
@@ -947,7 +983,13 @@ impl CampaignState {
     }
 
     /// Initializes the hero and partner at Level 1, IQ 1 (`p7-quiz-and-starter.md` P7.2).
-    fn init_team(&mut self, starter_info: SpeciesInfo, partner_info: SpeciesInfo) {
+    fn init_team(
+        &mut self,
+        starter_info: SpeciesInfo,
+        partner_info: SpeciesInfo,
+        hero_name: &str,
+        partner_name: &str,
+    ) {
         self.prog.set_friend_area(0, true);
         self.prog.team_name = String::from("Rescue");
         self.prog.set_story_var_u8(0x10, 1);
@@ -975,7 +1017,7 @@ impl CampaignState {
                 MoveSlot::default(),
                 MoveSlot::default(),
             ],
-            nickname: String::from("Hero"),
+            nickname: hero_name.to_owned(),
             ..RosterMember::default()
         };
         let partner = RosterMember {
@@ -997,7 +1039,7 @@ impl CampaignState {
                 MoveSlot::default(),
                 MoveSlot::default(),
             ],
-            nickname: String::from("Partner"),
+            nickname: partner_name.to_owned(),
             ..RosterMember::default()
         };
         self.prog.recruit(starter, Some(0));
@@ -1023,8 +1065,14 @@ impl CampaignState {
     }
 
     /// Completes the Personality Quiz and runs the Tiny Woods opening tutorial script.
-    fn finish_quiz(&mut self, starter_info: SpeciesInfo, partner_info: SpeciesInfo) {
-        self.init_team(starter_info, partner_info);
+    fn finish_quiz(
+        &mut self,
+        starter_info: SpeciesInfo,
+        partner_info: SpeciesInfo,
+        hero_name: &str,
+        partner_name: &str,
+    ) {
+        self.init_team(starter_info, partner_info, hero_name, partner_name);
         let mut vm = ScriptVm::new(vec![
             ScriptOp::ShowText {
                 speaker: String::from("Narrator"),
@@ -1194,69 +1242,32 @@ impl CampaignState {
                         let starter = starter_for(n, gender);
                         quiz.phase = QuizPhase::Reveal {
                             nature: n,
-                            gender,
                             starter,
-                            cursor: 0,
+                            page: 0,
                         };
                     }
                 }
                 QuizPhase::Reveal {
                     nature,
-                    gender,
                     starter,
-                    cursor,
+                    page,
                 } => {
-                    if pressed.is_held(DsButton::Down) || pressed.is_held(DsButton::Up) {
-                        *cursor = (*cursor + 1) % 2;
-                    } else if pressed.is_held(DsButton::A) {
-                        let starter = *starter;
-                        if *cursor == 0 {
+                    if pressed.is_held(DsButton::A) {
+                        let desc_len = self
+                            .rom_quiz
+                            .as_ref()
+                            .map_or(0, |rq| rq.nature_descriptions[*nature].len());
+                        if *page < desc_len {
+                            *page += 1;
+                        } else {
+                            let starter = *starter;
                             let candidates = eligible_partners(starter);
                             quiz.phase = QuizPhase::Partner {
                                 starter,
                                 candidates,
                                 cursor: 0,
                             };
-                        } else {
-                            let idx = HERO_CANDIDATES
-                                .iter()
-                                .position(|c| c.id == starter.id)
-                                .unwrap_or(0);
-                            quiz.phase = QuizPhase::ChooseHero {
-                                nature: *nature,
-                                gender: *gender,
-                                suggested: starter,
-                                cursor: idx,
-                            };
                         }
-                    }
-                }
-                QuizPhase::ChooseHero {
-                    nature,
-                    gender,
-                    suggested,
-                    cursor,
-                } => {
-                    let len = HERO_CANDIDATES.len();
-                    if pressed.is_held(DsButton::Down) {
-                        *cursor = (*cursor + 1) % len;
-                    } else if pressed.is_held(DsButton::Up) {
-                        *cursor = (*cursor + len - 1) % len;
-                    } else if pressed.is_held(DsButton::B) {
-                        quiz.phase = QuizPhase::Reveal {
-                            nature: *nature,
-                            gender: *gender,
-                            starter: *suggested,
-                            cursor: 1,
-                        };
-                    } else if pressed.is_held(DsButton::A) {
-                        let chosen = HERO_CANDIDATES[*cursor];
-                        let candidates = eligible_partners(chosen);
-                        quiz.phase = QuizPhase::Partner {
-                            starter: chosen,
-                            candidates,
-                            cursor: 0,
-                        };
                     }
                 }
                 QuizPhase::Partner {
@@ -1272,8 +1283,88 @@ impl CampaignState {
                     } else if pressed.is_held(DsButton::A) {
                         let partner = candidates[*cursor];
                         let starter = *starter;
-                        self.finish_quiz(starter, partner);
-                        return CampaignOutcome::Stay;
+                        quiz.phase = QuizPhase::Naming {
+                            starter,
+                            partner,
+                            target: NamingTarget::Hero,
+                            hero_name: String::new(),
+                            buffer: default_nickname(starter.name),
+                            cursor: NAMING_OK_IDX,
+                            lowercase: false,
+                        };
+                    }
+                }
+                QuizPhase::Naming {
+                    starter,
+                    partner,
+                    target,
+                    hero_name,
+                    buffer,
+                    cursor,
+                    lowercase,
+                } => {
+                    if pressed.is_held(DsButton::Right) {
+                        let row = *cursor / NAMING_COLS;
+                        let col = (*cursor % NAMING_COLS + 1) % NAMING_COLS;
+                        *cursor = row * NAMING_COLS + col;
+                    } else if pressed.is_held(DsButton::Left) {
+                        let row = *cursor / NAMING_COLS;
+                        let col = (*cursor % NAMING_COLS + NAMING_COLS - 1) % NAMING_COLS;
+                        *cursor = row * NAMING_COLS + col;
+                    } else if pressed.is_held(DsButton::Down) {
+                        let col = *cursor % NAMING_COLS;
+                        let row = (*cursor / NAMING_COLS + 1) % NAMING_ROWS;
+                        *cursor = row * NAMING_COLS + col;
+                    } else if pressed.is_held(DsButton::Up) {
+                        let col = *cursor % NAMING_COLS;
+                        let row = (*cursor / NAMING_COLS + NAMING_ROWS - 1) % NAMING_ROWS;
+                        *cursor = row * NAMING_COLS + col;
+                    } else if pressed.is_held(DsButton::B) {
+                        buffer.pop();
+                    } else if pressed.is_held(DsButton::Start)
+                        || (pressed.is_held(DsButton::A) && *cursor == NAMING_OK_IDX)
+                    {
+                        let fallback = match target {
+                            NamingTarget::Hero => starter.name,
+                            NamingTarget::Partner => partner.name,
+                        };
+                        let trimmed = buffer.trim();
+                        let chosen = if trimmed.is_empty() {
+                            default_nickname(fallback)
+                        } else {
+                            trimmed.to_owned()
+                        };
+                        match target {
+                            NamingTarget::Hero => {
+                                *target = NamingTarget::Partner;
+                                *hero_name = chosen;
+                                *buffer = default_nickname(partner.name);
+                                *cursor = NAMING_OK_IDX;
+                                *lowercase = false;
+                            }
+                            NamingTarget::Partner => {
+                                let starter = *starter;
+                                let partner = *partner;
+                                let hero = hero_name.clone();
+                                self.finish_quiz(starter, partner, &hero, &chosen);
+                                return CampaignOutcome::Stay;
+                            }
+                        }
+                    } else if pressed.is_held(DsButton::A) {
+                        if *cursor < 26 {
+                            if buffer.chars().count() < MAX_NAME_LEN {
+                                let ch = naming_cell_label(*cursor, *lowercase);
+                                buffer.push_str(ch);
+                            }
+                        } else if *cursor == NAMING_CASE_IDX {
+                            *lowercase = !*lowercase;
+                        } else if *cursor == NAMING_SPACE_IDX {
+                            if buffer.chars().count() < MAX_NAME_LEN {
+                                buffer.push(' ');
+                            }
+                        } else if *cursor == NAMING_DEL_IDX {
+                            buffer.pop();
+                        }
                     }
                 }
             }
@@ -1605,11 +1696,6 @@ impl CampaignState {
         if let Some(quiz) = &self.quiz {
             match &quiz.phase {
                 QuizPhase::Reveal { starter, .. } => ids.push(starter.id),
-                QuizPhase::ChooseHero { cursor, .. } => {
-                    if let Some(c) = HERO_CANDIDATES.get(*cursor) {
-                        ids.push(c.id);
-                    }
-                }
                 QuizPhase::Partner {
                     starter,
                     candidates,
@@ -1620,6 +1706,15 @@ impl CampaignState {
                         ids.push(c.id);
                     }
                 }
+                QuizPhase::Naming {
+                    starter,
+                    partner,
+                    target,
+                    ..
+                } => match target {
+                    NamingTarget::Hero => ids.push(starter.id),
+                    NamingTarget::Partner => ids.push(partner.id),
+                },
                 _ => {}
             }
             return ids;
@@ -1668,11 +1763,33 @@ impl CampaignState {
                 .and_then(|a| a.quiz_sub.clone())
                 .unwrap_or_else(|| Frame::filled([16, 24, 56, 255]));
             let preview: Option<SpeciesInfo> = match &quiz.phase {
-                QuizPhase::Reveal { starter, .. } => Some(*starter),
-                QuizPhase::ChooseHero { cursor, .. } => HERO_CANDIDATES.get(*cursor).copied(),
+                QuizPhase::Reveal {
+                    nature,
+                    starter,
+                    page,
+                } => {
+                    let desc_len = self
+                        .rom_quiz
+                        .as_ref()
+                        .map_or(0, |rq| rq.nature_descriptions[*nature].len());
+                    if *page >= desc_len {
+                        Some(*starter)
+                    } else {
+                        None
+                    }
+                }
                 QuizPhase::Partner {
                     candidates, cursor, ..
                 } => candidates.get(*cursor).copied(),
+                QuizPhase::Naming {
+                    starter,
+                    partner,
+                    target,
+                    ..
+                } => Some(match target {
+                    NamingTarget::Hero => *starter,
+                    NamingTarget::Partner => *partner,
+                }),
                 _ => None,
             };
             if let Some(sp) = preview {
@@ -1798,44 +1915,32 @@ impl CampaignState {
                     text.render_dialogue(&mut frame, None, &prompt, None, 0);
                 }
                 QuizPhase::Gender { cursor, .. } => {
-                    let lines = ["Are you a boy or a girl?", "Boy", "Girl"];
+                    let prompt = self
+                        .rom_quiz
+                        .as_ref()
+                        .map_or("Are you a boy or a girl?", |rq| rq.gender_prompt.as_str());
+                    let lines = [prompt, "Boy", "Girl"];
                     text.render_box(&mut frame, (16, 40, 224, 96), &lines, Some(*cursor + 1));
                 }
                 QuizPhase::Reveal {
                     nature,
-                    gender,
                     starter,
-                    cursor,
+                    page,
                 } => {
-                    let g_str = if *gender == 0 { "Boy" } else { "Girl" };
-                    let l0 = format!("You seem to be {}! ({g_str})", NATURE_NAMES[*nature]);
-                    let l1 = format!("You match {} (#{:03})!", starter.name, starter.id);
-                    let l2 = format!("Yes, play as {}", starter.name);
-                    let lines = [
-                        l0.as_str(),
-                        l1.as_str(),
-                        l2.as_str(),
-                        "No, choose another hero",
-                    ];
-                    text.render_box(&mut frame, (12, 32, 232, 116), &lines, Some(*cursor + 2));
-                }
-                QuizPhase::ChooseHero { cursor, .. } => {
-                    const WINDOW: usize = 5;
-                    let start = cursor
-                        .saturating_sub(WINDOW / 2)
-                        .min(HERO_CANDIDATES.len().saturating_sub(WINDOW));
-                    let end = (start + WINDOW).min(HERO_CANDIDATES.len());
-                    let mut rows = vec![String::from("Choose your hero Pokemon:")];
-                    for c in &HERO_CANDIDATES[start..end] {
-                        rows.push(format!("{} (#{:03})", c.name, c.id));
-                    }
-                    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-                    text.render_box(
-                        &mut frame,
-                        (12, 20, 232, 148),
-                        &refs,
-                        Some(*cursor - start + 1),
-                    );
+                    let body = if let Some(rq) = &self.rom_quiz {
+                        let desc = &rq.nature_descriptions[*nature];
+                        if let Some(p) = desc.get(*page) {
+                            p.clone()
+                        } else {
+                            GameText::format_vars(&rq.reveal_species_msg, &[("$m0", starter.name)])
+                        }
+                    } else {
+                        format!(
+                            "You seem to be {}! You match {} (#{:03})!",
+                            NATURE_NAMES[*nature], starter.name, starter.id
+                        )
+                    };
+                    text.render_dialogue(&mut frame, None, &body, None, 0);
                 }
                 QuizPhase::Partner {
                     candidates, cursor, ..
@@ -1856,6 +1961,40 @@ impl CampaignState {
                         &refs,
                         Some(*cursor - start + 1),
                     );
+                }
+                QuizPhase::Naming {
+                    target,
+                    buffer,
+                    cursor,
+                    lowercase,
+                    ..
+                } => {
+                    let prompt = match target {
+                        NamingTarget::Hero => "What is your name?",
+                        NamingTarget::Partner => self
+                            .rom_quiz
+                            .as_ref()
+                            .map_or("What is your partner's nickname?", |rq| {
+                                rq.partner_nick_prompt.as_str()
+                            }),
+                    };
+                    let buf_line = format!("Name: {buffer}_");
+                    text.render_box(&mut frame, (12, 8, 232, 36), &[prompt, &buf_line], None);
+                    text.render_box(&mut frame, (12, 48, 232, 132), &[], None);
+                    for idx in 0..NAMING_CELL_COUNT {
+                        let col = idx % NAMING_COLS;
+                        let row = idx / NAMING_COLS;
+                        let x = 22 + col as i32 * 21;
+                        let y = 60 + row as i32 * 22;
+                        let label = naming_cell_label(idx, *lowercase);
+                        let selected = idx == *cursor;
+                        if selected {
+                            text.render_line(&mut frame, x - 6, y, ">", 6);
+                        }
+                        let colour = if selected { 6 } else { 7 };
+                        text.render_line(&mut frame, x, y, label, colour);
+                    }
+                    text.render_line(&mut frame, 22, 152, "A:Pick  B:Del  Start:OK", 7);
                 }
             }
             return frame;
@@ -2030,31 +2169,21 @@ mod tests {
     }
 
     #[test]
-    fn player_can_override_quiz_starter_and_choose_any_hero() {
+    fn reveal_advances_directly_to_partner_without_hero_override() {
         let mut camp = CampaignState::new_game(0x1234_5678);
         // 8 questions + gender -> Reveal.
         for _ in 0..9 {
             camp.tick(ButtonState::default(), btn(DsButton::A));
         }
         let suggested = match &camp.quiz.as_ref().unwrap().phase {
-            QuizPhase::Reveal { starter, .. } => *starter,
+            QuizPhase::Reveal { starter, page, .. } => {
+                assert_eq!(*page, 0);
+                *starter
+            }
             other => panic!("expected Reveal phase, got {other:?}"),
         };
 
-        // Pick "No, choose another hero" -> ChooseHero.
-        camp.tick(ButtonState::default(), btn(DsButton::Down));
-        camp.tick(ButtonState::default(), btn(DsButton::A));
-        let chosen = match &camp.quiz.as_ref().unwrap().phase {
-            QuizPhase::ChooseHero { cursor, .. } => {
-                assert_eq!(HERO_CANDIDATES[*cursor], suggested);
-                HERO_CANDIDATES[(*cursor + 1) % HERO_CANDIDATES.len()]
-            }
-            other => panic!("expected ChooseHero phase, got {other:?}"),
-        };
-        assert_ne!(chosen.id, suggested.id);
-
-        // Move to next hero and confirm -> Partner phase with chosen hero and filtered partners.
-        camp.tick(ButtonState::default(), btn(DsButton::Down));
+        // Pressing A advances directly to Partner (no ChooseHero override).
         camp.tick(ButtonState::default(), btn(DsButton::A));
         match &camp.quiz.as_ref().unwrap().phase {
             QuizPhase::Partner {
@@ -2062,21 +2191,96 @@ mod tests {
                 candidates,
                 ..
             } => {
-                assert_eq!(*starter, chosen);
+                assert_eq!(*starter, suggested);
                 assert!(
                     !candidates
                         .iter()
-                        .any(|c| c.id == chosen.id || c.primary_type == chosen.primary_type)
+                        .any(|c| c.id == suggested.id || c.primary_type == suggested.primary_type)
                 );
             }
             other => panic!("expected Partner phase, got {other:?}"),
         }
 
-        // Confirm partner -> roster[0] has chosen hero at Level 1.
+        // Confirm partner -> Naming (Hero), then confirm Hero + Partner -> roster at Level 1.
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert!(matches!(
+            camp.quiz.as_ref().unwrap().phase,
+            QuizPhase::Naming {
+                target: NamingTarget::Hero,
+                ..
+            }
+        ));
+        camp.tick(ButtonState::default(), btn(DsButton::A));
+        assert!(matches!(
+            camp.quiz.as_ref().unwrap().phase,
+            QuizPhase::Naming {
+                target: NamingTarget::Partner,
+                ..
+            }
+        ));
         camp.tick(ButtonState::default(), btn(DsButton::A));
         assert!(camp.quiz.is_none());
-        assert_eq!(camp.prog.roster[0].species, chosen.id);
+        assert_eq!(camp.prog.roster[0].species, suggested.id);
         assert_eq!(camp.prog.roster[0].level, 1);
+    }
+
+    #[test]
+    fn quiz_naming_step_edits_and_stores_hero_and_partner_names() {
+        let mut camp = CampaignState::new_game(0x1234_5678);
+        // 8 questions + gender + reveal + partner -> Naming (Hero).
+        for _ in 0..11 {
+            camp.tick(ButtonState::default(), btn(DsButton::A));
+        }
+        let (starter_name, partner_name) = match &camp.quiz.as_ref().unwrap().phase {
+            QuizPhase::Naming {
+                starter,
+                partner,
+                target: NamingTarget::Hero,
+                buffer,
+                cursor,
+                ..
+            } => {
+                assert_eq!(buffer, &default_nickname(starter.name));
+                assert_eq!(*cursor, NAMING_OK_IDX);
+                (starter.name, partner.name)
+            }
+            other => panic!("expected Naming Hero phase, got {other:?}"),
+        };
+
+        // Backspace all characters with B, then enter "ACE" and confirm with Start.
+        for _ in 0..MAX_NAME_LEN {
+            camp.tick(ButtonState::default(), btn(DsButton::B));
+        }
+        // Cursor starts at 29 (row 2, col 9). Move Up twice -> row 0, col 9 ('J').
+        camp.tick(ButtonState::default(), btn(DsButton::Up));
+        camp.tick(ButtonState::default(), btn(DsButton::Up));
+        // Move Right once -> row 0, col 0 ('A').
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::A)); // 'A'
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::A)); // 'C'
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::Right));
+        camp.tick(ButtonState::default(), btn(DsButton::A)); // 'E'
+        camp.tick(ButtonState::default(), btn(DsButton::Start));
+
+        // Now in Naming (Partner). Clear buffer with B and confirm empty -> falls back to species name.
+        assert!(matches!(
+            camp.quiz.as_ref().unwrap().phase,
+            QuizPhase::Naming {
+                target: NamingTarget::Partner,
+                ..
+            }
+        ));
+        for _ in 0..MAX_NAME_LEN {
+            camp.tick(ButtonState::default(), btn(DsButton::B));
+        }
+        camp.tick(ButtonState::default(), btn(DsButton::A)); // cursor is on OK
+        assert!(camp.quiz.is_none());
+        assert_eq!(camp.prog.roster[0].nickname, "ACE");
+        assert_eq!(camp.prog.roster[1].nickname, default_nickname(partner_name));
+        assert!(!starter_name.is_empty());
     }
 
     #[test]
@@ -2105,8 +2309,8 @@ mod tests {
     #[test]
     fn quiz_ground_mode_facilities_and_full_campaign_to_credits_work() {
         let mut camp = CampaignState::new_game(0x9876_5432);
-        // 1. Complete 8-question Personality Quiz + Gender + Reveal + Partner.
-        for _ in 0..11 {
+        // 1. Complete 8-question Personality Quiz + Gender + Reveal + Partner + Naming (Hero & Partner).
+        for _ in 0..13 {
             assert_eq!(
                 camp.tick(ButtonState::default(), btn(DsButton::A)),
                 CampaignOutcome::Stay

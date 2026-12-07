@@ -27,6 +27,12 @@ const BONUS_REC_ADDR: u32 = 0x020B_84F4;
 const CATEGORY_TABLE_ADDR: u32 = 0x020B_970C;
 const STARTER_TABLE_ADDR: u32 = 0x020B_96D8;
 const PARTNER_TABLE_ADDR: u32 = 0x020B_993C;
+const NATURE_DESC_TABLE_ADDR: u32 = 0x020B_87BC;
+const GENDER_PROMPT_MSG_ID: u32 = 0x0CB0;
+const REVEAL_SPECIES_MSG_ID: u32 = 0x0CB6;
+const PARTNER_PROMPT_MSG_ID: u32 = 0x0CB7;
+const PARTNER_NICK_PROMPT_MSG_ID: u32 = 0x0CB8;
+const QUIZ_END_MSG_ID: u32 = 0x0CB9;
 const NATURE_COUNT: usize = 13;
 const PARTNER_COUNT: usize = 10;
 
@@ -48,6 +54,12 @@ pub struct RomQuizData {
     pub categories: [u8; QUESTION_COUNT],
     pub starters: [[u16; 2]; NATURE_COUNT],
     pub partner_ids: [u16; PARTNER_COUNT],
+    pub nature_descriptions: [Vec<String>; NATURE_COUNT],
+    pub gender_prompt: String,
+    pub reveal_species_msg: String,
+    pub partner_prompt: Vec<String>,
+    pub partner_nick_prompt: String,
+    pub quiz_end_pages: Vec<String>,
 }
 
 impl RomQuizData {
@@ -90,11 +102,35 @@ impl RomQuizData {
             *slot = read_u16(arm9, ram_addr, PARTNER_TABLE_ADDR + (i as u32) * 2)?;
         }
 
+        let mut nature_descriptions: [Vec<String>; NATURE_COUNT] = Default::default();
+        for (n, slot) in nature_descriptions.iter_mut().enumerate() {
+            let msg_id = read_u16(arm9, ram_addr, NATURE_DESC_TABLE_ADDR + (n as u32) * 2)?;
+            *slot = text_id_pages(text, u32::from(msg_id))
+                .ok_or_else(|| format!("missing nature description message {msg_id}"))?;
+        }
+
+        let gender_prompt = text_id_str(text, GENDER_PROMPT_MSG_ID)
+            .ok_or_else(|| format!("missing gender prompt message {GENDER_PROMPT_MSG_ID}"))?;
+        let reveal_species_msg = text_id_str(text, REVEAL_SPECIES_MSG_ID)
+            .ok_or_else(|| format!("missing reveal species message {REVEAL_SPECIES_MSG_ID}"))?;
+        let partner_prompt = text_id_pages(text, PARTNER_PROMPT_MSG_ID)
+            .ok_or_else(|| format!("missing partner prompt message {PARTNER_PROMPT_MSG_ID}"))?;
+        let partner_nick_prompt = text_id_str(text, PARTNER_NICK_PROMPT_MSG_ID)
+            .ok_or_else(|| format!("missing partner nick prompt {PARTNER_NICK_PROMPT_MSG_ID}"))?;
+        let quiz_end_pages = text_id_pages(text, QUIZ_END_MSG_ID)
+            .ok_or_else(|| format!("missing quiz end message {QUIZ_END_MSG_ID}"))?;
+
         Ok(Self {
             questions,
             categories,
             starters,
             partner_ids,
+            nature_descriptions,
+            gender_prompt,
+            reveal_species_msg,
+            partner_prompt,
+            partner_nick_prompt,
+            quiz_end_pages,
         })
     }
 }
@@ -151,6 +187,11 @@ fn parse_question(
 fn text_id_str(text: &GameText, id: u32) -> Option<String> {
     let idx = id.checked_sub(1)? as usize;
     Some(text.message(idx)?.replace('\n', " "))
+}
+
+fn text_id_pages(text: &GameText, id: u32) -> Option<Vec<String>> {
+    let idx = id.checked_sub(1)? as usize;
+    text.message_pages(idx).map(<[String]>::to_vec)
 }
 
 fn ram_off(len: usize, ram_addr: u32, ptr: u32, size: usize) -> Result<usize, String> {
