@@ -26,6 +26,7 @@ mod menus;
 mod options;
 mod save;
 mod scene;
+mod scripts;
 mod text;
 mod title;
 mod walk;
