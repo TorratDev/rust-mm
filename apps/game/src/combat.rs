@@ -134,18 +134,15 @@ impl Tables {
     }
 }
 
-/// The log lines of an attack, from the wild monsters before and after it: each one that lost
-/// HP is hit, each one gone is defeated. Monsters stand still during an attack, so a monster is
-/// matched by its tile and species. Empty when nothing changed.
+/// The log lines of an attack or turn, from the wild monsters before and after it: each one that
+/// lost HP is hit, each one gone is defeated. Monsters are paired by exact tile first, then by
+/// nearest same-species within `PAIR_RANGE`. Empty when nothing changed.
 // shortcut: the ROM's message strings are not read (their ids are not traced), so the lines
 // are placeholders and a monster is named by its species number.
 pub fn attack_messages(before: &[Monster], after: &[Monster]) -> Vec<String> {
     let mut lines = Vec::new();
-    for m in before {
+    for (m, now) in pair(before, after) {
         let name = format!("Monster {}", m.info.species);
-        let now = after
-            .iter()
-            .find(|a| a.pos == m.pos && a.info.species == m.info.species);
         match now {
             None => lines.push(format!("{name} was defeated!")),
             Some(a) if a.info.hp < m.info.hp => {
@@ -157,16 +154,15 @@ pub fn attack_messages(before: &[Monster], after: &[Monster]) -> Vec<String> {
     lines
 }
 
-/// The monsters of `before` that are still in `after` with less HP: the ones to play a hit on.
+/// The `before` tiles of the monsters that are still in `after` with less HP: the ones to play a
+/// hit on.
 pub fn hit_tiles(before: &[Monster], after: &[Monster]) -> Vec<(i16, i16)> {
-    before
-        .iter()
-        .filter(|m| {
-            after.iter().any(|a| {
-                a.pos == m.pos && a.info.species == m.info.species && a.info.hp < m.info.hp
-            })
+    pair(before, after)
+        .into_iter()
+        .filter_map(|(m, now)| match now {
+            Some(a) if a.info.hp < m.info.hp => Some(m.pos),
+            _ => None,
         })
-        .map(|m| m.pos)
         .collect()
 }
 
@@ -252,33 +248,48 @@ fn status_messages(who: &str, before: &EntityInfo, after: &EntityInfo) -> Vec<St
         .collect()
 }
 
-/// Pairs each monster of `before` with its match in `after`: the nearest of the same species
-/// within `PAIR_RANGE` tiles, not matched twice. `None` when it is gone.
+/// Pairs each monster of `before` with its match in `after`: exact tile and species first, then
+/// the nearest untaken monster of the same species within `PAIR_RANGE` tiles. `None` when it is
+/// gone.
 fn pair<'a>(
     before: &'a [Monster],
     after: &'a [Monster],
 ) -> Vec<(&'a Monster, Option<&'a Monster>)> {
     let mut taken = vec![false; after.len()];
+    let mut matched = vec![None; before.len()];
     let dist = |a: (i16, i16), b: (i16, i16)| {
         i32::from(a.0.abs_diff(b.0)).max(i32::from(a.1.abs_diff(b.1)))
     };
+    for (i, b) in before.iter().enumerate() {
+        if let Some((j, _)) = after
+            .iter()
+            .enumerate()
+            .find(|(j, a)| !taken[*j] && a.pos == b.pos && a.info.species == b.info.species)
+        {
+            taken[j] = true;
+            matched[i] = Some(j);
+        }
+    }
+    for (i, b) in before.iter().enumerate() {
+        if matched[i].is_some() {
+            continue;
+        }
+        let best = after
+            .iter()
+            .enumerate()
+            .filter(|(j, a)| {
+                !taken[*j] && a.info.species == b.info.species && dist(a.pos, b.pos) <= PAIR_RANGE
+            })
+            .min_by_key(|(_, a)| dist(a.pos, b.pos));
+        if let Some((j, _)) = best {
+            taken[j] = true;
+            matched[i] = Some(j);
+        }
+    }
     before
         .iter()
-        .map(|b| {
-            let best = after
-                .iter()
-                .enumerate()
-                .filter(|(j, a)| {
-                    !taken[*j]
-                        && a.info.species == b.info.species
-                        && dist(a.pos, b.pos) <= PAIR_RANGE
-                })
-                .min_by_key(|(_, a)| dist(a.pos, b.pos));
-            if let Some((j, _)) = best {
-                taken[j] = true;
-            }
-            (b, best.map(|(j, _)| &after[j]))
-        })
+        .enumerate()
+        .map(|(i, b)| (b, matched[i].map(|j| &after[j])))
         .collect()
 }
 
@@ -471,5 +482,50 @@ mod tests {
         assert_eq!(lines, vec!["Monster 7 is burned!"]);
         let (_, lines) = monster_acts((&[], &[]), (&[burned], &[calm]));
         assert_eq!(lines, vec!["Monster 7 is no longer burned."]);
+    }
+
+    #[test]
+    fn a_walking_wild_monster_is_not_logged_as_defeated() {
+        let walker = mon((8, 5), 7, 30);
+        let moved_one = mon((7, 5), 7, 30);
+        let moved_two = mon((6, 5), 7, 30);
+        assert!(
+            attack_messages(
+                std::slice::from_ref(&walker),
+                std::slice::from_ref(&moved_one)
+            )
+            .is_empty()
+        );
+        assert!(hit_tiles(std::slice::from_ref(&walker), &[moved_one]).is_empty());
+        assert!(
+            attack_messages(
+                std::slice::from_ref(&walker),
+                std::slice::from_ref(&moved_two)
+            )
+            .is_empty()
+        );
+        assert!(hit_tiles(&[walker], &[moved_two]).is_empty());
+    }
+
+    #[test]
+    fn a_walking_wild_monster_that_took_damage_logs_damage_not_defeat() {
+        let before = mon((8, 5), 7, 30);
+        let after = mon((7, 5), 7, 22);
+        assert_eq!(
+            attack_messages(std::slice::from_ref(&before), std::slice::from_ref(&after)),
+            vec!["Monster 7 took 8 damage."]
+        );
+        assert_eq!(hit_tiles(&[before], &[after]), vec![(8, 5)]);
+    }
+
+    #[test]
+    fn defeated_monster_does_not_steal_adjacent_same_species_match() {
+        let before = [mon((3, 3), 7, 30), mon((4, 3), 7, 10)];
+        let after = [mon((4, 3), 7, 10)];
+        assert_eq!(
+            attack_messages(&before, &after),
+            vec!["Monster 7 was defeated!"]
+        );
+        assert!(hit_tiles(&before, &after).is_empty());
     }
 }
