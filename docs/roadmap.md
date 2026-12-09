@@ -4,6 +4,8 @@
 
 Approach: reverse engineer the original game, understand its data and mechanics, and reimplement them in a portable engine. Use Ghidra (driven through ghidra-cli) to speed up investigation, not to generate the whole port automatically.
 
+**Status:** Current project status is tracked in the [epic issues](https://github.com/TorratDev/rust-mm/issues?q=label%3Aepic) and [GitHub Releases](https://github.com/TorratDev/rust-mm/releases).
+
 ## Language decision
 - **Rust (stable, edition 2024)** for engine, simulation and tools. Chosen over C++ for cargo, memory-safe binary parsers, and easy enforcement of a pure simulation crate.
 - Go rejected: SDL needs cgo (painful cross-compiles/Windows builds); GC pauses can cause frame stutter.
@@ -112,29 +114,6 @@ Milestone: understand the execution model and major subsystems.
 - Use ghidra-cli for function search, xrefs, decompilation and notes; record evidence in `docs/re/` (V9: REA replaced).
 - Glossary of structures/functions, separating verified findings from hypotheses.
 - Reverse engineer each subsystem when its implementation becomes necessary.
-
-### Phase 3 status (2026-10-15)
-Where the Ghidra work on Blue stands, so any session can pick up from here. Details live in [`docs/re/`](re/), [`docs/formats/save.md`](formats/save.md), [`docs/symbols.md`](symbols.md) and [`docs/verification.md`](verification.md).
-
-Done:
-- V4 (save media and format), V6 (4 shared tables, 2 routine constants), V7 (scripted retail trace, `verification/v7-trace/`), V8 (all overlays mapped).
-- RNG (#47): all three generators, seeding, dungeon seed chain; bit-exact Rust port in `rescue-sim` (`crates/sim/src/rng.rs`).
-- Execution model and overlays (#44), dungeon and entity structs (#46), turn loop and V7 trigger (#49), floor-generation entry and RNG order (#48), combat (#50), save format (#53).
-- Tooling: ghidra-cli workflow, `tools/ghidra/Rescue*.java`, `RescueApplySymbols.java` driven by `symbols.md`.
-- V9 done: REA replaced by ghidra-cli.
-- #43 glossary: [`glossary.md`](glossary.md) has structs, fields, functions, globals and an enum table.
-
-Partly done:
-- RNG leftovers ([`re/rng.md`](re/rng.md)): the Mersenne Twister has two callers, `0200D4DC` (mail-record builder) and `0206C6E4` (personality test). The 16-bit generator is `OtherRandom16` at `02023B9C` (`state * 109 + 1021`, state `gOtherRngState` `020E03F4`); its 20 `OtherRandInt` call sites are not yet classified, and there is no emulator check.
-- Turn loop: name the three end-of-turn functions ([`re/turns.md`](re/turns.md)).
-- #53: locate the quicksave sector.
-
-Not started:
-- #45 input and resource loading (`REG_KEYINPUT` `0x04000130`, file-system open calls).
-
-Rust floor generator (`crates/sim/src/floor.rs`), checked step by step against `verification/v7-trace/floor_stages.py` (RNG state and arguments at 26 checkpoints):
-- Done: map, reset, step 1 (grid bounds).
-- Next: the other layout generators (cases 3-7, 9, 10 and the fixed rooms; tracker [#111](https://github.com/TorratDev/rust-mm/issues/111)), then the whole-floor golden test (#110). Steps 1 to 13, the cleanup and spawn passes are ported. The plan is in [`re/dungeon-generation.md`](re/dungeon-generation.md), "Reimplementation, step by step".
 
 
 ## Phase 4 — Build the native engine

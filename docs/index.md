@@ -3,15 +3,17 @@
 Start here. This folder is an [Obsidian](https://obsidian.md) vault: open `docs/` as the vault. The same notes read normally on GitHub, so links use standard Markdown, not `[[wikilinks]]`.
 
 ## Plan and status
-- [Roadmap](roadmap.md): goal, phases, verification gates, current Phase 3 status.
+- **Status:** tracked in the [epic issues](https://github.com/TorratDev/rust-mm/issues?q=label%3Aepic) and [GitHub Releases](https://github.com/TorratDev/rust-mm/releases).
+- [Roadmap](roadmap.md): goal, engineering principles, phases, and verification gates.
 - [Verification log](verification.md): one entry per assumption (V1–V9), with evidence.
 - [Plans](plans/README.md): one note per plan or decision that is too big for the roadmap.
 
 ## Reverse engineering (Blue)
-- [Symbols](symbols.md): Blue function table, the universe for the coverage map.
-- [Execution model](re/execution-model.md), [turns](re/turns.md), [combat](re/combat.md), [RNG](re/rng.md), [structs](re/structs.md), [dungeon generation](re/dungeon-generation.md), [ground BPC](re/ground-bpc.md), [visibility](re/visibility.md) (what the leader sees and what the map reveals), [items](re/items.md) (pickup, use, throw, held items, traps, shops).
-- [Ghidra setup](ghidra-setup.md) and [references](references.md).
-- [Blue vs Red](blue-vs-red.md): where the Red decomp is a hypothesis and where it is verified.
+- **Workflow & reference:** [Symbols](symbols.md), [Glossary](glossary.md), [Workflow](re/workflow.md), [Symbol naming](re/symbol-naming.md), [Probe environment](re/probe-environment.md), [Note template](re/note-template.md), [Ghidra setup](ghidra-setup.md), [References](references.md), [Blue vs Red](blue-vs-red.md).
+- **Execution, I/O, UI & text:** [Execution model](re/execution-model.md), [I/O, screens & file loading](re/io.md), [UI screens](re/ui-screens.md), [Text engine](re/text-engine.md), [Sprite animations](re/sprite-anims.md), [Data tables](re/data-tables.md).
+- **Ground mode, scripts & story:** [Ground BPC](re/ground-bpc.md), [Ground mode](re/ground-mode.md), [Script engine](re/scripts.md), [Script opcodes](re/script-opcodes.md), [Story flags](re/story-flags.md), [Missions & mail](re/missions.md).
+- **Dungeon simulation:** [Structs](re/structs.md), [RNG](re/rng.md), [Turns](re/turns.md), [Visibility](re/visibility.md), [Combat](re/combat.md), [Move effects](re/move-effects.md), [Status effects](re/status.md), [AI](re/ai.md), [Items, traps & shops](re/items.md), [Progression](re/progression.md) (level-up, moves, recruiting, friend areas, IQ, evolution, quiz).
+- **Floor generation:** [Dungeon generation](re/dungeon-generation.md), [Outer ring (case 3)](re/outer-ring-floor.md), [Layout cases 4, 6, 7](re/layout-cases-4-6-7.md), [Layout cases 5, 9](re/layout-cases-5-9.md), [Outer rooms (case 10)](re/layout-case-10.md), [Fixed rooms](re/fixed-rooms.md).
 
 ## File formats
 - [Golden-trace format](golden-traces.md): versioned JSON Lines spec for the per-turn retail trace (#54).
