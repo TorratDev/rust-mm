@@ -1,4 +1,4 @@
-# Golden-trace format (schema v2)
+# Golden-trace format (schema v3)
 
 A golden trace is the game's state, read from a scripted retail run, once per turn. `pmd-sim` replays the same inputs, and the harness diffs the two turn by turn. The capture scripts (#55) write these files, and `trace-harness` (#56) reads them. This page is the one format both agree on. The Rust types and the reader are in [`crates/trace`](../crates/trace) (crate `rescue-trace`).
 
@@ -15,7 +15,7 @@ Traces are language-neutral fixtures: the capture side may be Lua or Python, the
 
 | Key | Type | Meaning | Source |
 |-----|------|---------|--------|
-| `schemaVersion` | integer | `2` for this version. | this page |
+| `schemaVersion` | integer | `3` for this version. | this page |
 | `rom.sha1` | string | SHA-1 of the ROM file, 40 lowercase hex digits. The trace is valid only for this dump. | [`supported-dumps.md`](supported-dumps.md) |
 | `emulator.name` | string | Capture emulator, for example `DeSmuME (py-desmume)`. | the capture script |
 | `emulator.version` | string | Emulator version, exactly as it reports itself. | the capture script |
@@ -43,6 +43,8 @@ Traces are language-neutral fixtures: the capture side may be Lua or Python, the
 | `tilesSha256` | string | First 16 lowercase hex digits of SHA-256 over the tile grid (35,840 bytes). Stands in for floor state (see Not dumped). See the note below. | dungeon `+0x34B8`, `tiles[32][56]`, 0x14 bytes each, [`re/structs.md`](re/structs.md#dungeon-struct) and [`re/structs.md`](re/structs.md#tile) |
 | `actions` | array of action records | The leader's actions chosen during this turn, in order. Empty when the leader does not act. Required in every row. | leader info, see [Action record](#action-record) |
 | `items` | object or absent | The item state: `money`, `bag` (20 slots), `held` (one per team slot), `floor` (64 slots, each with `x`, `y` and `item`) and `numItems`. An empty slot is `null`. Absent means not captured, and the row is not compared on items. See [Item state](#item-state-559). | bag `+0x000` and money `+0x234` of the team inventory, held `info+0x5A`, floor `gDungeon+0x113B4`, `numItems` `gDungeon+0x3424` ([`re/items.md`](re/items.md)) |
+| `traps` | array of trap objects or absent | Active floor traps (up to 64), each `{ x, y, id, flags, visible }`. Absent when not captured. | `gDungeon+0x114B4` (`traps[64]`, `type == 2`), `info` at `gDungeon+0x3426 + 2*i` ([`re/structs.md`](re/structs.md#moves-items-and-inventory)) |
+| `stairs` | `{ x, y }` or absent | Stairs position on the floor. Absent when unset (`-1`) or not captured. | `gDungeon+0xC0BC`, `+0xC0BE` (`s16`), [`re/structs.md`](re/structs.md#dungeon-struct) |
 
 `gDungeon` (`020E0788`, [`re/structs.md`](re/structs.md#dungeon-struct)) is the dungeon pointer that every dungeon offset above is relative to. The trigger that writes a row is `RunFractionalTurn_Async`, at `ov_0001::021411BC` (`TRIGGER` in [`verification/v7-trace/retail_trace.py`](../verification/v7-trace/retail_trace.py); V7 in [`verification.md`](verification.md#v7--scriptable-ds-emulator-for-ram-and-rng-dumps)).
 
@@ -50,13 +52,16 @@ Traces are language-neutral fixtures: the capture side may be Lua or Python, the
 
 | Key | Type | Meaning | RAM source |
 |-----|------|---------|------------|
-| `type` | u32 | Entity type; 0 means no entity. | entity `+0x00`, `EntityIsValid`, [`re/structs.md`](re/structs.md#entity) |
+| `type` | u32 | Entity type; 0 means no entity, 1 monster, 2 trap, 3 item. | entity `+0x00`, `EntityIsValid` (`ov_0001::02142ae4`), [`re/structs.md`](re/structs.md#entity) |
 | `x`, `y` | s16 | Position. | entity `+0x04`, `+0x06`, [`re/structs.md`](re/structs.md#entity) |
 | `species` | s16 | Species ID. | info `+0x02` (`id`), [`re/structs.md`](re/structs.md#entity-info) |
 | `level` | u8 | Level. | info `+0x09`, [`re/structs.md`](re/structs.md#entity-info) |
 | `hp` | s16 | Current HP. | info `+0x0E`, [`re/structs.md`](re/structs.md#entity-info) |
 | `maxHp` | s16 | Max HP stat. | info `+0x10`, [`re/structs.md`](re/structs.md#entity-info) |
-| `speedStage` | u32 | Speed stage. The width is what `retail_trace.py` reads; `re/structs.md` gives no width. | info `+0xE0`, [`re/structs.md`](re/structs.md#entity-info) |
+| `speedStage` | s32 | Speed stage (clamped `0..=4`). | info `+0xE0`, `CalcSpeedStage` (`ov_0001::02181e58`), [`re/structs.md`](re/structs.md#entity-info) |
+| `belly` | object or absent | `{ whole, frac, maxWhole, maxFrac, empty }`. | info `+0x10E`, `+0x110` (`belly` s16/s16), `+0x112`, `+0x114` (`maxBelly` s16/s16), `+0x118` (`bellyEmpty` bool), [`re/structs.md`](re/structs.md#entity-info) |
+| `statuses` | object or absent | Status bytes, turn counters, and `speedUpCounters` / `speedDownCounters` (`[u8; 5]`). | info `+0x99..+0xED`, `TickStatusAndHealthRegen` (`ov_0001::02185c70`), [`re/structs.md`](re/structs.md#entity-info) |
+| `moves` | array of 4 or absent | Four move slots, each `{ flags, flags2, id, pp, ginseng }`. | info `+0xF4 + 6*i`, `InitPokemonMove` (`0200b568`), [`re/structs.md`](re/structs.md#moves-items-and-inventory) |
 
 ### Action record
 
@@ -86,7 +91,7 @@ A `param` or source outside those is an `ActionError` with its position, not a s
 
 **Matching records to rows.** A row is written when `RunFractionalTurn_Async` starts. The leader's action records of that call come after the row and before the next row, so each record belongs to the last row written. No frame or counter key is needed to match them. A record does not copy `fractionalTurn`, because the game can reset that value during the turn.
 
-**Floor state.** In this version, floor state is `tilesSha256` only. Other floor fields (stairs, traps, items) are not in the row yet.
+**Floor state.** In v1 and v2, floor state was `tilesSha256` only. Version 3 adds `traps` and `stairs` as optional row fields (`items` was added in v2).
 
 **Inventory.** Not captured in v1. The row has no `inventory` key, because rows reject unknown keys (see below). The layout of the team inventory is not yet a verified struct in [`re/structs.md`](re/structs.md#moves-items-and-inventory). A later schema version adds it.
 
@@ -111,17 +116,22 @@ Which row fields a replay compares, and why. The list is `SKIPPED_FIELDS` in [`a
 | `tilesSha256` | skipped | A hash over the tile grid; the comparison is per field. |
 | entity `type` | skipped | Entity kind; the snapshot does not store it. |
 | entity `speedStage` | skipped | Speed stage; the snapshot's entity info leaves it out. |
+| entity `belly` | skipped | Captured in v3; not yet compared by `compare_row`. |
+| entity `statuses` | skipped | Captured in v3; not yet compared by `compare_row`. |
+| entity `moves` | skipped | Captured in v3; not yet compared by `compare_row`. |
+| `traps` | skipped | Captured in v3; not yet compared by `compare_row`. |
+| `stairs` | skipped | Captured in v3; not yet compared by `compare_row`. |
 
 **Floor-item restore (#556):** `rescue-emu-probe` dumps `items` (`money`, `bag`, `held`, `floor`, `numItems`) in every row, and `start::state_from_row` seeds the sim's `ItemsSnapshot` from row 1 when `row.items` is present. `replay_items` additionally loads `itempara`, `money_values` (`02091FA8`), `UseParams`, and `ThrowParams` from the ROM so money, pickup, drop, use, and throw paths match retail. See [`re/rng.md`](re/rng.md#during-a-floor-351) P4.
 
 ## Validation
 
-A reader for version 2 must reject the file if any of these hold:
+A reader for version 3 must reject the file if any of these hold:
 
-- the first non-blank line is not a header, or its `schemaVersion` is not `2`;
+- the first non-blank line is not a header, or its `schemaVersion` is not `3`;
 - `rom.sha1`, `tilesSha256` or `initialSeed.bytes` has the wrong length or is not lower-case hex (for `initialSeed.bytes`, 12 digits);
 - `initialSeed.source` is not 8 hex digits;
-- `wild` has more than 16 entries;
+- `wild` has more than 16 entries, or `traps` has more than 64 entries;
 - an input line has a non-numeric frame, no keys, or an unknown key;
 - a row or header has an unknown key, or a field has the wrong type. Unknown keys are an error, not ignored, so a new field cannot slip past an old reader;
 - a row has no `actions` key;
@@ -132,7 +142,7 @@ The Rust reader (`rescue_trace::read_trace`) checks all of these. The writer (`w
 ## Versioning
 
 - `schemaVersion` is an integer. Any change to the header or row keys is a new version. Readers reject versions they do not know; they do not guess.
-- Version 2 readers reject version 1 files. A v1 row has no `actions` key, and v2 requires it. Capture and harness tools move to a new version together.
+- Version 3 readers reject version 1 and version 2 files (`TraceError::UnsupportedSchema`). Capture and harness tools move to a new version together.
 - Changing what a field means, or its width, is also a new version. The same name with new meaning is not allowed.
 
 ## Reproducibility
@@ -143,20 +153,31 @@ Byte-for-byte equality of two files needs one writer. The rows are equal as pars
 
 ## Status
 
-- The format is written and the reader is in `crates/trace`. `rescue-trace-harness capture` (on `dust-headless`, #661) writes the complete trace — header, rows with `actions`, and an in-process read-back check with `rescue_trace::read_trace` (see [`scripts/README.md`](../scripts/README.md)). The historical Python capture script (`scripts/capture_golden.py` / `retail_trace.py`) was removed in #666.
-- `items` is captured in `rescue-emu-probe` (`#556`) and validated by `apps/trace-harness/tests/items_trace.rs`. Older traces without `items` remain valid (`items` is optional).
+- The format is at schema v3 and the reader is in `crates/trace`. `rescue-trace-harness capture` (on `dust-headless`, #661) writes the complete trace — header, rows with `actions`, `items`, `traps`, `stairs`, and per-entity `belly`, `statuses`, `moves` — and an in-process read-back check with `rescue_trace::read_trace` (see [`scripts/README.md`](../scripts/README.md)). The historical Python capture script (`scripts/capture_golden.py` / `retail_trace.py`) was removed in #666.
+- `items` is captured in `rescue-emu-probe` (`#556`) and validated by `apps/trace-harness/tests/items_trace.rs`.
 - `initialSeed` is read from `027FFCF4` in the power-on run, at the first frame where it is set before any input.
-- The field widths for `type` and `speedStage` follow the v1 schema; they are not confirmed against the struct layout.
+- The field widths for `type` (`u32`) and `speedStage` (`s32`) are confirmed against Blue's ARM9 / `ov_0001` (`EntityIsValid`, `CalcSpeedStage`) in [`re/structs.md`](re/structs.md).
 
 ## Not dumped
 
-These fields are not in v1 rows. Each is either out of the schema or not documented in `re/` yet, and a capture does not read it:
+These fields are not in v3 rows. Each is either out of the schema or not documented in `re/` yet, and a capture does not read it:
 
-- Team inventory, and the floor items, traps and stairs (floor state is `tilesSha256` only).
 - The meaning of each action `id` and `param`. The ids are recorded raw; the schema names none of them.
-- Entity info fields other than `species`, `level`, `hp`, `maxHp` and `speedStage`, including the statuses, moves and types. Their offsets are documented in [`re/structs.md`](re/structs.md#entity-info), but the schema has no key for them yet.
+- Entity info fields other than `species`, `level`, `hp`, `maxHp`, `speedStage`, `belly`, `statuses` and `moves` (such as `types`, `abilities`, `exp`, `iq` and `tactic`).
 - The Mersenne Twister state (`sStateArray`, `sStateIndex`) and the 16-bit generator in `other_random.c`, whose use is not known yet ([`re/rng.md`](re/rng.md)).
 - Save data, sound and graphics. Not part of the game state a trace records.
+
+## Schema v3 emulator check (#352)
+
+Two repeat captures of `verification/v7-trace/movement_inputs.txt` (`--frames 1700`, `--scenario movement`) on `dust-headless` (`b9052c9`) from the Tiny Woods F1 state produced 43 rows each and matched byte-for-byte (`sha256` `b375aeb4cf709d7e2e65627d24a085a8ba3b0e2c5249c06c5947e1e1765e6b58`), passing `rescue_trace::read_trace`:
+
+- `type`: `1` (`u32`, monster entity).
+- `speedStage`: `1` (`s32`, normal speed).
+- `belly`: leader starts at `{ whole: 100, frac: 0, maxWhole: 100, maxFrac: 0, empty: false }` on row 1 and decreases to `{ whole: 99, frac: 100, ... }` by row 43.
+- `statuses`: all 29 status bytes and turn/speed counters decoded cleanly (`0` at floor start).
+- `moves`: 4 slots per entity; leader and wild monsters show active slots (`flags: 5`) with valid move IDs and PP, and `0` in unused slots.
+- `stairs`: `{ x: 23, y: 8 }` (within the 56 × 32 grid).
+- `traps`: `[]` on Tiny Woods F1 (no traps spawned on floor 1).
 
 ## Capture tool (`rescue-trace-harness capture`, #661)
 

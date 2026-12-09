@@ -346,6 +346,8 @@ mod tests {
             frame: 99,
             actions: Vec::new(),
             items: None,
+            traps: None,
+            stairs: None,
         }
     }
 
@@ -358,7 +360,10 @@ mod tests {
             level: 7,
             hp,
             max_hp: 30,
-            speed_stage: 6,
+            speed_stage: 1,
+            belly: None,
+            statuses: None,
+            moves: None,
         }
     }
 
@@ -498,7 +503,10 @@ mod tests {
             level: 7,
             hp: 20,
             max_hp: 30,
-            speed_stage: 6,
+            speed_stage: 1,
+            belly: None,
+            statuses: None,
+            moves: None,
         });
         let mut state = state_from_row(&row, Some(&props)).expect("row on the chain");
         let outcome = state.step(Command::Move(dir));

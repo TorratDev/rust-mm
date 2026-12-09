@@ -40,7 +40,10 @@ fn row(actions: Vec<Action>) -> TurnRow {
                 level: 7,
                 hp: 20,
                 max_hp: 30,
-                speed_stage: 6,
+                speed_stage: 1,
+                belly: None,
+                statuses: None,
+                moves: None,
             }),
             None,
             None,
@@ -51,6 +54,8 @@ fn row(actions: Vec<Action>) -> TurnRow {
         frame: 1,
         actions,
         items: None,
+        traps: None,
+        stairs: None,
     }
 }
 

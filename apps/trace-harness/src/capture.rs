@@ -1,4 +1,4 @@
-//! `rescue-trace-harness capture`: records a golden trace (schema v2, docs/golden-traces.md)
+//! `rescue-trace-harness capture`: records a golden trace (schema v3, docs/golden-traces.md)
 //! from the retail ROM on the dust emulator. Port of `scripts/capture_golden.py` and
 //! `verification/v7-trace/retail_trace.py` (#661).
 //!
@@ -35,7 +35,7 @@ use rescue_nds::rom::{Sha1, identify_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = rescue_trace::SCHEMA_VERSION;
 /// After the call that chooses one leader action (overlay 1, #367).
 pub const ACTION_HOOK: u32 = 0x0214_10D4;
 pub const SEED_LEN: u32 = 6;
