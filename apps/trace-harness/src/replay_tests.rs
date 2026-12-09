@@ -65,7 +65,10 @@ fn row(x: i16, frame: u64, actions: Vec<Action>) -> TurnRow {
                 level: 7,
                 hp: 20,
                 max_hp: 30,
-                speed_stage: 6,
+                speed_stage: 1,
+                belly: None,
+                statuses: None,
+                moves: None,
             }),
             None,
             None,
@@ -76,6 +79,8 @@ fn row(x: i16, frame: u64, actions: Vec<Action>) -> TurnRow {
         frame,
         actions,
         items: None,
+        traps: None,
+        stairs: None,
     }
 }
 
@@ -308,7 +313,10 @@ fn row_of(snapshot: &Snapshot, actions: Vec<Action>, frame: u64) -> TurnRow {
                 level: leader.info.level,
                 hp: leader.info.hp,
                 max_hp: leader.info.max_hp,
-                speed_stage: 6,
+                speed_stage: 1,
+                belly: None,
+                statuses: None,
+                moves: None,
             }),
             None,
             None,
@@ -319,6 +327,8 @@ fn row_of(snapshot: &Snapshot, actions: Vec<Action>, frame: u64) -> TurnRow {
         frame,
         actions,
         items: Some(items_row(&d.items)),
+        traps: None,
+        stairs: None,
     }
 }
 

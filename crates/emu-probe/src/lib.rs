@@ -59,8 +59,13 @@ pub const TILES_LEN: u32 = 56 * 32 * 0x14;
 /// Team (4) and wild (16) entity pointer arrays in the dungeon struct.
 pub const TEAM: u32 = 0x11314;
 pub const WILD: u32 = 0x11324;
+/// Entity +0x20 is `isVisible` (`u8`).
+pub const ENTITY_VISIBLE: u32 = 0x20;
 /// Entity +0x70 is the info pointer.
 pub const ENTITY_INFO: u32 = 0x70;
+/// Start of the entity info status/speed/moves/belly block (`+0x99..+0x119`).
+const INFO_V3_BASE: u32 = 0x99;
+const INFO_V3_LEN: u32 = 0x80;
 /// Pointer to the team inventory struct (`gTeamInventoryRef`).
 pub const INV_PTR: u32 = 0x020D_ECF8;
 /// Money offset inside the team inventory (`s32`).
@@ -75,6 +80,12 @@ pub const FLOOR_ITEMS: u32 = 0x3364;
 pub const ITEM_ENTS: u32 = 0x113B4;
 pub const FLOOR_ITEM_SLOTS: usize = 64;
 const ENTITY_TYPE_ITEM: u32 = 3;
+/// Stairs spawn position (`s16 x, s16 y`, `-1` when unset) in the dungeon struct.
+pub const STAIRS_SPAWN: u32 = 0xC0BC;
+/// Trap entity pointer array (`64 * 4` bytes) in the dungeon struct.
+pub const TRAPS: u32 = 0x114B4;
+pub const TRAP_SLOTS: usize = 64;
+const ENTITY_TYPE_TRAP: u32 = 2;
 
 /// The global LCG multiplier: `s = s * LCG_MUL + 1` (docs/re/rng.md).
 pub const LCG_MUL: u32 = 0x5D58_8B65;
@@ -349,19 +360,135 @@ impl Ram {
     }
 }
 
+fn block_u8(block: &[u8], info_off: u32) -> u8 {
+    block
+        .get((info_off - INFO_V3_BASE) as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn block_u16(block: &[u8], info_off: u32) -> u16 {
+    let i = (info_off - INFO_V3_BASE) as usize;
+    block
+        .get(i..i + 2)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
+}
+
+fn block_s16(block: &[u8], info_off: u32) -> i16 {
+    block_u16(block, info_off) as i16
+}
+
+fn block_s32(block: &[u8], info_off: u32) -> i32 {
+    let i = (info_off - INFO_V3_BASE) as usize;
+    block
+        .get(i..i + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, i32::from_le_bytes)
+}
+
+fn block_arr5(block: &[u8], info_off: u32) -> [u8; 5] {
+    let i = (info_off - INFO_V3_BASE) as usize;
+    block
+        .get(i..i + 5)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; 5])
+}
+
 /// An entity's row fields, or `None` when `ptr` is 0 or the entity is not valid (type 0).
 pub fn entity(ram: &Ram, ptr: u32) -> Result<Option<Value>> {
     if ptr == 0 || ram.u32(ptr)? == 0 {
         return Ok(None); // EntityIsValid: type != 0
     }
     let info = ram.u32(ptr + ENTITY_INFO)?;
+    let block = ram.bytes(info + INFO_V3_BASE, INFO_V3_LEN)?;
+    let moves: Vec<Value> = (0..4)
+        .map(|i| {
+            let base = 0xF4 + i * 6;
+            json!({
+                "flags": block_u8(&block, base),
+                "flags2": block_u8(&block, base + 1),
+                "id": block_u16(&block, base + 2),
+                "pp": block_u8(&block, base + 4),
+                "ginseng": block_u8(&block, base + 5),
+            })
+        })
+        .collect();
+    let statuses = json!({
+        "sleep": block_u8(&block, 0x99),
+        "sleepTurns": block_u8(&block, 0x9A),
+        "burn": block_u8(&block, 0x9B),
+        "burnTurns": block_u8(&block, 0x9C),
+        "burnDamageCountdown": block_u8(&block, 0x9D),
+        "badPoisonDamageIndex": block_u8(&block, 0x9E),
+        "frozen": block_u8(&block, 0xA0),
+        "frozenTurns": block_u8(&block, 0xA8),
+        "cringe": block_u8(&block, 0xAC),
+        "cringeTurns": block_u8(&block, 0xAD),
+        "bide": block_u8(&block, 0xAE),
+        "bideTurns": block_u8(&block, 0xAF),
+        "reflect": block_u8(&block, 0xB1),
+        "reflectTurns": block_u8(&block, 0xB2),
+        "curse": block_u8(&block, 0xB3),
+        "curseTurns": block_u8(&block, 0xB6),
+        "leechSeed": block_u8(&block, 0xB8),
+        "leechSeedTurns": block_u8(&block, 0xC1),
+        "sureShot": block_u8(&block, 0xC4),
+        "sureShotTurns": block_u8(&block, 0xC5),
+        "invisible": block_u8(&block, 0xC7),
+        "invisibleTurns": block_u8(&block, 0xC8),
+        "blinker": block_u8(&block, 0xC9),
+        "blinkerTurns": block_u8(&block, 0xCA),
+        "muzzled": block_u8(&block, 0xCB),
+        "muzzledTurns": block_u8(&block, 0xCC),
+        "terrifiedTurns": block_u8(&block, 0xD7),
+        "speedUpCounters": block_arr5(&block, 0xE4),
+        "speedDownCounters": block_arr5(&block, 0xE9),
+    });
+    let belly = json!({
+        "whole": block_s16(&block, 0x10E),
+        "frac": block_s16(&block, 0x110),
+        "maxWhole": block_s16(&block, 0x112),
+        "maxFrac": block_s16(&block, 0x114),
+        "empty": block_u8(&block, 0x118) != 0,
+    });
     Ok(Some(json!({
         "type": ram.u32(ptr)?,
         "x": ram.s16(ptr + 0x4)?, "y": ram.s16(ptr + 0x6)?,
         "species": ram.s16(info + 0x2)?, "level": ram.u8(info + 0x9)?,
         "hp": ram.s16(info + 0xE)?, "maxHp": ram.s16(info + 0x10)?,
-        "speedStage": ram.u32(info + 0xE0)?,
+        "speedStage": block_s32(&block, 0xE0),
+        "belly": belly,
+        "statuses": statuses,
+        "moves": moves,
     })))
+}
+
+/// Active traps on the floor (`gDungeon+0x114B4`, 64 slots, `type == 2`).
+pub fn traps_snapshot(ram: &Ram, dungeon: u32) -> Result<Vec<Value>> {
+    let mut traps = Vec::new();
+    for i in 0..TRAP_SLOTS {
+        let ptr = ram.u32(dungeon + TRAPS + 4 * i as u32)?;
+        if ptr != 0 && ram.u32(ptr)? == ENTITY_TYPE_TRAP {
+            let info = ram.u32(ptr + ENTITY_INFO)?;
+            let pair = ram.bytes(info, 2)?;
+            traps.push(json!({
+                "x": ram.s16(ptr + 0x4)?,
+                "y": ram.s16(ptr + 0x6)?,
+                "id": pair.first().copied().unwrap_or(0),
+                "flags": pair.get(1).copied().unwrap_or(0),
+                "visible": ram.u8(ptr + ENTITY_VISIBLE)? != 0,
+            }));
+        }
+    }
+    Ok(traps)
+}
+
+/// Stairs position (`gDungeon+0xC0BC`/`+0xC0BE`), or `None` when unset (`-1`).
+pub fn stairs_snapshot(ram: &Ram, dungeon: u32) -> Result<Option<Value>> {
+    let x = ram.s16(dungeon + STAIRS_SPAWN)?;
+    let y = ram.s16(dungeon + STAIRS_SPAWN + 2)?;
+    Ok((x >= 0 && y >= 0).then(|| json!({ "x": x, "y": y })))
 }
 
 fn item_json(bytes: &[u8]) -> Option<Value> {
@@ -434,7 +561,7 @@ pub fn snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
     for i in 0..16 {
         wild.extend(entity(ram, ram.u32(dungeon + WILD + 4 * i)?)?);
     }
-    Ok(json!({
+    let mut row = json!({
         "fractionalTurn": ram.s16(dungeon + 0x650)?,
         "runSeed": ram.u32(dungeon + 0x66C)?,
         "floorSeed": ram.u32(dungeon + 0x670)?,
@@ -444,7 +571,12 @@ pub fn snapshot(ram: &Ram, dungeon: u32) -> Result<Value> {
         "team": team,
         "wild": wild,
         "items": items_snapshot(ram, dungeon)?,
-    }))
+        "traps": traps_snapshot(ram, dungeon)?,
+    });
+    if let Some(stairs) = stairs_snapshot(ram, dungeon)? {
+        row["stairs"] = stairs;
+    }
+    Ok(row)
 }
 
 /// `pydesmume_dump.py`: plays `frames` frames with `inputs` and appends `len` bytes at `addr`

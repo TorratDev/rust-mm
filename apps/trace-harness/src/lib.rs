@@ -72,6 +72,26 @@ pub const SKIPPED_FIELDS: &[(&str, &str)] = &[
         "speedStage",
         "speed stage; the snapshot's entity info leaves it out",
     ),
+    (
+        "belly",
+        "entity belly; captured in v3 but not yet compared by compare_row",
+    ),
+    (
+        "statuses",
+        "entity status bytes and counters; captured in v3 but not yet compared by compare_row",
+    ),
+    (
+        "moves",
+        "entity move slots; captured in v3 but not yet compared by compare_row",
+    ),
+    (
+        "traps",
+        "floor traps; captured in v3 but not yet compared by compare_row",
+    ),
+    (
+        "stairs",
+        "floor stairs position; captured in v3 but not yet compared by compare_row",
+    ),
 ];
 
 /// Why a harness run cannot compare the files it was given.
@@ -744,7 +764,10 @@ mod tests {
             level: 5,
             hp,
             max_hp: 25,
-            speed_stage: 6,
+            speed_stage: 1,
+            belly: None,
+            statuses: None,
+            moves: None,
         }
     }
 
@@ -762,6 +785,8 @@ mod tests {
             frame,
             actions: Vec::new(),
             items: None,
+            traps: None,
+            stairs: None,
         }
     }
 

@@ -1,10 +1,9 @@
-//! Golden-trace format, schema version 2. The spec is `docs/golden-traces.md`.
+//! Golden-trace format, schema version 3. The spec is `docs/golden-traces.md`.
 //!
 //! A trace is JSON Lines: one header object, then one object per
 //! `RunFractionalTurn_Async` call. Each row carries the leader's action records
-//! for that turn. The row shape is the one `verification/v7-trace/retail_trace.py`
-//! writes, plus `actions` (added by `scripts/capture_golden.py`). This crate reads
-//! and writes the format and checks the values the spec states. It holds no game data.
+//! for that turn. This crate reads and writes the format and checks the values
+//! the spec states. It holds no game data.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -23,7 +22,7 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 /// The schema version this crate reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Input key names, as they appear in the `FRAME KEY ...` lines.
 pub const KEYS: [&str; 12] = [
@@ -99,6 +98,12 @@ pub struct TurnRow {
     /// that rows without it still read.
     #[serde(default)]
     pub items: Option<ItemsRow>,
+    /// Active floor traps (up to 64). Optional so rows without it still read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traps: Option<Vec<TrapRow>>,
+    /// Stairs position on the floor. Absent when unset (`-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stairs: Option<PosRow>,
 }
 
 /// One leader action, from the leader's entity info when the game chooses it.
@@ -128,7 +133,89 @@ pub struct Entity {
     pub level: u8,
     pub hp: i16,
     pub max_hp: i16,
-    pub speed_stage: u32,
+    pub speed_stage: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub belly: Option<BellyRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statuses: Option<StatusesRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<[MoveRow; 4]>,
+}
+
+/// Belly and max-belly fixed-point values (`+0x10E`, `+0x112`) plus empty flag (`+0x118`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BellyRow {
+    pub whole: i16,
+    pub frac: i16,
+    pub max_whole: i16,
+    pub max_frac: i16,
+    pub empty: bool,
+}
+
+/// Status bytes and turn counters from entity info (`+0x99..+0xED`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatusesRow {
+    pub sleep: u8,
+    pub sleep_turns: u8,
+    pub burn: u8,
+    pub burn_turns: u8,
+    pub burn_damage_countdown: u8,
+    pub bad_poison_damage_index: u8,
+    pub frozen: u8,
+    pub frozen_turns: u8,
+    pub cringe: u8,
+    pub cringe_turns: u8,
+    pub bide: u8,
+    pub bide_turns: u8,
+    pub reflect: u8,
+    pub reflect_turns: u8,
+    pub curse: u8,
+    pub curse_turns: u8,
+    pub leech_seed: u8,
+    pub leech_seed_turns: u8,
+    pub sure_shot: u8,
+    pub sure_shot_turns: u8,
+    pub invisible: u8,
+    pub invisible_turns: u8,
+    pub blinker: u8,
+    pub blinker_turns: u8,
+    pub muzzled: u8,
+    pub muzzled_turns: u8,
+    pub terrified_turns: u8,
+    pub speed_up_counters: [u8; 5],
+    pub speed_down_counters: [u8; 5],
+}
+
+/// One 6-byte move slot from entity info (`+0xF4 + 6*i`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveRow {
+    pub flags: u8,
+    pub flags2: u8,
+    pub id: u16,
+    pub pp: u8,
+    pub ginseng: u8,
+}
+
+/// One active trap on the floor (`gDungeon+0x114B4`, info at `gDungeon+0x3426 + 2*i`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrapRow {
+    pub x: i16,
+    pub y: i16,
+    pub id: u8,
+    pub flags: u8,
+    pub visible: bool,
+}
+
+/// A 2D tile coordinate (used for `stairs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PosRow {
+    pub x: i16,
+    pub y: i16,
 }
 
 /// One item: the game's three bytes (flags, quantity, id), as the sim's `Item` holds them.
@@ -337,6 +424,9 @@ fn validate(trace: &Trace) -> Result<(), TraceError> {
         if row.wild.len() > 16 {
             return invalid("wild has more than 16 entries");
         }
+        if row.traps.as_ref().is_some_and(|t| t.len() > 64) {
+            return invalid("traps has more than 64 entries");
+        }
         if row.actions.iter().any(|a| a.direction > 7) {
             return invalid("action direction must be 0 to 7");
         }
@@ -389,7 +479,10 @@ mod tests {
             level: 5,
             hp: 20,
             max_hp: 25,
-            speed_stage: 6,
+            speed_stage: 1,
+            belly: None,
+            statuses: None,
+            moves: None,
         }
     }
 
@@ -407,6 +500,8 @@ mod tests {
             frame,
             actions: Vec::new(),
             items: None,
+            traps: None,
+            stairs: None,
         }
     }
 
@@ -435,7 +530,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_schema_version() {
-        for version in [0_u64, 1, 3] {
+        for version in [0_u64, 1, 2, 4] {
             let mut value = serde_json::to_value(header()).expect("to_value");
             value["schemaVersion"] = serde_json::json!(version);
             let text = format!("{value}\n");
@@ -446,6 +541,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn round_trip_v3_fields() {
+        let mut leader = entity(158);
+        leader.belly = Some(BellyRow {
+            whole: 99,
+            frac: 6000,
+            max_whole: 100,
+            max_frac: 0,
+            empty: false,
+        });
+        leader.statuses = Some(StatusesRow {
+            sleep: 1,
+            sleep_turns: 3,
+            speed_up_counters: [2, 0, 0, 0, 0],
+            ..StatusesRow::default()
+        });
+        leader.moves = Some([
+            MoveRow {
+                flags: 5,
+                flags2: 2,
+                id: 10,
+                pp: 30,
+                ginseng: 0,
+            },
+            MoveRow::default(),
+            MoveRow::default(),
+            MoveRow::default(),
+        ]);
+        let mut r = row(42, 1);
+        r.team[0] = Some(leader);
+        r.traps = Some(vec![TrapRow {
+            x: 12,
+            y: 14,
+            id: 6,
+            flags: 0,
+            visible: true,
+        }]);
+        r.stairs = Some(PosRow { x: 25, y: 18 });
+        let trace = Trace {
+            header: header(),
+            rows: vec![r],
+        };
+        let mut bytes = Vec::new();
+        write_trace(&mut bytes, &trace).expect("write");
+        let back = read_trace(bytes.as_slice()).expect("read");
+        assert_eq!(back, trace);
+    }
+
+    #[test]
+    fn rejects_too_many_traps_and_unknown_v3_fields() {
+        let mut bad = row(1, 1);
+        bad.traps = Some(vec![
+            TrapRow {
+                x: 1,
+                y: 2,
+                id: 3,
+                flags: 0,
+                visible: false,
+            };
+            65
+        ]);
+        let trace = Trace {
+            header: header(),
+            rows: vec![bad],
+        };
+        assert!(matches!(validate(&trace), Err(TraceError::Invalid(_))));
+        assert!(
+            serde_json::from_str::<BellyRow>(
+                r#"{"whole":100,"frac":0,"maxWhole":100,"maxFrac":0,"empty":false,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<TrapRow>(
+                r#"{"x":1,"y":2,"id":3,"flags":0,"visible":true,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<PosRow>(r#"{"x":1,"y":2,"z":3}"#).is_err());
     }
 
     #[test]
