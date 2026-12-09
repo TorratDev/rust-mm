@@ -260,7 +260,26 @@ $env:RESCUE_TRACE_MOVEMENT_SCENARIO = "C:\work\movement.scenario.json"
 cargo test -p rescue-trace-harness --test movement_trace -- --nocapture
 ```
 
-The scenario file holds `{"dungeonId":0,"floorId":0}`. With `--nocapture`, a run that compared the trace prints `no leader difference over N trace rows`; a run that skipped prints `SKIPPED`. Check that it did not skip. The full replay (`rescue-trace-harness movement.jsonl --scenario ...`) still stops at the first monster row.
+The scenario file holds `{"dungeonId":0,"floorId":0}`. With `--nocapture`, a run that compared the trace prints `no leader difference over N trace rows`; a run that skipped prints `SKIPPED`. Check that it did not skip.
+
+### Extended movement scenario (#521)
+
+[`verification/v7-trace/movement_extended_inputs.txt`](../verification/v7-trace/movement_extended_inputs.txt) is a second Tiny Woods F1 movement scenario that covers what `movement_inputs.txt` leaves out: waiting turns (`A B`, `id == 1` at rows 12 and 96), 9 diagonal steps (`R` + D-pad, directions `3`, `5`, and `7`), a blocked move into the left room wall at `(16, 22)` (`1860 LEFT` into `x = 15`), a longer run (`152` rows over `2800` frames), and reaching the stairs at `(23, 8)` (row 149).
+
+**Capture (`dust-headless`, `b9052c9`):**
+
+```sh
+rescue-trace-harness capture dump.nds movement_extended.jsonl --state floor1.state --firmware fw.bin \
+    --scenario movement_extended --turn-inputs verification/v7-trace/movement_extended_inputs.txt --frames 2800
+```
+
+Two repeat captures produced `152` rows each and matched byte-for-byte (`sha256` `0e28b4dde45aad29aa229cc6af6357ff22cc8ef815c2ff6803a783f6e003b0e9`).
+
+**Replay results:**
+
+- `items_trace` (`replay_items`, `Scope::All` with `CombatSetup`, `pin_wild`, and ROM item tables): matches every field (`dungeonRng`, `team`, `wild`, `items.money` 4 -> 22, `items.bag`, `items.floor`, `items.numItems`) through row 19 and diverges at **row 20** (frame `1259`, `fractionalTurn` `19`): `team[0].hp` expected `26`, actual `24` (`dungeonRng` matches). Cause (`[blue-verified]`, `ov_0001::0217bd94`): `CalcDamage` zeros `critChance` when `attacker` is a wild monster (`info + 0x06 != 0`), whereas `crates/sim` applies `mv.crit_chance` and turns the roll of `1` into a 1.5x critical hit; tracked in [#736](https://github.com/TorratDev/rust-mm/issues/736).
+- `enemies_trace` (`replay_enemies`, `Scope::All` without `item_tables`) and the CLI (`rescue-trace-harness movement_extended.jsonl --scenario scripts/scenarios/combat_attack.json`): stop earlier at **row 12** (frame `1031`, `fractionalTurn` `11`) on `items.money` (`expected 22, actual 4`) because those entry points do not load `money_values` from the ROM.
+- `movement_trace` (`Scope::Leader`, without `CombatSetup`): stops at **row 20** (`team[0].hp` expected `26`, actual `30`) because wild combat is not run in `Scope::Leader`.
 
 ## Golden trace with enemies present (#488)
 
