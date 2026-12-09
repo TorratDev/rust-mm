@@ -18,6 +18,7 @@ The note is split into one file per topic, so parallel runs on different topics 
 - [P6. Evolution [blue-verified static; dungeon-row and apply runs emulator-verified (forced); town runtime not run]](progression/p6-evolution.md)
 - [P7. Personality quiz and starter [blue-verified, static]](progression/p7-quiz-and-starter.md)
 - [Red comparison](progression/red-comparison.md)
+- [Runtime batch A (#644)](progression/runtime-batch-644.md)
 
 ## Shared lists
 
