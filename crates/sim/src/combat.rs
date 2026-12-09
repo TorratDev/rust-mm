@@ -593,14 +593,22 @@ pub(crate) fn damage_scaled_env(
     // Type (step 13) and critical (step 14). The critical multiplier is the STAB one (1.5).
     let tf = type_factor_env(t, mv.kind, attacker, target, env);
     let typing = tf.factor;
-    // Focus Energy sets odds to 999; IQ Type-Advantage Master sets odds to 40 on super-effective hits.
+    // Non-team attackers zero base crit_chance before Focus Energy, held items, and IQ
+    // Type-Advantage Master (ov_0001::0217bd94). Focus Energy sets odds to 999; held items
+    // (Scope Lens / Patsy Band) add 40; IQ Type-Advantage Master overrides odds to 40 on
+    // super-effective hits.
+    let base_crit_odds = if attacker.not_team_member {
+        0
+    } else {
+        i64::from(mv.crit_chance)
+    };
     let crit_odds = if attacker.status.sure_shot == FOCUS_ENERGY {
         FOCUS_ENERGY_ODDS
     } else if tf.super_effective && attacker.has_iq_skill(IQ_TYPE_ADVANTAGE_MASTER) {
         TYPE_ADVANTAGE_CRIT_ODDS
     } else {
-        i64::from(mv.crit_chance)
-    } + held_crit_boost(held);
+        base_crit_odds + held_crit_boost(held)
+    };
     let crit = crit_drawn(target) && i64::from(rolls.crit) < crit_odds;
     let multiplier = if crit {
         mul48(typing, i64::from(t.stab))
@@ -3167,6 +3175,59 @@ pub(crate) mod tests {
         assert!(!crit_with(none, none));
         assert!(crit_with(none, held_by(items::PATSY_BAND)));
         assert!(!crit_with(none, sticky_by(items::PATSY_BAND)));
+    }
+
+    #[test]
+    fn non_team_attacker_zeros_base_crit_chance_but_keeps_other_crit_sources() {
+        let mut t = tables();
+        t.type_chart[usize::from(NORMAL)][usize::from(FIRE)] = 3;
+
+        let mv = tackle([100; 3], 12);
+        let team_atk = info([0, 0], [0, 0]);
+        let mut wild_atk = info([0, 0], [0, 0]);
+        wild_atk.not_team_member = true;
+        let target = info([9, 0], [0, 0]);
+        let none = Held::default();
+
+        for crit_roll in [0, 1] {
+            let rolls = Rolls {
+                boost: 100,
+                crit: crit_roll,
+                variance: 0x2000,
+            };
+            let team_dmg = damage_scaled(&t, &mv, ARG8, &team_atk, &target, none, rolls);
+            let wild_dmg = damage_scaled(&t, &mv, ARG8, &wild_atk, &target, none, rolls);
+            assert!(team_dmg.crit);
+            assert!(!wild_dmg.crit);
+            assert!(wild_dmg.value < team_dmg.value);
+        }
+
+        let rolls_20 = Rolls {
+            boost: 100,
+            crit: 20,
+            variance: 0x2000,
+        };
+
+        let mut focus_atk = wild_atk.clone();
+        focus_atk.status.sure_shot = FOCUS_ENERGY;
+        assert!(damage_scaled(&t, &mv, ARG8, &focus_atk, &target, none, rolls_20).crit);
+
+        let scope_held = Held {
+            attacker: held_by(items::SCOPE_LENS),
+            target: Item::default(),
+        };
+        assert!(damage_scaled(&t, &mv, ARG8, &wild_atk, &target, scope_held, rolls_20).crit);
+
+        let patsy_held = Held {
+            attacker: Item::default(),
+            target: held_by(items::PATSY_BAND),
+        };
+        assert!(damage_scaled(&t, &mv, ARG8, &wild_atk, &target, patsy_held, rolls_20).crit);
+
+        let mut iq_atk = wild_atk;
+        iq_atk.iq_skills = 1 << IQ_TYPE_ADVANTAGE_MASTER;
+        let super_target = info([FIRE, 0], [0, 0]);
+        assert!(damage_scaled(&t, &mv, ARG8, &iq_atk, &super_target, none, rolls_20).crit);
     }
 
     #[test]
