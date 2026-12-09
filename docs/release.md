@@ -8,7 +8,7 @@ Release binaries are built with `scripts/release-build.sh <target>`:
 - **Locked dependencies:** `Cargo.lock` with `--locked`.
 - **Timestamps:** `SOURCE_DATE_EPOCH` set to the commit timestamp (`git log -1 --format=%ct`).
 - **Incremental disabled:** `CARGO_INCREMENTAL=0`.
-- **Path remapping:** `--remap-path-prefix=$PWD=/build/rescue --remap-path-prefix=$CARGO_HOME=/cargo`.
+- **Path remapping:** `--remap-path-prefix=$PWD=/build/rescue --remap-path-prefix=$CARGO_HOME=/cargo` via `RUSTFLAGS`, plus `-ffile-prefix-map=$PWD=/build/rescue -ffile-prefix-map=$CARGO_HOME=/cargo` via `CFLAGS` and `CXXFLAGS` on non-MSVC targets (so C/C++ dependencies such as `sdl3-sys` do not embed host build paths).
 - **MSVC flags (`*-msvc`):** `-C link-arg=/Brepro` (links against the dynamic `/MD` CRT because `sdl3-src` builds SDL3 with `/MD`; Windows users need the Microsoft Visual C++ Redistributable installed).
 - **Profile (`[profile.release]`):** `codegen-units = 1`, `lto = "thin"`, `debug = "line-tables-only"` (keeps file:line info for crash backtraces).
 

@@ -20,6 +20,9 @@ case "$target" in
     ;;
   *)
     extra=""
+    c_remap="-ffile-prefix-map=$PWD=/build/rescue -ffile-prefix-map=$cargo_home=/cargo"
+    export CFLAGS="${c_remap}${CFLAGS:+ $CFLAGS}"
+    export CXXFLAGS="${c_remap}${CXXFLAGS:+ $CXXFLAGS}"
     ;;
 esac
 
