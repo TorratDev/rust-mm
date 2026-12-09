@@ -106,8 +106,8 @@ The item boosts are gated by the argument `arg_10`, as in Red.
 ### Critical hits
 
 - The crit roll (`DungeonRandInt(100)`, `0217C698`) is drawn only when the defender has neither Battle Armor (`0x0C`) nor Shell Armor (`0x13`). This gate is static. The runtime probes drew the roll on every attack they ran ([P2](#p2-critical-hit-roll)), and the findings do not say whether those targets had either ability, so the gate stays open.
-- Focus Energy (status 4) sets the odds to 999.
-- IQ Type-Advantage Master (IQ skill 1; name [blue-verified], string-read, the effect is not checked) sets the odds to 40 when the type result is super-effective.
+- When `attacker_info + 0x06` (`not_team_member`) is nonzero, base `critChance` is reset to `0` before checking Focus Energy, held items, and IQ Type-Advantage Master (`[blue-verified]`, `ov_0001::0217BD94`).
+- Focus Energy (`+0xC4 == 4`, status 4) sets the odds to 999. Otherwise Scope Lens (attacker, item 12) and Patsy Band (target, item 13) each add 40, and IQ Type-Advantage Master (IQ skill 1; name `[blue-verified]`, string-read, the effect is not checked) overwrites the odds to 40 when the type result is super-effective (`[blue-verified]`, `ov_0001::0217BD94`).
 - A crit multiplies by 1.5. The crit flag is stored in the damage struct at `+0xD` and is cleared when the damage is 0.
 
 ### Rounding
