@@ -186,8 +186,10 @@ pub fn parse_background(data: &[u8]) -> Result<Background> {
                 *v = bytes::u16_at(data, at + 2 * k, "effect frame header")?;
             }
             let map = bytes::slice(data, at + FRAME_HEADER, body, "effect frame map")?
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             Ok(Some(BackgroundFrame { header, map }))
         })

@@ -20,8 +20,10 @@ pub fn rgbx_palette(data: &[u8], count: usize) -> Result<Palette> {
         .checked_mul(4)
         .ok_or_else(|| Error::invalid("RGBX palette", "too many colors"))?;
     let s = bytes::slice(data, 0, len, "RGBX palette")?;
-    Ok(s.chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], 0xFF])
+    Ok(s.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, _]| [r, g, b, 0xFF])
         .collect())
 }
 
@@ -84,8 +86,13 @@ impl IndexedImage {
 
     /// Sets pixel `(x, y)` if it is inside the image.
     pub fn set(&mut self, x: isize, y: isize, v: Option<(u8, u8)>) {
-        if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
-            self.pixels[y as usize * self.width + x as usize] = v;
+        if x >= 0
+            && y >= 0
+            && (x as usize) < self.width
+            && (y as usize) < self.height
+            && let Some(slot) = self.pixels.get_mut(y as usize * self.width + x as usize)
+        {
+            *slot = v;
         }
     }
 
@@ -105,6 +112,8 @@ impl IndexedImage {
             for tx in 0..8 {
                 let sx = if entry.hflip { 7 - tx } else { tx };
                 let sy = if entry.vflip { 7 - ty } else { ty };
+                // sx, sy in 0..8 so sy * 8 + sx < 64 == px.len().
+                #[allow(clippy::indexing_slicing)]
                 let c = px[sy * 8 + sx];
                 if !(transparent0 && c == 0) {
                     self.set(x + tx as isize, y + ty as isize, Some((entry.palette, c)));
@@ -147,7 +156,13 @@ pub fn tile_sheet(tiles: &[u8], depth: Depth, width_tiles: usize) -> Result<Inde
             (t / width_tiles * 8) as isize,
         );
         // A one-tile window, so tile numbers above 0x3FF still work.
-        img.draw_tile(&tiles[t * depth.tile_bytes()..], depth, e, x, y, false)?;
+        let slice = bytes::slice(
+            tiles,
+            t * depth.tile_bytes(),
+            depth.tile_bytes(),
+            "tile sheet",
+        )?;
+        img.draw_tile(slice, depth, e, x, y, false)?;
     }
     Ok(img)
 }

@@ -381,8 +381,14 @@ pub fn read_inline_string(
                 format!("language index {lang_index} out of range"),
             ));
         }
+        let word = *cmd.words.get(word_idx).ok_or_else(|| {
+            Error::invalid(
+                "inline string",
+                format!("language index {lang_index} out of range"),
+            )
+        })?;
         let shift = (idx % 2) * 16;
-        (cmd.words[word_idx] >> shift) & 0xFFFF
+        (word >> shift) & 0xFFFF
     };
     let ptr = base_ptr
         .checked_add(extra)

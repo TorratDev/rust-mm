@@ -54,8 +54,11 @@ pub fn parse_font(data: &[u8]) -> Result<Vec<Glyph>> {
 pub fn parse_fixed_font(data: &[u8]) -> Result<Vec<IndexedImage>> {
     let count = bytes::offset_at(data, 0, "fixed font")?;
     let tiles = bytes::slice(data, 4, count.saturating_mul(32), "fixed font")?;
-    (0..count)
-        .map(|i| graphics::tile_sheet(&tiles[i * 32..i * 32 + 32], Depth::Bpp4, 1))
+    tiles
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|t| graphics::tile_sheet(t, Depth::Bpp4, 1))
         .collect()
 }
 

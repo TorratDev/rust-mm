@@ -73,7 +73,8 @@ pub fn cstr_at<'a>(data: &'a [u8], offset: usize, what: &'static str) -> Result<
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| Error::invalid(what, format!("string at {offset:#x} has no NUL")))?;
-    Ok(&tail[..end])
+    tail.get(..end)
+        .ok_or_else(|| Error::invalid(what, format!("string at {offset:#x} has no NUL")))
 }
 
 #[cfg(test)]

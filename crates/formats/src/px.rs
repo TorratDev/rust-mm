@@ -102,7 +102,7 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
             max: limit,
         });
     }
-    let src = &data[..h.length];
+    let src = bytes::slice(data, 0, h.length, WHAT)?;
     let mut pos = h.data_offset;
     let mut out = Vec::with_capacity(h.decoded_size);
     let next = |pos: &mut usize| -> Result<u8> {
@@ -124,14 +124,17 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
             let (hi, lo) = (b >> 4, b & 0xF);
             if let Some(i) = h.flags.iter().position(|&f| f == hi) {
                 let (up, down) = ((lo + 1) & 0xF, lo.wrapping_sub(1) & 0xF);
-                let mut n = [lo; 4];
-                match i {
-                    0 => {}
-                    1 => n = [lo, up, up, up],
-                    5 => n = [lo, down, down, down],
-                    2..=4 => n[i - 1] = down,
-                    _ => n[i - 5] = up,
-                }
+                let n = match i {
+                    0 => [lo, lo, lo, lo],
+                    1 => [lo, up, up, up],
+                    2 => [lo, down, lo, lo],
+                    3 => [lo, lo, down, lo],
+                    4 => [lo, lo, lo, down],
+                    5 => [lo, down, down, down],
+                    6 => [lo, up, lo, lo],
+                    7 => [lo, lo, up, lo],
+                    _ => [lo, lo, lo, up],
+                };
                 out.push(n[0] << 4 | n[1]);
                 out.push(n[2] << 4 | n[3]);
             } else {
@@ -140,7 +143,9 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
                     Error::invalid(WHAT, "back-reference before the start of output")
                 })?;
                 for k in 0..usize::from(hi) + 3 {
-                    let v = out[start + k];
+                    let v = *out
+                        .get(start + k)
+                        .ok_or_else(|| Error::invalid(WHAT, "back-reference out of range"))?;
                     out.push(v);
                 }
             }

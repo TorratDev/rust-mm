@@ -110,8 +110,10 @@ pub fn parse_str(data: &[u8]) -> Result<Vec<&[u8]>> {
                     format!("string {i}: {start:#x}..{end:#x}"),
                 ));
             }
-            let s = &data[start..end];
-            Ok(s.iter().position(|&b| b == 0).map_or(s, |z| &s[..z]))
+            let s = data.get(start..end).ok_or_else(|| {
+                Error::invalid("string table", format!("string {i}: {start:#x}..{end:#x}"))
+            })?;
+            Ok(s.split(|&b| b == 0).next().unwrap_or(s))
         })
         .collect()
 }
@@ -147,12 +149,11 @@ pub fn decode(s: &[u8]) -> Vec<Token> {
         }
     };
     let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
+    while let Some(&b) = s.get(i) {
         let next = s.get(i + 1).copied();
         let tok = match (b, next) {
             (b'\n', _) => Some((Token::Newline, 1)),
-            (b'#', Some(_)) => Some(hash_code(s, i)),
+            (b'#', Some(c)) => Some(hash_code(s, i, c)),
             (b'$', Some(b'$')) => {
                 text.push('$');
                 i += 2;
@@ -162,7 +163,7 @@ pub fn decode(s: &[u8]) -> Vec<Token> {
                 i += 2;
                 continue;
             }
-            (b'$', Some(k)) if k.is_ascii_alphabetic() => match dollar(s, i) {
+            (b'$', Some(k)) if k.is_ascii_alphabetic() => match dollar(s, i, k) {
                 Some(t) => Some(t),
                 None => {
                     // Unknown letter: the game prints it without the `$`.
@@ -170,9 +171,10 @@ pub fn decode(s: &[u8]) -> Vec<Token> {
                     continue;
                 }
             },
-            (b'~', _) if i + 2 < s.len() => {
-                let hex = std::str::from_utf8(&s[i + 1..i + 3])
-                    .ok()
+            (b'~', _) => {
+                let hex = s
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok());
                 match hex {
                     Some(v) => {
@@ -204,10 +206,9 @@ pub fn decode(s: &[u8]) -> Vec<Token> {
     out
 }
 
-/// The `#` code at `s[i..]` (`s[i] == b'#'`, and `s[i + 1]` exists): its token and length.
+/// The `#` code at `s[i..]` (`s[i] == b'#'`, `c == s[i + 1]`): its token and length.
 /// A code whose arguments are missing decodes as [`Token::Code`].
-fn hash_code(s: &[u8], i: usize) -> (Token, usize) {
-    let c = s[i + 1];
+fn hash_code(s: &[u8], i: usize, c: u8) -> (Token, usize) {
     let arg = s.get(i + 2).copied();
     match (c, arg) {
         (b'C', Some(x)) => (Token::Color(char::from(x)), 3),
@@ -226,16 +227,22 @@ fn hash_code(s: &[u8], i: usize) -> (Token, usize) {
         (b';', Some(x)) => (Token::SavedX(x), 3),
         (b'_', Some(x)) => (Token::Shade(x), 3 + skip_dot(s, i + 3)),
         (b'~', Some(x)) => (Token::WaitFrames(x), 3),
-        (b'S', Some(x)) if i + 3 < s.len() => (
-            Token::SetTable {
-                index: x & 0x7F,
-                value: s[i + 3] & 0x7F,
-            },
-            4,
-        ),
+        (b'S', Some(x)) => match s.get(i + 3).copied() {
+            Some(v) => (
+                Token::SetTable {
+                    index: x & 0x7F,
+                    value: v & 0x7F,
+                },
+                4,
+            ),
+            None => (Token::Code('S'), 2),
+        },
         (b'>', _) => set_x_abs(s, i).unwrap_or((Token::Code('>'), 2)),
-        (b'[', _) => match s[i + 2..].iter().position(|&b| b == b']') {
-            Some(end) => (Token::Tag(s[i + 2..i + 2 + end].to_vec()), end + 3),
+        (b'[', _) => match s.get(i + 2..).and_then(|rest| {
+            let end = rest.iter().position(|&b| b == b']')?;
+            rest.get(..end)
+        }) {
+            Some(tag) => (Token::Tag(tag.to_vec()), tag.len() + 3),
             None => (Token::Code('['), 2),
         },
         _ => (Token::Code(char::from(c)), 2),
@@ -250,20 +257,22 @@ fn skip_dot(s: &[u8], j: usize) -> usize {
 
 /// `#>NNN.` at `s[i..]`: decimal digits, then the `.` that ends them. `None` without both.
 fn set_x_abs(s: &[u8], i: usize) -> Option<(Token, usize)> {
-    let digits = s[i + 2..].iter().take_while(|d| d.is_ascii_digit()).count();
-    let end = i + 2 + digits;
-    if digits == 0 || s.get(end) != Some(&b'.') {
+    let rest = s.get(i + 2..)?;
+    let digits = rest.iter().take_while(|d| d.is_ascii_digit()).count();
+    if digits == 0 || rest.get(digits) != Some(&b'.') {
         return None;
     }
-    let x = std::str::from_utf8(&s[i + 2..end]).ok()?.parse().ok()?;
+    let x = std::str::from_utf8(rest.get(..digits)?)
+        .ok()?
+        .parse()
+        .ok()?;
     Some((Token::SetXAbs(x), digits + 3))
 }
 
-/// The `$` placeholder at `s[i..]` (`s[i] == b'$'`, `s[i + 1]` a letter). `None` for a
+/// The `$` placeholder at `s[i..]` (`s[i] == b'$'`, `k == s[i + 1]`). `None` for a
 /// letter the game does not handle.
-fn dollar(s: &[u8], i: usize) -> Option<(Token, usize)> {
+fn dollar(s: &[u8], i: usize, k: u8) -> Option<(Token, usize)> {
     let dig = |j: usize| s.get(j).filter(|d| d.is_ascii_digit()).map(|d| d - b'0');
-    let k = s[i + 1];
     Some(match k {
         b'v' | b'V' => (
             Token::Number {

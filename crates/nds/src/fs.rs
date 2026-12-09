@@ -148,7 +148,10 @@ fn walk_fnt(fnt: &[u8], fat_count: usize) -> Result<Vec<(u16, String)>, NdsError
         if dir_id & 0xF000 != ROOT_DIR_ID || idx >= dir_count {
             return Err(NdsError::Malformed("FNT directory id out of range"));
         }
-        if std::mem::replace(&mut seen[idx], true) {
+        let slot = seen
+            .get_mut(idx)
+            .ok_or(NdsError::Malformed("FNT directory id out of range"))?;
+        if std::mem::replace(slot, true) {
             return Err(NdsError::Malformed("FNT directory visited twice"));
         }
 

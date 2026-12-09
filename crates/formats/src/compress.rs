@@ -257,7 +257,12 @@ fn copy_back(out: &mut Vec<u8>, disp: usize, count: usize, size: usize) -> Resul
         ));
     }
     for _ in 0..count.min(size - out.len()) {
-        let b = out[out.len() - disp];
+        let idx = out.len().checked_sub(disp).ok_or(FormatError::Malformed(
+            "back-reference before start of output",
+        ))?;
+        let b = *out
+            .get(idx)
+            .ok_or(FormatError::Malformed("back-reference out of range"))?;
         out.push(b);
     }
     Ok(())
@@ -281,12 +286,14 @@ fn slice(src: &[u8], at: usize, len: usize) -> Result<&[u8], FormatError> {
 
 fn u24_le(src: &[u8]) -> Result<usize, FormatError> {
     let s = slice(src, 1, 3)?;
-    Ok(usize::from(s[0]) | usize::from(s[1]) << 8 | usize::from(s[2]) << 16)
+    let [b0, b1, b2] = <[u8; 3]>::try_from(s).map_err(|_| FormatError::Malformed("u24 length"))?;
+    Ok(usize::from(b0) | usize::from(b1) << 8 | usize::from(b2) << 16)
 }
 
 fn u32_le(src: &[u8], at: usize) -> Result<u32, FormatError> {
     let s = slice(src, at, 4)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let b = <[u8; 4]>::try_from(s).map_err(|_| FormatError::Malformed("u32 length"))?;
+    Ok(u32::from_le_bytes(b))
 }
 
 #[cfg(test)]

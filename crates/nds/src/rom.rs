@@ -45,6 +45,8 @@ impl Sha1 {
         }
         let mut out = [0u8; 20];
         let mut i = 0;
+        // bytes.len() == 40 and i < 20, so 2 * i + 1 < 40 and i < out.len().
+        #[allow(clippy::indexing_slicing)]
         while i < 20 {
             let (Some(hi), Some(lo)) = (hex_digit(bytes[2 * i]), hex_digit(bytes[2 * i + 1]))
             else {
@@ -91,6 +93,8 @@ const fn hex_digit(c: u8) -> Option<u8> {
 }
 
 /// Compile-time hex literal for the supported-dumps table.
+// Compile-time check on hardcoded hex literals in SUPPORTED_DUMPS.
+#[allow(clippy::panic)]
 const fn sha1_lit(hex: &str) -> Sha1 {
     match Sha1::from_hex(hex) {
         Some(h) => h,
@@ -125,7 +129,7 @@ impl RomId {
     /// The supported-dumps entry for this ID.
     pub fn dump(self) -> &'static KnownDump {
         match self {
-            RomId::BlueRescueTeamEur => &SUPPORTED_DUMPS[0],
+            RomId::BlueRescueTeamEur => &BLUE_RESCUE_TEAM_EUR,
         }
     }
 }
@@ -164,15 +168,17 @@ impl fmt::Display for KnownDump {
     }
 }
 
-/// Dumps the tools accept. Keep in sync with `docs/supported-dumps.md`.
-pub const SUPPORTED_DUMPS: &[KnownDump] = &[KnownDump {
+const BLUE_RESCUE_TEAM_EUR: KnownDump = KnownDump {
     id: RomId::BlueRescueTeamEur,
     title: "Blue Rescue Team",
     platform: "NDS",
     region: "EUR",
     size: 33_554_432,
     sha1: sha1_lit("6f01887356268de39085df01490347bbcc3aa330"),
-}];
+};
+
+/// Dumps the tools accept. Keep in sync with `docs/supported-dumps.md`.
+pub const SUPPORTED_DUMPS: &[KnownDump] = &[BLUE_RESCUE_TEAM_EUR];
 
 /// Errors from locating or identifying a ROM.
 #[derive(Debug)]

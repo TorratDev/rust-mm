@@ -33,14 +33,14 @@ impl Archive {
         let mut pos = 0;
         while pos + ENTRY_SIZE <= table_end {
             let raw_name = bytes::slice(data, pos, 8, "archive entry name")?;
-            if raw_name[0] == 0 {
+            if raw_name.first() == Some(&0) {
                 break;
             }
             let offset = bytes::u32_at(data, pos + 8, "archive entry")?;
             let size = bytes::u32_at(data, pos + 12, "archive entry")?;
-            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
-            let name: String = raw_name[..name_len]
+            let name: String = raw_name
                 .iter()
+                .take_while(|&&b| b != 0)
                 .map(|&b| char::from(b))
                 .collect();
             bytes::slice(data, offset as usize, size as usize, "archive sub-file")?;

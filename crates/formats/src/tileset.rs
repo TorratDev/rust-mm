@@ -127,11 +127,15 @@ impl Tileset {
 
 /// Splits decoded `cel` data into 3x3 metatiles.
 pub fn parse_metatiles(cel: &[u8]) -> Vec<[MapEntry; 9]> {
-    cel.chunks_exact(18)
+    cel.as_chunks::<18>()
+        .0
+        .iter()
         .map(|c| {
-            std::array::from_fn(|k| {
-                MapEntry::from_raw(u16::from_le_bytes([c[k * 2], c[k * 2 + 1]]))
-            })
+            let mut out = [MapEntry::from_raw(0); 9];
+            for (dst, &pair) in out.iter_mut().zip(c.as_chunks::<2>().0) {
+                *dst = MapEntry::from_raw(u16::from_le_bytes(pair));
+            }
+            out
         })
         .collect()
 }
