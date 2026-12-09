@@ -49,7 +49,9 @@ pub fn decompress_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>, NdsErr
     // Bytes before `stop` are stored as-is. Everything after it is compressed.
     let stop = len - enc_len;
     let mut out = vec![0u8; total];
-    out[..stop].copy_from_slice(read::bytes(data, 0, stop, "BLZ prefix")?);
+    out.get_mut(..stop)
+        .ok_or(NdsError::Malformed("BLZ prefix out of range"))?
+        .copy_from_slice(read::bytes(data, 0, stop, "BLZ prefix")?);
 
     let mut src = len - header_len; // next byte to read, moving down
     let mut dst = total; // output is complete when dst reaches stop
@@ -83,7 +85,11 @@ pub fn decompress_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>, NdsErr
             }
             for _ in 0..count {
                 dst -= 1;
-                out[dst] = out[dst + disp];
+                let b = *out
+                    .get(dst + disp)
+                    .ok_or(NdsError::Malformed("BLZ distance out of range"))?;
+                *out.get_mut(dst)
+                    .ok_or(NdsError::Malformed("BLZ copy past start of data"))? = b;
             }
         } else {
             if src <= stop {
@@ -91,7 +97,9 @@ pub fn decompress_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>, NdsErr
             }
             src -= 1;
             dst -= 1;
-            out[dst] = read::u8_at(data, src, "BLZ literal")?;
+            *out.get_mut(dst)
+                .ok_or(NdsError::Malformed("BLZ output out of range"))? =
+                read::u8_at(data, src, "BLZ literal")?;
         }
         mask >>= 1;
     }

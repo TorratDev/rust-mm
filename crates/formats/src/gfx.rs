@@ -29,8 +29,10 @@ pub fn decode_palette(data: &[u8], transparent_zero: bool) -> Result<Vec<Rgba>, 
         return Err(FormatError::Malformed("palette length is odd"));
     }
     let mut colors: Vec<Rgba> = data
-        .chunks_exact(2)
-        .map(|c| bgr555(u16::from_le_bytes([c[0], c[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bgr555(u16::from_le_bytes(c)))
         .collect();
     if let Some(first) = colors.first_mut().filter(|_| transparent_zero) {
         first[3] = 0;
@@ -44,9 +46,13 @@ pub fn decode_4bpp_tile(data: &[u8]) -> Result<[u8; TILE_PIXELS], FormatError> {
         return Err(truncated("4bpp tile", 32, data.len()));
     }
     let mut px = [0u8; TILE_PIXELS];
-    for (i, &b) in data.iter().take(32).enumerate() {
-        px[2 * i] = b & 0x0F;
-        px[2 * i + 1] = b >> 4;
+    for (pair, &b) in px
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(data.iter().take(32))
+    {
+        *pair = [b & 0x0F, b >> 4];
     }
     Ok(px)
 }
@@ -114,8 +120,10 @@ pub fn decode_tilemap(data: &[u8]) -> Result<Vec<MapEntry>, FormatError> {
         return Err(FormatError::Malformed("tilemap length is odd"));
     }
     Ok(data
-        .chunks_exact(2)
-        .map(|c| MapEntry::from_raw(u16::from_le_bytes([c[0], c[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| MapEntry::from_raw(u16::from_le_bytes(c)))
         .collect())
 }
 
@@ -131,8 +139,12 @@ pub fn render_tile(
         for x in 0..8 {
             let sx = if entry.hflip { 7 - x } else { x };
             let sy = if entry.vflip { 7 - y } else { y };
-            let idx = usize::from(tile[sy * 8 + sx]);
-            out[y * 8 + x] = bank.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            // x, y, sx, sy in 0..8 so indices are < 64 == TILE_PIXELS.
+            #[allow(clippy::indexing_slicing)]
+            {
+                let idx = usize::from(tile[sy * 8 + sx]);
+                out[y * 8 + x] = bank.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            }
         }
     }
     out

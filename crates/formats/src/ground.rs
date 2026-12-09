@@ -124,7 +124,7 @@ pub fn parse_bpc(data: &[u8]) -> Result<Bpc> {
         ));
     }
     let (tiles, chunks) = (h(2)?, h(7)?);
-    let payload = &data[16..];
+    let payload = bytes::slice(data, 16, data.len().saturating_sub(16), "BPC")?;
     let (mut chr, used) = decode_bpc_tiles(payload, usize::from(tiles.saturating_sub(1)) * 32)?;
     chr.splice(0..0, [0; 32]);
     let per = usize::from(chunk_width * chunk_height);
@@ -266,10 +266,7 @@ pub fn parse_bpa(data: &[u8]) -> Result<Bpa> {
     )?;
     Ok(Bpa {
         tiles,
-        frame_info: info
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .collect(),
+        frame_info: info.as_chunks::<4>().0.to_vec(),
         chr: chr.to_vec(),
     })
 }

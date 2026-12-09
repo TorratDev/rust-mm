@@ -7,6 +7,15 @@
 //! and writes the format and checks the values the spec states. It holds no game data.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )
+)]
 
 use std::fmt;
 use std::io::{self, BufRead, Write};

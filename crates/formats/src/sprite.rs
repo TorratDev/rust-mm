@@ -43,6 +43,8 @@ impl Piece {
             [(8, 16), (8, 32), (16, 32), (32, 64)],
         ];
         let shape = usize::from(self.attr0 >> 14).min(2);
+        // shape is clamped to 0..=2 and (attr1 >> 14) is 2 bits (0..=3).
+        #[allow(clippy::indexing_slicing)]
         SIZES[shape][usize::from(self.attr1 >> 14)]
     }
     /// x relative to the sprite origin.
@@ -283,7 +285,9 @@ impl Sprite {
                 if vram.len() < at + px.len() {
                     vram.resize(at + px.len(), 0);
                 }
-                vram[at..at + px.len()].copy_from_slice(px);
+                vram.get_mut(at..at + px.len())
+                    .ok_or_else(|| Error::invalid("sprite piece", "vram slice out of range"))?
+                    .copy_from_slice(px);
             }
         }
         let mut image = IndexedImage::new((x1 - x0) as usize, (y1 - y0) as usize);
